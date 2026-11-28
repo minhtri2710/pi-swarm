@@ -7,7 +7,7 @@ import { defineDoc, defineExtension, defineSignal, defineTool, type CompactionSe
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { replaceControlCharacters } from "@earendil-works/pi-tui";
 import { closeRuntime, getRuntime as openRuntime, hasRuntime, type DurableRuntime } from "./durable-runtime.ts";
-import { mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission, type BoardMessage } from "./swarm-utils.ts";
+import { mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, type BoardMessage } from "./swarm-utils.ts";
 
 type WorkerRecord = { id: string; name: string; model: string; thinking: string; brief: string; conversationId: number; submissionId: number; status: "working" | "waiting" | "stopped" | "failed" };
 type SwarmState = { workers: WorkerRecord[]; messages: BoardMessage[]; sequence: number } & Record<string, JsonValue>;
@@ -328,7 +328,11 @@ export default function (pi: ExtensionAPI) {
     const state = await snapshot(runtime), input = args.trim();
     if (!input || input === "status") ctx.ui.notify(state.workers.length ? state.workers.map((item) => replaceControlCharacters(`${item.name} · ${workerStatus(item)} · ${item.model}`)).join("\n") : "No swarm workers.", "info");
     // Workers write the board: each row is flattened so none of its escape sequences reaches the terminal.
-    else if (input === "board") ctx.ui.notify(state.messages.slice(-30).map((item) => replaceControlCharacters(`#${item.seq} @${item.channel} ${item.workerId}: ${item.text}`)).join("\n") || "Board is empty.", "info");
+    else if (input === "board") {
+      const parked = new Set(state.workers.filter((item) => workerStatus(item) !== item.status).map((item) => item.id));
+      const lines = [...overview(state.workers, state.messages, parked), ...state.messages.slice(-30).map((item) => `#${item.seq} @${item.channel} ${item.workerId}: ${item.text}`)];
+      ctx.ui.notify(lines.map(replaceControlCharacters).join("\n") || "Board is empty.", "info");
+    }
     else ctx.ui.notify("Use swarm actions: add, status, models, model, stop, post, read, wait, transcript.", "info");
   } });
   pi.on("session_start", (_event, ctx) => { void recoverWorkers(ctx, ref, board).catch((error) => ctx.ui.setStatus("pi-swarm", error instanceof Error ? error.message : String(error))); });
