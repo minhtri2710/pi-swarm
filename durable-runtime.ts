@@ -9,11 +9,13 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import type { ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
 
-export type DurableRuntime = { harness: DurableHarness; registry: Registry; models: MutableModels };
+/** `settling`: the submissions this process watches, so each has one watcher. */
+export type DurableRuntime = { harness: DurableHarness; registry: Registry; models: MutableModels; settling: Set<number> };
 type CachedRuntime = DurableRuntime & { sessionId: string; releaseLock: () => Promise<void>; persistent: boolean };
 const KEY = Symbol.for("pi-durable-extension.runtimes");
-const pending = new Map<string, Promise<CachedRuntime>>();
-const closing = new Map<string, Promise<void>>();
+// Opens and closes in flight, process-wide like the runtimes, so an instance started by /reload sees them too.
+const pending: Map<string, Promise<CachedRuntime>> = ((globalThis as Record<symbol, any>)[Symbol.for("pi-durable-extension.opening")] ??= new Map());
+const closing: Map<string, Promise<void>> = ((globalThis as Record<symbol, any>)[Symbol.for("pi-durable-extension.closing")] ??= new Map());
 function runtimes(): Map<string, CachedRuntime> {
   const global = globalThis as typeof globalThis & { [KEY]?: Map<string, CachedRuntime> };
   return (global[KEY] ??= new Map());
@@ -73,7 +75,10 @@ export async function getRuntime(ctx: ExtensionContext, extensions: readonly Ext
   }
   if (!found) return getRuntime(ctx, extensions);
   if (found.sessionId !== sessionId) throw new Error("Durable session identity mismatch");
-  for (const extension of extensions) found.registry.install(extension);
+  // An install publishes a new registry, which wakes every call parked at a gate, so only a missing extension is
+  // installed. One already there by name stays, also the copy an instance before /reload installed: the guards and the
+  // board keep their per-instance state on globalThis, so an earlier copy reaches the live instance.
+  for (const extension of extensions) if (!found.registry.snapshot().extension(extension.name)) found.registry.install(extension);
   syncModels(found.models, ctx.modelRegistry); found.harness.resume(); return found;
 }
 async function createRuntime(ctx: ExtensionContext, sessionId: string, path: string, extensions: readonly Extension<ToolRegistration>[]): Promise<CachedRuntime> {
@@ -109,9 +114,11 @@ async function createRuntime(ctx: ExtensionContext, sessionId: string, path: str
       storage = await openNodeSqliteStorage(path, { busyTimeoutMs: 5000 });
     } else storage = new MemoryStorage();
     const registry = createRegistry(); for (const extension of extensions) registry.install(extension);
+    // A failed run hands the messages queued behind it (peers' posts steered at a busy worker) to the next run, so
+    // nothing a peer sent waits for an input that may never come, with its worker shown as busy.
     const models = createModels(); syncModels(models, ctx.modelRegistry);
-    const harness = await Harness.open(storage, { models: () => models, registry, env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? ctx.cwd }), settings: { restartLimit: 3 } }, BACKGROUND_CONTEXT);
-    const runtime = { harness, registry, models, sessionId, releaseLock, persistent };
+    const harness = await Harness.open(storage, { models: () => models, registry, env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? ctx.cwd }), settings: { restartLimit: 3, afterFailedRun: "continue" } }, BACKGROUND_CONTEXT);
+    const runtime = { harness, registry, models, sessionId, releaseLock, persistent, settling: new Set<number>() };
     runtimes().set(path, runtime); harness.resume(); return runtime;
   } catch (error) { await releaseLock(); throw error; }
 }
@@ -119,15 +126,16 @@ export async function closeRuntime(ctx: ExtensionContext) {
   const { path } = pathFor(ctx);
   const alreadyClosing = closing.get(path);
   if (alreadyClosing) return alreadyClosing;
-  let runtime = runtimes().get(path);
-  const opening = pending.get(path);
-  if (!runtime && opening) runtime = await opening;
-  if (!runtime) return;
-  runtimes().delete(path);
-  const closingRuntime = runtime.harness.close(BACKGROUND_CONTEXT).finally(async () => {
-    await runtime!.releaseLock();
-    closing.delete(path);
-  });
+  const found = runtimes().get(path), opening = pending.get(path);
+  if (!found && !opening) return;
+  // Registered before any await, so an open that finishes meanwhile sees the close and waits for it.
+  const closingRuntime = (async () => {
+    const runtime = found ?? await opening!.catch(() => undefined);
+    if (!runtime) return;
+    if (runtimes().get(path) === runtime) runtimes().delete(path);
+    try { await runtime.harness.close(BACKGROUND_CONTEXT); }
+    finally { await runtime.releaseLock(); }
+  })().finally(() => closing.delete(path));
   closing.set(path, closingRuntime);
   await closingRuntime;
 }

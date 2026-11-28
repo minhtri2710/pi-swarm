@@ -33,7 +33,7 @@ test("a worker's board wait parks across a restart until a post wakes it", async
   const { Harness, createRegistry } = await import("@earendil-works/pi-durable");
   const { openNodeSqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite/node");
   const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
-  const { appendMessage, createSwarmExtension, snapshot } = await import("./index.ts");
+  const { appendMessage, createSwarmExtension, snapshot, Swarm } = await import("./index.ts");
   const dir = await mkdtemp(join(tmpdir(), "pi-swarm-test-"));
   const faux = fauxProvider();
   const models = createModels();
@@ -45,7 +45,7 @@ test("a worker's board wait parks across a restart until a post wakes it", async
     const registry = createRegistry();
     registry.install(swarm);
     const harness = await Harness.open(await openNodeSqliteStorage(join(dir, "swarm.sqlite")), { models: () => models, registry }, BACKGROUND_CONTEXT);
-    ref.value = { harness, registry, models };
+    ref.value = { harness, registry, models, settling: new Set() };
     harness.resume();
     return harness;
   };
@@ -53,6 +53,8 @@ test("a worker's board wait parks across a restart until a post wakes it", async
     let harness = await open();
     const model = faux.getModel();
     const worker = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [swarm] } }, BACKGROUND_CONTEXT);
+    // A registered worker, so its wait is a named one: a post on its channel wakes it without naming it.
+    await harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting" }); }, BACKGROUND_CONTEXT);
     const submissionId = (await worker.submit({ type: "input", content: "wait for the board" }, BACKGROUND_CONTEXT)).id;
     while (!(await harness.inspect(BACKGROUND_CONTEXT)).tasks.some((task) => task.record.state.status === "sleeping")) await new Promise((resolve) => setTimeout(resolve, 10));
     await harness.close(BACKGROUND_CONTEXT);
@@ -83,7 +85,7 @@ test("add refuses review and testCommand without pi-guards, and installs its gua
   delete (globalThis as any)[key];
   await assert.rejects(add({ review: true }), /pi-guards/);
   await assert.rejects(add({}), /unknown or unauthenticated/);
-  await on.session_shutdown({ reason: "quit" }, ctx);
+  // pi-guards arriving while the runtime stays open, as after a /reload that added it: its guards still join.
   const opened: string[] = [];
   (globalThis as any)[key] = { version: 1, extensions: (host: string) => [{ name: `guard-for-${host}` }], init: () => undefined, opened: (host: string) => opened.push(host), closed: () => {} };
   await assert.rejects(add({ review: true }), /unknown or unauthenticated/);
@@ -92,4 +94,236 @@ test("add refuses review and testCommand without pi-guards, and installs its gua
   assert.ok(runtime.registry.snapshot().extension("guard-for-swarm"));
   delete (globalThis as any)[key];
   await on.session_shutdown({ reason: "quit" }, ctx);
+});
+
+test("after a reload a worker's post reaches the live coordinator, not the reloaded-away instance", async () => {
+  const { default: swarm, snapshot, Swarm } = await import("./index.ts");
+  const { fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} } };
+  // An instance whose pi Pi has invalidated throws on every call, as after /reload.
+  const instance = () => {
+    const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
+    const pi = { stale: false, registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}),
+      sendMessage: (message: { content: string }) => { if (pi.stale) throw new Error("This extension ctx is stale after session replacement or reload."); sent.push(message.content); } };
+    swarm(pi as any);
+    return { pi, tools, on, sent };
+  };
+  const old = instance();
+  const runtime = await getRuntime(ctx);
+  await old.tools.swarm.execute("id", { action: "status" }, undefined, undefined, ctx);
+  await old.on.session_shutdown({ reason: "reload" }, ctx);
+  old.pi.stale = true;
+  const fresh = instance();
+  await fresh.tools.swarm.execute("id", { action: "status" }, undefined, undefined, ctx);
+  // A worker in the kept runtime posts through the board extension the old instance installed.
+  const faux = fauxProvider();
+  runtime.models.setProvider(faux.provider);
+  const model = faux.getModel();
+  const board = runtime.registry.snapshot().extension("swarm")!;
+  const worker = await runtime.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [board] } }, BACKGROUND_CONTEXT);
+  await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "working" }); }, BACKGROUND_CONTEXT);
+  faux.setResponses([fauxAssistantMessage(fauxToolCall("swarm", { action: "post", text: "found it" }), { stopReason: "toolUse" }), fauxAssistantMessage("posted")]);
+  await (await worker.submit({ type: "input", content: "report" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+  const transcript = JSON.stringify((await worker.context(BACKGROUND_CONTEXT)).messages);
+  assert.match(transcript, /Posted swarm message #1/);
+  assert.equal((await snapshot(runtime)).messages.length, 1);
+  assert.deepEqual(fresh.sent.map((text) => /found it/.test(text)), [true]);
+  await fresh.on.session_shutdown({ reason: "quit" }, ctx);
+});
+
+test("a post landing while a worker's wait expires reaches the worker", async () => {
+  const { Harness, createRegistry, MemoryStorage } = await import("@earendil-works/pi-durable");
+  const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const { appendMessage, createSwarmExtension, Swarm } = await import("./index.ts");
+  const faux = fauxProvider(), models = createModels();
+  models.setProvider(faux.provider);
+  faux.setResponses([fauxAssistantMessage(fauxToolCall("swarm", { action: "wait", timeoutMs: 100 }), { stopReason: "toolUse" }), fauxAssistantMessage("done")]);
+  const ref: any = {};
+  const board = createSwarmExtension(ref);
+  const registry = createRegistry();
+  registry.install(board);
+  const harness = await Harness.open(new MemoryStorage(), { models: () => models, registry }, BACKGROUND_CONTEXT);
+  ref.value = { harness, registry, models, settling: new Set() };
+  harness.resume();
+  const model = faux.getModel();
+  const worker = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [board] } }, BACKGROUND_CONTEXT);
+  await harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting" }); }, BACKGROUND_CONTEXT);
+  // The expired wait reads the board, then a post lands before the wait gives up its place.
+  const read = harness.snapshot.bind(harness);
+  let reads = 0, posted: Promise<unknown> | undefined;
+  (harness as any).snapshot = async (...args: any[]) => {
+    const value = await read(...(args as [any, any]));
+    if (args[0] === Swarm && ++reads === 2) { posted = appendMessage(ref.value, "coordinator", "main", "@scout here it is"); await posted; }
+    return value;
+  };
+  await (await worker.submit({ type: "input", content: "wait" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+  await posted;
+  // Once: as the wait's result, not also as a steer.
+  assert.equal(JSON.stringify((await worker.context(BACKGROUND_CONTEXT)).messages).match(/here it is/g)?.length, 1);
+  await harness.close(BACKGROUND_CONTEXT);
+});
+
+test("a worker added before pi-guards arrives gets its guards once they are installed", async () => {
+  const { default: swarm } = await import("./index.ts");
+  const { createModels, fauxProvider } = await import("@earendil-works/pi-ai");
+  const { defineExtension } = await import("@earendil-works/pi-durable");
+  const key = Symbol.for("pi-guards.host");
+  delete (globalThis as any)[key];
+  const faux = fauxProvider(), model = faux.getModel();
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  faux.setResponses(Array.from({ length: 4 }, () => () => new Promise(() => {})) as never);
+  await tools.swarm.execute("id", { action: "add", name: "early", brief: "b", model: `${model.provider}/${model.id}` }, undefined, undefined, ctx);
+  const runtime = await getRuntime(ctx);
+  const early = (await runtime.harness.snapshot((await import("./index.ts")).Swarm, BACKGROUND_CONTEXT))!.workers[0];
+  // pi-guards arrives while the runtime stays open.
+  (globalThis as any)[key] = { version: 1, extensions: () => [defineExtension({ name: "guard-late" })], init: () => undefined, opened: () => {}, closed: () => {}, pending: () => [] };
+  await tools.swarm.execute("id", { action: "status" }, undefined, undefined, ctx);
+  const agent = await (await runtime.harness.conversation(early.conversationId as never, BACKGROUND_CONTEXT))!.agent(BACKGROUND_CONTEXT);
+  assert.ok(agent.extensions.some((extension) => extension.name === "guard-late"));
+  delete (globalThis as any)[key];
+  await on.session_shutdown({ reason: "quit" }, ctx);
+});
+
+test("a worker whose run fails with a peer's message queued answers that message instead of staying busy", async () => {
+  const { default: swarm, Swarm } = await import("./index.ts");
+  const { fauxProvider, fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel();
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  let fail!: () => void;
+  const held = new Promise<void>((resolve) => { fail = resolve; });
+  faux.setResponses([
+    async () => { await held; return fauxAssistantMessage("", { stopReason: "error", errorMessage: "invalid request: bad schema" }); },
+    fauxAssistantMessage("got your message"),
+  ] as never);
+  await tools.swarm.execute("id", { action: "add", name: "early", brief: "b", model: `${model.provider}/${model.id}` }, undefined, undefined, ctx);
+  const runtime = await getRuntime(ctx);
+  while (faux.state.callCount < 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  // A peer's message steers the busy worker, then its run fails.
+  await tools.swarm.execute("id", { action: "post", text: "@early here is the file" }, undefined, undefined, ctx);
+  fail();
+  const deadline = Date.now() + 5000;
+  let status;
+  while (Date.now() < deadline) {
+    status = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers[0].status;
+    if (status !== "working") break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(status, "waiting");
+  await on.session_shutdown({ reason: "quit" }, ctx);
+});
+
+test("a post after a wait's deadline, before its wake reads the board, reaches the worker once", async () => {
+  const { Harness, createRegistry, MemoryStorage } = await import("@earendil-works/pi-durable");
+  const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const { createSwarmExtension, Swarm } = await import("./index.ts");
+  const faux = fauxProvider(), models = createModels();
+  models.setProvider(faux.provider);
+  faux.setResponses([fauxAssistantMessage(fauxToolCall("swarm", { action: "wait", timeoutMs: 100 }), { stopReason: "toolUse" }), fauxAssistantMessage("done"), fauxAssistantMessage("again"), fauxAssistantMessage("again")]);
+  const ref: any = {};
+  const board = createSwarmExtension(ref);
+  const registry = createRegistry();
+  registry.install(board);
+  const harness = await Harness.open(new MemoryStorage(), { models: () => models, registry }, BACKGROUND_CONTEXT);
+  ref.value = { harness, registry, models, settling: new Set() };
+  harness.resume();
+  const model = faux.getModel();
+  const worker = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [board] } }, BACKGROUND_CONTEXT);
+  const coordinator = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [board] } }, BACKGROUND_CONTEXT);
+  await harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting" }); }, BACKGROUND_CONTEXT);
+  // The wake's first read of the board waits until a post through the tool has landed past the deadline.
+  const read = harness.snapshot.bind(harness);
+  let reads = 0, posted: Promise<unknown> | undefined;
+  const tool = board.tools![0] as any;
+  (harness as any).snapshot = async (...args: any[]) => {
+    if (args[0] === Swarm && ++reads === 2) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      posted = tool.execute({ action: "post", text: "@scout here it is" }, { conversationId: coordinator.id, taskId: -1 }, BACKGROUND_CONTEXT);
+      await posted;
+    }
+    return read(...(args as [any, any]));
+  };
+  await (await worker.submit({ type: "input", content: "wait" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+  await posted;
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const idle = async () => { while ((await harness.inspect(BACKGROUND_CONTEXT)).tasks.some(({ record }) => record.conversationId === worker.id && record.state.status !== "terminal")) await new Promise((resolve) => setTimeout(resolve, 20)); };
+  await idle();
+  assert.equal(JSON.stringify((await worker.context(BACKGROUND_CONTEXT)).messages).match(/here it is/g)?.length, 1);
+  await harness.close(BACKGROUND_CONTEXT);
+});
+
+test("a mention posted right after another post woke a worker's wait reaches the worker once", async () => {
+  const { Harness, createRegistry, MemoryStorage } = await import("@earendil-works/pi-durable");
+  const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const { createSwarmExtension, Swarm } = await import("./index.ts");
+  const faux = fauxProvider(), models = createModels();
+  models.setProvider(faux.provider);
+  faux.setResponses([fauxAssistantMessage(fauxToolCall("swarm", { action: "wait", timeoutMs: 60000 }), { stopReason: "toolUse" }), fauxAssistantMessage("done"), fauxAssistantMessage("again"), fauxAssistantMessage("again")]);
+  const ref: any = {};
+  const board = createSwarmExtension(ref);
+  const registry = createRegistry();
+  registry.install(board);
+  const harness = await Harness.open(new MemoryStorage(), { models: () => models, registry }, BACKGROUND_CONTEXT);
+  ref.value = { harness, registry, models, settling: new Set() };
+  harness.resume();
+  const model = faux.getModel();
+  const agent = { model: { provider: model.provider, modelId: model.id }, extensions: [board] };
+  const worker = await harness.createConversation({ ownership: { kind: "ownerless" }, agent }, BACKGROUND_CONTEXT);
+  const coordinator = await harness.createConversation({ ownership: { kind: "ownerless" }, agent }, BACKGROUND_CONTEXT);
+  await harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting" }); }, BACKGROUND_CONTEXT);
+  const run = await worker.submit({ type: "input", content: "wait" }, BACKGROUND_CONTEXT);
+  while (!(await harness.inspect(BACKGROUND_CONTEXT)).tasks.some(({ record }) => record.state.status === "sleeping")) await new Promise((resolve) => setTimeout(resolve, 10));
+  // The first post wakes the wait; the second lands before the wake reads the board.
+  const tool = board.tools![0] as any, post = (text: string) => tool.execute({ action: "post", text }, { conversationId: coordinator.id, taskId: -1 }, BACKGROUND_CONTEXT);
+  await Promise.all([post("first"), post("@scout urgent")]);
+  await run.wait(BACKGROUND_CONTEXT);
+  while ((await harness.inspect(BACKGROUND_CONTEXT)).tasks.some(({ record }) => record.conversationId === worker.id && record.state.status !== "terminal")) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(JSON.stringify((await worker.context(BACKGROUND_CONTEXT)).messages).match(/@scout urgent/g)?.length, 1);
+  await harness.close(BACKGROUND_CONTEXT);
+});
+
+test("a mention a wait took over reaches the worker when the wait is aborted before returning it", async () => {
+  const { Harness, createRegistry, MemoryStorage } = await import("@earendil-works/pi-durable");
+  const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const { createSwarmExtension, Swarm } = await import("./index.ts");
+  const faux = fauxProvider(), models = createModels();
+  models.setProvider(faux.provider);
+  faux.setResponses([fauxAssistantMessage(fauxToolCall("swarm", { action: "wait", timeoutMs: 60000 }), { stopReason: "toolUse" }), fauxAssistantMessage("done"), fauxAssistantMessage("again"), fauxAssistantMessage("again")]);
+  const ref: any = {};
+  const board = createSwarmExtension(ref);
+  const registry = createRegistry();
+  registry.install(board);
+  const harness = await Harness.open(new MemoryStorage(), { models: () => models, registry }, BACKGROUND_CONTEXT);
+  ref.value = { harness, registry, models, settling: new Set() };
+  harness.resume();
+  const model = faux.getModel();
+  const agent = { model: { provider: model.provider, modelId: model.id }, extensions: [board] };
+  const worker = await harness.createConversation({ ownership: { kind: "ownerless" }, agent }, BACKGROUND_CONTEXT);
+  const coordinator = await harness.createConversation({ ownership: { kind: "ownerless" }, agent }, BACKGROUND_CONTEXT);
+  await harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting" }); }, BACKGROUND_CONTEXT);
+  const run = await worker.submit({ type: "input", content: "wait" }, BACKGROUND_CONTEXT);
+  const sleeping = async () => (await harness.inspect(BACKGROUND_CONTEXT)).tasks.find(({ record }) => record.state.status === "sleeping");
+  while (!(await sleeping())) await new Promise((resolve) => setTimeout(resolve, 10));
+  const waitTask = (await sleeping())!.record.id;
+  // The woken wait is held at its first read until the post has landed and the wait is aborted.
+  const read = harness.snapshot.bind(harness), tool = board.tools![0] as any;
+  let reads = 0, aborted: Promise<unknown> | undefined;
+  (harness as any).snapshot = async (...args: any[]) => {
+    if (args[0] === Swarm && ++reads === 2) aborted = harness.abortTask(waitTask, BACKGROUND_CONTEXT);
+    return read(...(args as [any, any]));
+  };
+  await tool.execute({ action: "post", text: "@scout here it is" }, { conversationId: coordinator.id, taskId: -1 }, BACKGROUND_CONTEXT);
+  await run.wait(BACKGROUND_CONTEXT).catch(() => {});
+  await aborted?.catch(() => {});
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  while ((await harness.inspect(BACKGROUND_CONTEXT)).tasks.some(({ record }) => record.conversationId === worker.id && record.state.status !== "terminal")) await new Promise((resolve) => setTimeout(resolve, 20));
+  const text = JSON.stringify((await worker.context(BACKGROUND_CONTEXT)).messages);
+  assert.equal(text.match(/here it is/g)?.length, 1);
+  await harness.close(BACKGROUND_CONTEXT);
 });

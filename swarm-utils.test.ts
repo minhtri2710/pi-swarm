@@ -24,7 +24,8 @@ test("a late submission watcher cannot mark a newer worker task as waiting", () 
   assert.equal(worker.status, "failed");
 });
 
-test("durable board selection applies cursor, channel, and worker mention filters", () => {
+test("durable board selection applies cursor and channel, and leaves out the reader's own posts", () => {
   assert.deepEqual(selectMessages(rows, "main", 1, "worker"), [rows[2]]);
+  assert.deepEqual(selectMessages(rows, undefined, 0, "Worker"), [rows[0], rows[2]]);
   assert.deepEqual(selectMessages(rows, undefined, 0), rows);
 });
