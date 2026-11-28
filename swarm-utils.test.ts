@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission } from "./swarm-utils.ts";
+import { mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, type BoardMessage } from "./swarm-utils.ts";
 
 const rows = [
   { seq: 1, id: "a", workerId: "lead", channel: "main", text: "hello", mentions: ["worker"], timestamp: "now" },
@@ -28,4 +28,22 @@ test("durable board selection applies cursor and channel, and leaves out the rea
   assert.deepEqual(selectMessages(rows, "main", 1, "worker"), [rows[2]]);
   assert.deepEqual(selectMessages(rows, undefined, 0, "Worker"), [rows[0], rows[2]]);
   assert.deepEqual(selectMessages(rows, undefined, 0), rows);
+});
+
+test("the board overview counts workers by state and lists each with its latest post, newest activity first", () => {
+  const row = (seq: number, workerId: string, text: string): BoardMessage => ({ seq, id: String(seq), workerId, channel: "main", text, mentions: [], timestamp: "" });
+  const workers = [
+    { name: "api", id: "a1", status: "working" as const },
+    { name: "ui", id: "u1", status: "waiting" as const },
+    { name: "db", id: "d1", status: "working" as const },
+    { name: "old", id: "o1", status: "stopped" as const },
+  ];
+  assert.deepEqual(overview(workers, [row(1, "a1", "starting"), row(2, "u1", "done:\n  forms"), row(3, "a1", "tests pass")], new Set(["d1"])), [
+    "Overview · 4 workers · 1 working · 1 awaiting approval · 1 waiting · 1 stopped",
+    "  api · working · #3: tests pass",
+    "  ui · waiting · #2: done: forms",
+    "  db · awaiting approval",
+    "  old · stopped",
+  ]);
+  assert.deepEqual(overview([], []), []);
 });
