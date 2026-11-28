@@ -25,9 +25,11 @@ export function overview(workers: readonly { name: string; id: string; status: W
   const state = (worker: (typeof workers)[number]) => worker.status === "working" && approval.has(worker.id) ? "approval" : worker.status;
   const counts = ORDER.map((name) => [name, workers.filter((worker) => state(worker) === name).length] as const).filter(([, count]) => count);
   const last = new Map<string, BoardMessage>();
-  for (const message of messages) last.set(message.workerId, message);
-  const rows = [...workers].sort((a, b) => (last.get(b.id)?.seq ?? 0) - (last.get(a.id)?.seq ?? 0)).map((worker) => {
-    const post = last.get(worker.id);
+  // A post's author is the worker's name, as the board tool records it.
+  for (const message of messages) last.set(message.workerId.toLowerCase(), message);
+  const postOf = (worker: (typeof workers)[number]) => last.get(worker.name.toLowerCase());
+  const rows = [...workers].sort((a, b) => (postOf(b)?.seq ?? 0) - (postOf(a)?.seq ?? 0)).map((worker) => {
+    const post = postOf(worker);
     const label = state(worker) === "approval" ? "awaiting approval" : state(worker);
     return `  ${worker.name} · ${label}${post ? ` · #${post.seq}: ${post.text.replace(/\s+/g, " ").slice(0, 80)}` : ""}`;
   });

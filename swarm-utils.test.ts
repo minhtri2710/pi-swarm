@@ -38,7 +38,7 @@ test("the board overview counts workers by state and lists each with its latest 
     { name: "db", id: "d1", status: "working" as const },
     { name: "old", id: "o1", status: "stopped" as const },
   ];
-  assert.deepEqual(overview(workers, [row(1, "a1", "starting"), row(2, "u1", "done:\n  forms"), row(3, "a1", "tests pass")], new Set(["d1"])), [
+  assert.deepEqual(overview(workers, [row(1, "api", "starting"), row(2, "UI", "done:\n  forms"), row(3, "api", "tests pass"), row(4, "coordinator", "go")], new Set(["d1"])), [
     "Overview · 4 workers · 1 working · 1 awaiting approval · 1 waiting · 1 stopped",
     "  api · working · #3: tests pass",
     "  ui · waiting · #2: done: forms",
