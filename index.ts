@@ -6,8 +6,8 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import { defineDoc, defineExtension, defineSignal, defineTool, type CompactionSettings, type Conversation, type ConversationId, type SubmissionId, type TaskId, type ToolExecutionApi, type Extension, type ToolPark, type ToolRegistration } from "@earendil-works/pi-durable";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { replaceControlCharacters } from "@earendil-works/pi-tui";
-import { closeRuntime, getRuntime as openRuntime, hasRuntime, type DurableRuntime } from "./durable-runtime.ts";
-import { mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, type BoardMessage } from "./swarm-utils.ts";
+import { closeRuntime, getRuntime as openRuntime, hasRuntime, isOpen, type DurableRuntime } from "./durable-runtime.ts";
+import { checkWorkerName, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, type BoardMessage } from "./swarm-utils.ts";
 
 type WorkerRecord = { id: string; name: string; model: string; thinking: string; brief: string; conversationId: number; submissionId: number; status: "working" | "waiting" | "stopped" | "failed" };
 type SwarmState = { workers: WorkerRecord[]; messages: BoardMessage[]; sequence: number } & Record<string, JsonValue>;
@@ -18,7 +18,7 @@ export const Swarm = defineDoc<SwarmState>({ kind: "swarm.state", version: 1, sc
  * replaces it.
  */
 type Waiter = { taskId: number; cursor: number; channel?: string; name?: string; held?: number[]; returned?: true };
-const Waiters = defineDoc<{ waiters: Waiter[] } & Record<string, JsonValue>>({ kind: "swarm.waiters", version: 1, scope: "session", initial: () => ({ waiters: [] }), checkpointWhen: (_value, _ops, info) => info.deltasSinceBase > 64 });
+export const Waiters = defineDoc<{ waiters: Waiter[] } & Record<string, JsonValue>>({ kind: "swarm.waiters", version: 1, scope: "session", initial: () => ({ waiters: [] }), checkpointWhen: (_value, _ops, info) => info.deltasSinceBase > 64 });
 const BoardPosted = defineSignal({ name: "swarm.board-posted", version: 1, schema: Type.Object({ seq: Type.Integer() }) });
 type WaitCheckpoint = { cursor: number };
 const MAX_WORKERS = 8;
@@ -130,10 +130,12 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: any, co
   const runtime = requireRuntime(ref), caller = api.conversationId;
   const state = await snapshot(runtime);
   const worker = state.workers.find((item) => item.conversationId === caller);
-  const author = worker?.name ?? "coordinator";
   if (args.action === "post") {
+    // The coordinator posts through the Pi tool; any other poster here must be a known worker.
+    if (!worker) throw new Error("Only swarm workers can post on the board");
+    const author = worker.name;
     const { message, woken } = await appendMessage(runtime, author, args.channel ?? "main", args.text ?? "");
-    if (worker) ref.notifyCoordinator?.(message);
+    ref.notifyCoordinator?.(message);
     await deliver(runtime, recipientsOf(state.workers, message, caller), message, woken, author);
     return { output: `Posted swarm message #${message.seq} on @${message.channel}.` };
   }
@@ -174,9 +176,6 @@ export function createSwarmExtension(ref: RuntimeRef) {
     return { output: [{ type: "text", text: result.output }], structuredOutput: { result: result.output } };
   }, async cancel(_args, api, context) { await dropWaiter(ref, api, context); } });
   return defineExtension({ name: "swarm", tools: [board] });
-}
-async function setWorkerStatus(runtime: DurableRuntime, id: string, status: WorkerRecord["status"]) {
-  await runtime.harness.commit(async (tx) => { const worker = (await tx.doc(Swarm)).workers.find((item) => item.id === id); if (worker) worker.status = status; }, BACKGROUND_CONTEXT);
 }
 async function submitToWorker(runtime: DurableRuntime, conversation: Conversation, worker: WorkerRecord, content: string) {
   await conversation.commit(async (tx) => {
@@ -220,7 +219,10 @@ async function ensureRuntime(ctx: ExtensionContext, ref: RuntimeRef, board: Exte
   const extensions = [CodingTools, board, ...(guards()?.extensions("swarm") ?? [])] as Extension<ToolRegistration>[];
   // Every call, not only the first: the cached runtime then takes the session's current models, and an install of an
   // extension it already has publishes nothing.
-  ref.value = await openRuntime(ctx, extensions);
+  const runtime = await openRuntime(ctx, extensions);
+  // A shutdown that ran meanwhile dropped the reference; a closed runtime must not take it back.
+  if (!isOpen(ctx, runtime)) throw new Error("Durable swarm runtime closed");
+  ref.value = runtime;
   // Also every call: a pi-guards instance started by /reload knows no harness until told, and the same one is a no-op.
   guards()?.opened("swarm", ref.value.harness, defineSignal);
   return ref.value;
@@ -255,7 +257,7 @@ export default function (pi: ExtensionAPI) {
         case "add": {
           if (!params.name || !params.brief) throw new Error("add requires name and brief");
           if ((params.review || params.testCommand?.trim()) && !guards()) throw new Error("review and testCommand need the pi-guards extension; install it with pi install, then restart Pi");
-          if (!/^[a-z0-9][a-z0-9_-]{0,47}$/i.test(params.name)) throw new Error("Worker names must use letters, digits, _ or -");
+          checkWorkerName(params.name);
           if (state.workers.filter((item) => item.status !== "stopped").length >= MAX_WORKERS) throw new Error(`At most ${MAX_WORKERS} workers are allowed`);
           if (state.workers.some((item) => item.name.toLowerCase() === params.name!.toLowerCase() && item.status !== "stopped")) throw new Error(`Worker ${params.name} already exists`);
           const modelSpec = params.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "");
@@ -292,8 +294,13 @@ export default function (pi: ExtensionAPI) {
         }
         case "stop": {
           if (!worker) throw new Error("stop requires an existing worker name");
-          // Marked first, so a post landing while the abort runs cannot hand the worker new input.
-          await setWorkerStatus(runtime, worker.id, "stopped");
+          // Marked first, so a post landing while the abort runs cannot hand the worker new input. Its returned waits go
+          // too: no later wait of this worker replaces them. One still parked leaves when the abort cancels it.
+          await runtime.harness.commit(async (tx) => {
+            const target = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id), parked = await tx.doc(Waiters);
+            if (target) target.status = "stopped";
+            parked.waiters = parked.waiters.filter((waiter) => !(waiter.returned && waiter.name === worker.name)).map((waiter) => ({ ...waiter }));
+          }, BACKGROUND_CONTEXT);
           const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
           await conversation?.abort(BACKGROUND_CONTEXT);
           return { content: [{ type: "text", text: `Stopped ${worker.name} (${worker.id}).` }], details: { worker: worker.id } };

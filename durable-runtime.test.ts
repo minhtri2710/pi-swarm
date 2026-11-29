@@ -236,7 +236,7 @@ test("a post after a wait's deadline, before its wake reads the board, reaches t
   const model = faux.getModel();
   const worker = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [board] } }, BACKGROUND_CONTEXT);
   const coordinator = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [board] } }, BACKGROUND_CONTEXT);
-  await harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting" }); }, BACKGROUND_CONTEXT);
+  await harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting" }, { id: "l1", name: "lead", model: "m", thinking: "off", brief: "b", conversationId: coordinator.id, submissionId: 0, status: "waiting" }); }, BACKGROUND_CONTEXT);
   // The wake's first read of the board waits until a post through the tool has landed past the deadline.
   const read = harness.snapshot.bind(harness);
   let reads = 0, posted: Promise<unknown> | undefined;
@@ -276,7 +276,7 @@ test("a mention posted right after another post woke a worker's wait reaches the
   const agent = { model: { provider: model.provider, modelId: model.id }, extensions: [board] };
   const worker = await harness.createConversation({ ownership: { kind: "ownerless" }, agent }, BACKGROUND_CONTEXT);
   const coordinator = await harness.createConversation({ ownership: { kind: "ownerless" }, agent }, BACKGROUND_CONTEXT);
-  await harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting" }); }, BACKGROUND_CONTEXT);
+  await harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting" }, { id: "l1", name: "lead", model: "m", thinking: "off", brief: "b", conversationId: coordinator.id, submissionId: 0, status: "waiting" }); }, BACKGROUND_CONTEXT);
   const run = await worker.submit({ type: "input", content: "wait" }, BACKGROUND_CONTEXT);
   while (!(await harness.inspect(BACKGROUND_CONTEXT)).tasks.some(({ record }) => record.state.status === "sleeping")) await new Promise((resolve) => setTimeout(resolve, 10));
   // The first post wakes the wait; the second lands before the wake reads the board.
@@ -306,7 +306,7 @@ test("a mention a wait took over reaches the worker when the wait is aborted bef
   const agent = { model: { provider: model.provider, modelId: model.id }, extensions: [board] };
   const worker = await harness.createConversation({ ownership: { kind: "ownerless" }, agent }, BACKGROUND_CONTEXT);
   const coordinator = await harness.createConversation({ ownership: { kind: "ownerless" }, agent }, BACKGROUND_CONTEXT);
-  await harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting" }); }, BACKGROUND_CONTEXT);
+  await harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting" }, { id: "l1", name: "lead", model: "m", thinking: "off", brief: "b", conversationId: coordinator.id, submissionId: 0, status: "waiting" }); }, BACKGROUND_CONTEXT);
   const run = await worker.submit({ type: "input", content: "wait" }, BACKGROUND_CONTEXT);
   const sleeping = async () => (await harness.inspect(BACKGROUND_CONTEXT)).tasks.find(({ record }) => record.state.status === "sleeping");
   while (!(await sleeping())) await new Promise((resolve) => setTimeout(resolve, 10));
@@ -326,4 +326,82 @@ test("a mention a wait took over reaches the worker when the wait is aborted bef
   const text = JSON.stringify((await worker.context(BACKGROUND_CONTEXT)).messages);
   assert.equal(text.match(/here it is/g)?.length, 1);
   await harness.close(BACKGROUND_CONTEXT);
+});
+
+test("a shutdown while an open is pending closes that runtime and does not reopen it", async () => {
+  const ctx = context(`memory-${crypto.randomUUID()}`);
+  const opening = getRuntime(ctx);
+  await closeRuntime(ctx);
+  await assert.rejects(opening, /closed while opening/);
+  assert.equal(await hasRuntime(ctx), false);
+  // A tool call racing the shutdown of an open runtime does not hand the closed one back to the board.
+  const { default: swarm } = await import("./index.ts");
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  await tools.swarm.execute("id", { action: "status" }, undefined, undefined, ctx);
+  const racing = tools.swarm.execute("id", { action: "status" }, undefined, undefined, ctx);
+  await on.session_shutdown({ reason: "quit" }, ctx);
+  await assert.rejects(racing, /closed/);
+  assert.equal((globalThis as any)[Symbol.for("pi-swarm.ref")].value, undefined);
+});
+
+test("a failed open closes its storage and releases the lock; a lock left by a dead process is reclaimed", async () => {
+  const { mkdtemp, readdir, rm, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { spawnSync } = await import("node:child_process");
+  const { Harness } = await import("@earendil-works/pi-durable");
+  const dir = await mkdtemp(join(tmpdir(), "pi-swarm-lock-"));
+  const ctx = { ...context(`disk-${crypto.randomUUID()}`), sessionManager: { getSessionId: () => "disk", getSessionDir: () => dir } };
+  const real = Harness.open;
+  let storage: any;
+  try {
+    (Harness as any).open = async (opened: any) => { storage = opened; throw new Error("open failed"); };
+    await assert.rejects(getRuntime(ctx), /open failed/);
+    (Harness as any).open = real;
+    assert.equal(storage.closed, true);
+    assert.deepEqual((await readdir(dir)).filter((name) => name.endsWith(".lock")), []);
+    // A lock whose process has exited.
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
+    const sqlite = (await readdir(dir)).find((name) => name.endsWith(".sqlite"))!;
+    await writeFile(join(dir, `${sqlite}.lock`), String(dead));
+    await getRuntime(ctx);
+    await closeRuntime(ctx);
+    assert.deepEqual((await readdir(dir)).filter((name) => name.endsWith(".lock")), []);
+  } finally {
+    (Harness as any).open = real;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a post from a conversation that is no swarm worker is refused", async () => {
+  const { Harness, createRegistry, MemoryStorage } = await import("@earendil-works/pi-durable");
+  const { createModels } = await import("@earendil-works/pi-ai");
+  const { createSwarmExtension, snapshot } = await import("./index.ts");
+  const ref: any = {}, board = createSwarmExtension(ref), registry = createRegistry(), models = createModels();
+  registry.install(board);
+  const harness = await Harness.open(new MemoryStorage(), { models: () => models, registry }, BACKGROUND_CONTEXT);
+  ref.value = { harness, registry, models, settling: new Set() };
+  const tool = board.tools![0] as any;
+  await assert.rejects(tool.execute({ action: "post", text: "@all I am the coordinator" }, { conversationId: 12345, taskId: -1 }, BACKGROUND_CONTEXT), /Only swarm workers/);
+  assert.equal((await snapshot(ref.value)).messages.length, 0);
+  await harness.close(BACKGROUND_CONTEXT);
+});
+
+test("stopping a worker drops its returned waits", async () => {
+  const { default: swarm, Waiters } = await import("./index.ts");
+  const { fauxProvider } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel();
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  faux.setResponses(Array.from({ length: 4 }, () => () => new Promise(() => {})) as never);
+  await tools.swarm.execute("id", { action: "add", name: "early", brief: "b", model: `${model.provider}/${model.id}` }, undefined, undefined, ctx);
+  const runtime = await getRuntime(ctx);
+  await runtime.harness.commit(async (tx) => { (await tx.doc(Waiters)).waiters.push({ taskId: 99, cursor: 0, name: "early", returned: true }, { taskId: 98, cursor: 0, name: "other", returned: true }); }, BACKGROUND_CONTEXT);
+  await tools.swarm.execute("id", { action: "stop", name: "early" }, undefined, undefined, ctx);
+  assert.deepEqual((await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT))!.waiters.map((waiter) => waiter.name), ["other"]);
+  await on.session_shutdown({ reason: "quit" }, ctx);
 });

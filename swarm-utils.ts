@@ -12,7 +12,13 @@ export function selectMessages(messages: readonly BoardMessage[], channel?: stri
   return messages.filter((row) => row.seq > since && (!channel || row.channel === channel) && (!author || row.workerId.toLowerCase() !== author.toLowerCase()));
 }
 export function mentionsIn(text: string): string[] {
-  return [...new Set((text.match(/@[a-z0-9_-]+|@all/gi) ?? []).map((value) => value.slice(1).toLowerCase()))];
+  // Only an @ that starts a word, so `foo@scout.com` names no one.
+  return [...new Set((text.match(/(?<!\w)@[a-z0-9_-]+/gi) ?? []).map((value) => value.slice(1).toLowerCase()))];
+}
+/** Throws unless `name` can name a worker: `coordinator` and `all` are the board's own author and broadcast. */
+export function checkWorkerName(name: string) {
+  if (!/^[a-z0-9][a-z0-9_-]{0,47}$/i.test(name)) throw new Error("Worker names must use letters, digits, _ or -");
+  if (/^(coordinator|all)$/i.test(name)) throw new Error(`Worker name ${name} is reserved`);
 }
 
 const ORDER = ["working", "approval", "waiting", "failed", "stopped"] as const;
