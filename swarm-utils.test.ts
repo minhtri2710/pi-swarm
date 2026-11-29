@@ -56,3 +56,8 @@ test("the board overview counts workers by state and lists each with its latest 
   ]);
   assert.deepEqual(overview([], []), []);
 });
+
+test("a worker that took a stopped worker's name shows only its own posts", () => {
+  const row = (seq: number, workerId: string, text: string): BoardMessage => ({ seq, id: String(seq), workerId, channel: "main", text, mentions: [], timestamp: "" });
+  assert.deepEqual(overview([{ name: "api", id: "a2", status: "working", joined: 1 }], [row(1, "api", "old work")]), ["Overview · 1 workers · 1 working", "  api · working"]);
+});

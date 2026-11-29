@@ -26,14 +26,13 @@ const ORDER = ["working", "approval", "waiting", "failed", "stopped"] as const;
  * The board's overview: how many workers are in each state, then each worker with its state and latest board post,
  * newest activity first. `approval` names the workers whose call pi-guards parked; they count as awaiting approval.
  */
-export function overview(workers: readonly { name: string; id: string; status: WorkerSubmission["status"] }[], messages: readonly BoardMessage[], approval: ReadonlySet<string> = new Set()): string[] {
+export function overview(workers: readonly { name: string; id: string; status: WorkerSubmission["status"]; joined?: number }[], messages: readonly BoardMessage[], approval: ReadonlySet<string> = new Set()): string[] {
   if (!workers.length) return [];
   const state = (worker: (typeof workers)[number]) => worker.status === "working" && approval.has(worker.id) ? "approval" : worker.status;
   const counts = ORDER.map((name) => [name, workers.filter((worker) => state(worker) === name).length] as const).filter(([, count]) => count);
-  const last = new Map<string, BoardMessage>();
-  // A post's author is the worker's name, as the board tool records it.
-  for (const message of messages) last.set(message.workerId.toLowerCase(), message);
-  const postOf = (worker: (typeof workers)[number]) => last.get(worker.name.toLowerCase());
+  // A post's author is the worker's name, as the board tool records it; a post from before the worker joined is by an
+  // earlier worker of that name.
+  const postOf = (worker: (typeof workers)[number]) => messages.findLast((message) => message.seq > (worker.joined ?? 0) && message.workerId.toLowerCase() === worker.name.toLowerCase());
   const rows = [...workers].sort((a, b) => (postOf(b)?.seq ?? 0) - (postOf(a)?.seq ?? 0)).map((worker) => {
     const post = postOf(worker);
     const label = state(worker) === "approval" ? "awaiting approval" : state(worker);

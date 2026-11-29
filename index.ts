@@ -9,7 +9,8 @@ import { replaceControlCharacters } from "@earendil-works/pi-tui";
 import { closeRuntime, getRuntime as openRuntime, hasRuntime, isOpen, type DurableRuntime } from "./durable-runtime.ts";
 import { checkWorkerName, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, type BoardMessage } from "./swarm-utils.ts";
 
-type WorkerRecord = { id: string; name: string; model: string; thinking: string; brief: string; conversationId: number; submissionId: number; status: "working" | "waiting" | "stopped" | "failed" };
+/** `joined`: the board's sequence when it was added; earlier posts under its name are a predecessor's. */
+type WorkerRecord = { id: string; name: string; model: string; thinking: string; brief: string; conversationId: number; submissionId: number; status: "working" | "waiting" | "stopped" | "failed"; joined?: number };
 type SwarmState = { workers: WorkerRecord[]; messages: BoardMessage[]; sequence: number } & Record<string, JsonValue>;
 export const Swarm = defineDoc<SwarmState>({ kind: "swarm.state", version: 1, scope: "session", initial: () => ({ workers: [], messages: [], sequence: 0 }), checkpointWhen: (_value, _ops, info) => info.deltasSinceBase > 64 });
 /**
@@ -26,7 +27,14 @@ const MAX_TURNS = 100;
 const MAX_MESSAGES = 10_000;
 const stateSchema = Type.Object({ action: Type.Union([Type.Literal("post"), Type.Literal("read"), Type.Literal("wait")]), channel: Type.Optional(Type.String({ maxLength: 64 })), text: Type.Optional(Type.String({ maxLength: 8000 })), since: Type.Optional(Type.Integer({ minimum: 0 })), timeoutMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 120000 })) });
 const managerSchema = Type.Object({ action: Type.Union([Type.Literal("status"), Type.Literal("models"), Type.Literal("add"), Type.Literal("model"), Type.Literal("stop"), Type.Literal("post"), Type.Literal("read"), Type.Literal("wait"), Type.Literal("transcript")]), name: Type.Optional(Type.String({ minLength: 1, maxLength: 48 })), brief: Type.Optional(Type.String({ maxLength: 12000 })), model: Type.Optional(Type.String()), thinking: Type.Optional(Type.String()), channel: Type.Optional(Type.String({ maxLength: 64 })), text: Type.Optional(Type.String({ maxLength: 8000 })), since: Type.Optional(Type.Integer({ minimum: 0 })), timeoutMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 120000 })), review: Type.Optional(Type.Boolean({ description: "add: a reviewer checks each answer and may send the worker back, at most twice." })), testCommand: Type.Optional(Type.String({ maxLength: 500, description: "add: shell command run after the worker edits files; a failure sends it back, at most twice." })) });
-export type RuntimeRef = { value?: DurableRuntime; notifyCoordinator?: (message: BoardMessage) => void };
+export type RuntimeRef = { value?: DurableRuntime; notifyCoordinator?: (message: BoardMessage) => void; board?: Extension };
+/**
+ * One per session, process-wide: a runtime kept across /reload keeps the board the first instance installed, whose posts
+ * must reach whichever instance is live now. Per session, as sessions sharing a process each have their own runtime, and a
+ * board tool must read only its own.
+ */
+const refs: Map<string, RuntimeRef> = ((globalThis as Record<symbol, any>)[Symbol.for("pi-swarm.refs")] ??= new Map());
+export function refFor(ctx: ExtensionContext) { const id = ctx.sessionManager.getSessionId(); let ref = refs.get(id); if (!ref) { ref = {}; ref.board = createSwarmExtension(ref); refs.set(id, ref); } return ref; }
 function requireRuntime(ref: RuntimeRef) { if (!ref.value) throw new Error("Durable swarm runtime is not initialized"); return ref.value; }
 async function nextBoardRows(runtime: DurableRuntime, channel: string | undefined, cursor: number, timeoutMs: number, signal: AbortSignal | undefined) {
   await runtime.harness.commit(async (tx) => { await tx.doc(Swarm); }, BACKGROUND_CONTEXT);
@@ -115,8 +123,26 @@ async function dropWaiter(ref: RuntimeRef, api: ToolExecutionApi, context: Conte
     return [...own?.held ?? []];
   }, context);
   const runtime = ref.value;
-  if (!held.length || !runtime) return;
-  const state = await snapshot(runtime), worker = state.workers.find((item) => item.conversationId === api.conversationId);
+  if (runtime) await deliverHeld(runtime, held, (worker) => worker.conversationId === api.conversationId);
+}
+/**
+ * After a restart: a wait cut off before its park was stored ends without its cancel, so its entry stays with the
+ * posts it took over. Once its task ends, an entry neither its wake nor its cancel took goes, and its posts are steered.
+ */
+async function reclaimWaiter(runtime: DurableRuntime, taskId: number) {
+  try { await runtime.harness.waitForTask(taskId as TaskId, BACKGROUND_CONTEXT); }
+  catch (error) { if (await runtime.harness.getTask(taskId as TaskId, BACKGROUND_CONTEXT)) throw error; }
+  const stranded = await runtime.harness.commit(async (tx) => {
+    const parked = await tx.doc(Waiters), own = parked.waiters.find((waiter) => waiter.taskId === taskId && !waiter.returned);
+    if (!own) return undefined;
+    parked.waiters = parked.waiters.filter((waiter) => waiter !== own);
+    return { name: own.name, held: [...own.held ?? []] };
+  }, BACKGROUND_CONTEXT);
+  if (stranded?.name && stranded.held.length) await deliverHeld(runtime, stranded.held, (worker) => worker.name === stranded.name);
+}
+async function deliverHeld(runtime: DurableRuntime, held: readonly number[], owns: (worker: WorkerRecord) => boolean) {
+  if (!held.length) return;
+  const state = await snapshot(runtime), worker = state.workers.find(owns);
   if (!worker || worker.status === "stopped") return;
   const missed = state.messages.filter((message) => held.includes(message.seq) && (message.mentions.includes("all") || message.mentions.includes(worker.name.toLowerCase())));
   const conversation = missed.length ? await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT) : undefined;
@@ -212,11 +238,11 @@ async function settleWorker(runtime: DurableRuntime, worker: WorkerRecord) {
 type ParkedCall = { taskId: number; conversationId: number; command: string; reason: string };
 type GuardsHost = { version: 1; extensions(host: string): readonly Extension[]; init(config: { review?: boolean; testCommand?: string }): ((tx: any, id: any) => Promise<void>) | undefined; opened(host: string, harness: unknown, signals: typeof defineSignal): void; closed(host: string): void; pending(host: string): readonly ParkedCall[] };
 const guards = () => { const host = (globalThis as Record<symbol, GuardsHost | undefined>)[Symbol.for("pi-guards.host")]; return host?.version === 1 ? host : undefined; };
-async function ensureRuntime(ctx: ExtensionContext, ref: RuntimeRef, board: Extension) {
+async function ensureRuntime(ctx: ExtensionContext, ref: RuntimeRef) {
   // Read every call, as pi-teamwork does: guards installed by a later /reload join a runtime kept open across it. Workers
   // name no extensions, so each selects every installed one, these guards too, even when created before them. The board
   // stays the first one installed, whose posts reach the live instance through `ref`.
-  const extensions = [CodingTools, board, ...(guards()?.extensions("swarm") ?? [])] as Extension<ToolRegistration>[];
+  const extensions = [CodingTools, ref.board!, ...(guards()?.extensions("swarm") ?? [])] as Extension<ToolRegistration>[];
   // Every call, not only the first: the cached runtime then takes the session's current models, and an install of an
   // extension it already has publishes nothing.
   const runtime = await openRuntime(ctx, extensions);
@@ -232,23 +258,24 @@ function workerStatus(worker: WorkerRecord) {
   const call = worker.status === "working" ? guards()?.pending("swarm").find((item) => item.conversationId === worker.conversationId) : undefined;
   return call ? `awaiting approval: /guards-approve swarm:${call.taskId} (${call.reason}): ${call.command.replace(/\s+/g, " ").slice(0, 100)}` : worker.status;
 }
-async function recoverWorkers(ctx: ExtensionContext, ref: RuntimeRef, board: Extension) {
+async function recoverWorkers(ctx: ExtensionContext, ref: RuntimeRef) {
   if (!(await hasRuntime(ctx))) return;
-  const runtime = await ensureRuntime(ctx, ref, board);
-  const state = await snapshot(runtime);
+  const runtime = await ensureRuntime(ctx, ref);
+  const state = await snapshot(runtime), parked = await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT);
   for (const worker of state.workers.filter((item) => item.status === "working")) void settleWorker(runtime, worker);
+  // A stop marks the worker before it aborts it: one cut off between the two left it running.
+  for (const worker of state.workers.filter((item) => item.status === "stopped")) void runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT).then((conversation) => conversation?.abort(BACKGROUND_CONTEXT)).catch(() => {});
+  for (const waiter of parked?.waiters.filter((item) => !item.returned) ?? []) void reclaimWaiter(runtime, waiter.taskId).catch(() => {});
 }
 
 export default function (pi: ExtensionAPI) {
-  // One per process: a runtime kept across /reload keeps the board the first instance installed, and that board's
-  // posts must reach whichever instance is live now, so each instance sets the notifier here.
-  const ref: RuntimeRef = ((globalThis as Record<symbol, RuntimeRef | undefined>)[Symbol.for("pi-swarm.ref")] ??= {});
+  // Each instance takes its session's posts, set wherever it reaches the session, so a reloaded one takes them over.
+  const live = (ctx: ExtensionContext) => { const ref = refFor(ctx); ref.notifyCoordinator = notify; return ref; };
   // Worker text reaches the terminal through this message: each line is flattened so no escape sequence runs there.
-  ref.notifyCoordinator = (message) => pi.sendMessage({ customType: "pi-swarm-message", content: `Swarm board #${message.seq} from ${message.workerId} on @${replaceControlCharacters(message.channel)}:\n${message.text.split("\n").map(replaceControlCharacters).join("\n")}`, display: true }, { deliverAs: "followUp", triggerTurn: true });
-  const board = createSwarmExtension(ref);
+  const notify = (message: BoardMessage) => pi.sendMessage({ customType: "pi-swarm-message", content: `Swarm board #${message.seq} from ${message.workerId} on @${replaceControlCharacters(message.channel)}:\n${message.text.split("\n").map(replaceControlCharacters).join("\n")}`, display: true }, { deliverAs: "followUp", triggerTurn: true });
   pi.registerTool({ name: "swarm", label: "Pi Swarm", description: "Manage durable peer Pi conversations and their shared SQLite-backed message board.", parameters: managerSchema,
     async execute(_id, params, signal, _onUpdate, ctx: ExtensionToolContext) {
-      const runtime = await ensureRuntime(ctx, ref, board);
+      const runtime = await ensureRuntime(ctx, live(ctx));
       const state = await snapshot(runtime), name = params.name?.toLowerCase();
       const worker = state.workers.find((item) => item.name.toLowerCase() === name || item.id === params.name);
       switch (params.action) {
@@ -269,6 +296,7 @@ export default function (pi: ExtensionAPI) {
           await conversation.commit(async (tx) => {
             record.submissionId = await conversation.admit(tx, { type: "input", content: params.brief!, requestId: `swarm-${id}` });
             const doc = await tx.doc(Swarm);
+            record.joined = doc.sequence;
             if (doc.workers.some((item) => item.name.toLowerCase() === params.name!.toLowerCase() && item.status !== "stopped")) throw new Error(`Worker ${params.name} already exists`);
             if (doc.workers.filter((item) => item.status !== "stopped").length >= MAX_WORKERS) throw new Error(`At most ${MAX_WORKERS} workers are allowed`);
             const existingIndex = doc.workers.findIndex((item) => item.name.toLowerCase() === params.name!.toLowerCase() && item.status === "stopped");
@@ -331,7 +359,7 @@ export default function (pi: ExtensionAPI) {
     },
   });
   pi.registerCommand("swarm", { description: "Inspect or control durable Pi peer workers", handler: async (args, ctx) => {
-    const runtime = await ensureRuntime(ctx, ref, board);
+    const runtime = await ensureRuntime(ctx, live(ctx));
     const state = await snapshot(runtime), input = args.trim();
     if (!input || input === "status") ctx.ui.notify(state.workers.length ? state.workers.map((item) => replaceControlCharacters(`${item.name} · ${workerStatus(item)} · ${item.model}`)).join("\n") : "No swarm workers.", "info");
     // Workers write the board: each row is flattened so none of its escape sequences reaches the terminal.
@@ -342,8 +370,8 @@ export default function (pi: ExtensionAPI) {
     }
     else ctx.ui.notify("Use swarm actions: add, status, models, model, stop, post, read, wait, transcript.", "info");
   } });
-  pi.on("session_start", (_event, ctx) => { void recoverWorkers(ctx, ref, board).catch((error) => ctx.ui.setStatus("pi-swarm", error instanceof Error ? error.message : String(error))); });
+  pi.on("session_start", (_event, ctx) => { void recoverWorkers(ctx, live(ctx)).catch((error) => ctx.ui.setStatus("pi-swarm", error instanceof Error ? error.message : String(error))); });
   // The reference is dropped before closing, so nothing reaches a runtime while it closes.
-  pi.on("session_shutdown", async (event: any, ctx) => { if (event.reason !== "reload") { guards()?.closed("swarm"); ref.value = undefined; await closeRuntime(ctx); } });
+  pi.on("session_shutdown", async (event: any, ctx) => { if (event.reason !== "reload") { guards()?.closed("swarm"); refFor(ctx).value = undefined; refs.delete(ctx.sessionManager.getSessionId()); await closeRuntime(ctx); } });
 }
 
