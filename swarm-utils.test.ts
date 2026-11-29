@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, type BoardMessage } from "./swarm-utils.ts";
+import { checkWorkerName, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, type BoardMessage } from "./swarm-utils.ts";
 
 const rows = [
   { seq: 1, id: "a", workerId: "lead", channel: "main", text: "hello", mentions: ["worker"], timestamp: "now" },
@@ -10,6 +10,15 @@ const rows = [
 
 test("mentions normalize and deduplicate worker names", () => {
   assert.deepEqual(mentionsIn("Ping @Coder and @all; again @coder"), ["coder", "all"]);
+});
+
+test("an @ inside a word, as in an email address, mentions no one", () => {
+  assert.deepEqual(mentionsIn("mail foo@scout.com, (@lead) and\n@all"), ["lead", "all"]);
+});
+
+test("coordinator and all cannot name a worker, in any case", () => {
+  for (const name of ["coordinator", "ALL", "Coordinator"]) assert.throws(() => checkWorkerName(name), /reserved/, name);
+  assert.doesNotThrow(() => checkWorkerName("coordinator-2"));
 });
 
 test("a late submission watcher cannot mark a newer worker task as waiting", () => {

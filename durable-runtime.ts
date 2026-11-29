@@ -4,7 +4,7 @@ import { closeSync, openSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, createProvider, type Api, type AssistantMessageEventStream, type Model, type MutableModels, type ProviderStreams } from "@earendil-works/pi-ai";
-import { Harness, MemoryStorage, createRegistry, type Extension, type Harness as DurableHarness, type Registry, type ToolRegistration } from "@earendil-works/pi-durable";
+import { Harness, MemoryStorage, createRegistry, type Extension, type Harness as DurableHarness, type Registry, type Storage, type ToolRegistration } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import type { ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
@@ -68,11 +68,9 @@ export async function getRuntime(ctx: ExtensionContext, extensions: readonly Ext
     if (!opening) { opening = createRuntime(ctx, sessionId, path, extensions); pending.set(path, opening); }
     try { found = await opening; } finally { if (pending.get(path) === opening) pending.delete(path); }
   }
+  // A close that began while this open ran is a shutdown: its closer takes this runtime, so it is not reopened.
   const closingAgain = closing.get(path);
-  if (closingAgain) {
-    await closingAgain;
-    return getRuntime(ctx, extensions);
-  }
+  if (closingAgain) { await closingAgain; throw new Error("Durable runtime closed while opening"); }
   if (!found) return getRuntime(ctx, extensions);
   if (found.sessionId !== sessionId) throw new Error("Durable session identity mismatch");
   // An install publishes a new registry, which wakes every call parked at a gate, so only a missing extension is
@@ -83,9 +81,8 @@ export async function getRuntime(ctx: ExtensionContext, extensions: readonly Ext
 }
 async function createRuntime(ctx: ExtensionContext, sessionId: string, path: string, extensions: readonly Extension<ToolRegistration>[]): Promise<CachedRuntime> {
   const { persistent } = pathFor(ctx);
-  let releaseLock = async () => {};
+  let releaseLock = async () => {}, storage: Storage | undefined;
   try {
-    let storage;
     if (persistent) {
       await mkdir(ctx.sessionManager.getSessionDir(), { recursive: true, mode: 0o700 });
       const lockPath = `${path}.lock`;
@@ -97,9 +94,12 @@ async function createRuntime(ctx: ExtensionContext, sessionId: string, path: str
         if (!/^\d+$/.test(contents)) throw new Error("Durable runtime lock is incomplete; refusing to remove it");
         const pid = Number(contents);
         if (!Number.isSafeInteger(pid) || pid < 1) throw new Error("Durable runtime lock has an invalid process ID");
-        try { process.kill(pid, 0); throw new Error(`Durable runtime already open for this Pi session (pid ${pid})`); }
-        catch (check: any) { if (check.code === "EPERM") throw new Error(`Durable runtime already open for this Pi session (pid ${pid})`); if (check.code !== "ESRCH") throw check; }
-        throw new Error(`Stale Durable runtime lock for pid ${pid}; remove ${lockPath} only after confirming its process is gone`);
+        let alive = true;
+        try { process.kill(pid, 0); } catch (check: any) { if (check.code === "ESRCH") alive = false; else if (check.code !== "EPERM") throw check; }
+        if (alive) throw new Error(`Durable runtime already open for this Pi session (pid ${pid})`);
+        // Its process is gone: reclaim the lock. A Pi that took it meanwhile makes the exclusive create fail.
+        await unlink(lockPath).catch((error: any) => { if (error.code !== "ENOENT") throw error; });
+        lock = openSync(lockPath, "wx", 0o600);
       }
       try { writeSync(lock, String(process.pid)); }
       catch (error) { closeSync(lock); await unlink(lockPath); throw error; }
@@ -120,8 +120,10 @@ async function createRuntime(ctx: ExtensionContext, sessionId: string, path: str
     const harness = await Harness.open(storage, { models: () => models, registry, env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? ctx.cwd }), settings: { restartLimit: 3, afterFailedRun: "continue" } }, BACKGROUND_CONTEXT);
     const runtime = { harness, registry, models, sessionId, releaseLock, persistent, settling: new Set<number>() };
     runtimes().set(path, runtime); harness.resume(); return runtime;
-  } catch (error) { await releaseLock(); throw error; }
+  } catch (error) { await storage?.close(BACKGROUND_CONTEXT).catch(() => {}); await releaseLock(); throw error; }
 }
+/** Whether `runtime` is still the open one for this session, so a caller racing a shutdown does not keep a closed one. */
+export function isOpen(ctx: ExtensionContext, runtime: DurableRuntime) { const { path } = pathFor(ctx); return runtimes().get(path) === runtime && !closing.has(path); }
 export async function closeRuntime(ctx: ExtensionContext) {
   const { path } = pathFor(ctx);
   const alreadyClosing = closing.get(path);
