@@ -335,14 +335,15 @@ test("a shutdown while an open is pending closes that runtime and does not reope
   await assert.rejects(opening, /closed while opening/);
   assert.equal(await hasRuntime(ctx), false);
   // A tool call racing the shutdown of an open runtime does not hand the closed one back to the board.
-  const { default: swarm } = await import("./index.ts");
+  const { default: swarm, refFor } = await import("./index.ts");
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   await tools.swarm.execute("id", { action: "status" }, undefined, undefined, ctx);
+  const ref = refFor(ctx);
   const racing = tools.swarm.execute("id", { action: "status" }, undefined, undefined, ctx);
   await on.session_shutdown({ reason: "quit" }, ctx);
   await assert.rejects(racing, /closed/);
-  assert.equal((globalThis as any)[Symbol.for("pi-swarm.ref")].value, undefined);
+  assert.equal(ref.value, undefined);
 });
 
 test("a failed open closes its storage and releases the lock; a lock left by a dead process is reclaimed", async () => {
@@ -370,6 +371,28 @@ test("a failed open closes its storage and releases the lock; a lock left by a d
     assert.deepEqual((await readdir(dir)).filter((name) => name.endsWith(".lock")), []);
   } finally {
     (Harness as any).open = real;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("reclaiming a dead process's lock does not remove the lock another Pi reclaimed meanwhile", async () => {
+  const { mkdtemp, readdir, readFile, rm, writeFile } = await import("node:fs/promises");
+  const { unlinkSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { spawnSync } = await import("node:child_process");
+  const { acquireLock } = await import("./durable-runtime.ts");
+  const dir = await mkdtemp(join(tmpdir(), "pi-swarm-lock-")), lockPath = join(dir, "s.sqlite.lock");
+  const dead = spawnSync(process.execPath, ["-e", ""]).pid!, kill = process.kill;
+  try {
+    await writeFile(lockPath, String(dead));
+    // Between this opener's read and its removal, another Pi (here: this pid, alive) reclaims the lock.
+    (process as any).kill = (pid: number, signal?: number) => { if (pid === dead) { unlinkSync(lockPath); writeFileSync(lockPath, String(process.pid)); } return kill.call(process, pid, signal); };
+    await assert.rejects(acquireLock(lockPath), /already open/);
+    assert.equal(await readFile(lockPath, "utf8"), String(process.pid));
+    assert.deepEqual(await readdir(dir), ["s.sqlite.lock"]);
+  } finally {
+    (process as any).kill = kill;
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -403,5 +426,66 @@ test("stopping a worker drops its returned waits", async () => {
   await runtime.harness.commit(async (tx) => { (await tx.doc(Waiters)).waiters.push({ taskId: 99, cursor: 0, name: "early", returned: true }, { taskId: 98, cursor: 0, name: "other", returned: true }); }, BACKGROUND_CONTEXT);
   await tools.swarm.execute("id", { action: "stop", name: "early" }, undefined, undefined, ctx);
   assert.deepEqual((await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT))!.waiters.map((waiter) => waiter.name), ["other"]);
+  await on.session_shutdown({ reason: "quit" }, ctx);
+});
+
+test("a worker's board read in one session does not show another session's board", async () => {
+  const { default: swarm, Swarm } = await import("./index.ts");
+  const instance = () => {
+    const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+    swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+    return { tools, on };
+  };
+  const base = { model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} } };
+  const a = { ...context(`memory-${crypto.randomUUID()}`), ...base }, b = { ...context(`memory-${crypto.randomUUID()}`), ...base };
+  const first = instance(), second = instance();
+  await first.tools.swarm.execute("id", { action: "post", text: "plan for a" }, undefined, undefined, a);
+  const runtime = await getRuntime(a);
+  await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: 777, submissionId: 0, status: "waiting" }); }, BACKGROUND_CONTEXT);
+  // The other session uses swarm last; session a's worker then reads its board.
+  await second.tools.swarm.execute("id", { action: "post", text: "secret of b" }, undefined, undefined, b);
+  const tool = runtime.registry.snapshot().extension("swarm")!.tools![0] as any;
+  const read = await tool.execute({ action: "read" }, { conversationId: 777, taskId: -1 }, BACKGROUND_CONTEXT);
+  assert.match(read.output[0].text, /plan for a/);
+  assert.doesNotMatch(read.output[0].text, /secret of b/);
+  await first.on.session_shutdown({ reason: "quit" }, a);
+  await second.on.session_shutdown({ reason: "quit" }, b);
+});
+
+test("on session start a stopped worker that still runs is aborted, and a wait cut off before parking hands back its posts", async () => {
+  const { default: swarm, Swarm, Waiters } = await import("./index.ts");
+  const { fauxProvider, fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel();
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  // The stopped worker's run lasts until aborted.
+  const hang = (_c: unknown, options?: { signal?: AbortSignal }) => new Promise((_resolve, reject) => options?.signal?.addEventListener("abort", () => reject(new Error("aborted"))));
+  faux.setResponses([hang, fauxAssistantMessage("idle"), fauxAssistantMessage("got it")] as never);
+  const spec = `${model.provider}/${model.id}`;
+  await tools.swarm.execute("id", { action: "add", name: "gone", brief: "b", model: spec }, undefined, undefined, ctx);
+  while (faux.state.callCount < 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  await tools.swarm.execute("id", { action: "add", name: "early", brief: "b", model: spec }, undefined, undefined, ctx);
+  const runtime = await getRuntime(ctx);
+  const workers = async () => (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers;
+  while ((await workers()).find((item) => item.name === "early")!.status !== "waiting") await new Promise((resolve) => setTimeout(resolve, 10));
+  // As left by a restart: a stop cut off before its abort, and a wait whose task ended before it parked, with a post.
+  await runtime.harness.commit(async (tx) => {
+    const state = await tx.doc(Swarm);
+    state.workers.find((item) => item.name === "gone")!.status = "stopped";
+    state.messages.push({ seq: 1, id: "m1", workerId: "coordinator", channel: "main", text: "@early here it is", mentions: ["early"], timestamp: "" });
+    state.sequence = 1;
+    (await tx.doc(Waiters)).waiters.push({ taskId: 999999, cursor: 0, name: "early", held: [1] });
+  }, BACKGROUND_CONTEXT);
+  await on.session_start({ reason: "startup" }, ctx);
+  const gone = (await workers()).find((item) => item.name === "gone")!, early = (await workers()).find((item) => item.name === "early")!;
+  const deadline = Date.now() + 5000;
+  const live = async () => (await runtime.harness.inspect(BACKGROUND_CONTEXT)).tasks.some(({ record }) => record.conversationId === gone.conversationId && record.state.status !== "terminal");
+  while (Date.now() < deadline && (await live() || !/here it is/.test(JSON.stringify((await (await runtime.harness.conversation(early.conversationId as never, BACKGROUND_CONTEXT))!.context(BACKGROUND_CONTEXT)).messages)))) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(await live(), false);
+  assert.match(JSON.stringify((await (await runtime.harness.conversation(early.conversationId as never, BACKGROUND_CONTEXT))!.context(BACKGROUND_CONTEXT)).messages), /here it is/);
+  assert.deepEqual((await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT))!.waiters, []);
   await on.session_shutdown({ reason: "quit" }, ctx);
 });
