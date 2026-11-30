@@ -62,6 +62,7 @@ export async function appendMessage(runtime: DurableRuntime, workerId: string, c
   if (text.length > 8000) throw new Error("Swarm message exceeds 8000 characters");
   const mentions = mentionsIn(text), id = randomUUID();
   let message!: BoardMessage;
+  let workers: WorkerRecord[] = [];
   const woken = new Set<string>();
   await runtime.harness.commit(async (tx) => {
     const state = await tx.doc(Swarm), parked = await tx.doc(Waiters);
@@ -87,8 +88,9 @@ export async function appendMessage(runtime: DurableRuntime, workerId: string, c
     state.sequence = message.seq;
     state.messages.push(message);
     if (state.messages.length > MAX_MESSAGES) state.messages.splice(0, state.messages.length - MAX_MESSAGES);
+    workers = state.workers.map((item) => ({ ...item }));
   }, BACKGROUND_CONTEXT);
-  return { message, woken };
+  return { message, woken, workers };
 }
 /**
  * Delivers `message` as a steer to each recipient whose wait it did not already answer, so a mentioned worker that
@@ -162,9 +164,9 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: any, co
     // The coordinator posts through the Pi tool; any other poster here must be a known worker.
     if (!worker) throw new Error("Only swarm workers can post on the board");
     const author = worker.name;
-    const { message, woken } = await appendMessage(runtime, author, args.channel ?? "main", args.text ?? "");
+    const { message, woken, workers } = await appendMessage(runtime, author, args.channel ?? "main", args.text ?? "");
     ref.notifyCoordinator?.(message);
-    await deliver(runtime, recipientsOf(state.workers, message, caller), message, woken, author);
+    await deliver(runtime, recipientsOf(workers, message, caller), message, woken, author);
     return { output: `Posted swarm message #${message.seq} on @${message.channel}.` };
   }
   const since = args.since ?? 0;
@@ -368,8 +370,8 @@ export default function (pi: ExtensionAPI) {
           return { content: [{ type: "text", text: `Stopped ${worker.name} (${worker.id}).` }], details: { worker: worker.id } };
         }
         case "post": {
-          const { message, woken } = await appendMessage(runtime, "coordinator", params.channel ?? "main", params.text ?? "");
-          const delivered = await deliver(runtime, recipientsOf(state.workers, message), message, woken, "coordinator");
+          const { message, woken, workers } = await appendMessage(runtime, "coordinator", params.channel ?? "main", params.text ?? "");
+          const delivered = await deliver(runtime, recipientsOf(workers, message), message, woken, "coordinator");
           return { content: [{ type: "text", text: `Posted swarm message #${message.seq} on @${message.channel}; notified ${delivered.join(", ") || "no workers"}.` }], details: message };
         }
         case "read": {
@@ -406,6 +408,6 @@ export default function (pi: ExtensionAPI) {
   } });
   pi.on("session_start", (_event, ctx) => { void recoverWorkers(ctx, live(ctx)).catch((error) => ctx.ui.setStatus("pi-swarm", error instanceof Error ? error.message : String(error))); });
   // The reference is dropped before closing, so nothing reaches a runtime while it closes.
-  pi.on("session_shutdown", async (event, ctx) => { if (event.reason !== "reload") { guards()?.closed("swarm"); refFor(ctx).value = undefined; refs.delete(ctx.sessionManager.getSessionId()); await closeDurableRuntime(ctx, "pi-swarm"); } });
+  pi.on("session_shutdown", async (event, ctx) => { if (event.reason !== "reload") { const id = ctx.sessionManager.getSessionId(); const ref = refs.get(id); if (ref) { ref.value = undefined; refs.delete(id); } if (refs.size === 0) guards()?.closed("swarm"); await closeDurableRuntime(ctx, "pi-swarm"); } });
 }
 

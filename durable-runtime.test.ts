@@ -6,6 +6,11 @@ import { closeDurableRuntime, getDurableRuntime, hasDurableRuntime } from "./dur
 
 const TestState = defineDoc<{ value: number }>({ kind: "swarm.runtime-test", version: 1, scope: "session", initial: () => ({ value: 0 }), checkpointWhen: () => false });
 
+const abortableHang = (_c: unknown, options?: { signal?: AbortSignal }) => new Promise((_resolve, reject) => {
+  if (options?.signal?.aborted) { reject(new Error("aborted")); return; }
+  options?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+});
+
 function context(sessionId: string) {
   return {
     cwd: process.cwd(),
@@ -174,7 +179,7 @@ test("a worker added before pi-guards arrives gets its guards once they are inst
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
-  faux.setResponses(Array.from({ length: 4 }, () => () => new Promise(() => {})) as never);
+  faux.setResponses(Array.from({ length: 4 }, () => abortableHang) as never);
   await tools.swarm.execute("id", { action: "add", name: "early", brief: "b", model: `${model.provider}/${model.id}` }, undefined, undefined, ctx);
   const runtime = await getDurableRuntime(ctx, "pi-swarm");
   const early = (await runtime.harness.snapshot((await import("./index.ts")).Swarm, BACKGROUND_CONTEXT))!.workers[0];
@@ -453,7 +458,7 @@ test("stopping a worker drops its returned waits", async () => {
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
-  faux.setResponses(Array.from({ length: 4 }, () => () => new Promise(() => {})) as never);
+  faux.setResponses(Array.from({ length: 4 }, () => abortableHang) as never);
   await tools.swarm.execute("id", { action: "add", name: "early", brief: "b", model: `${model.provider}/${model.id}` }, undefined, undefined, ctx);
   const runtime = await getDurableRuntime(ctx, "pi-swarm");
   await runtime.harness.commit(async (tx) => { (await tx.doc(Waiters)).waiters.push({ taskId: 99, cursor: 0, name: "early", returned: true }, { taskId: 98, cursor: 0, name: "other", returned: true }); }, BACKGROUND_CONTEXT);
