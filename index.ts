@@ -268,8 +268,8 @@ async function ensureRuntime(ctx: ExtensionContext, ref: RuntimeRef) {
 }
 /** A worker's status, with the command it waits on when pi-guards parked one. */
 function workerStatus(worker: WorkerRecord) {
-  const call = worker.status === "working" ? guards()?.pending("swarm").find((item) => item.conversationId === worker.conversationId) : undefined;
-  return call ? `awaiting approval: /guards-approve swarm:${call.taskId} (${call.reason}): ${call.command.replace(/\s+/g, " ").slice(0, 100)}` : worker.status;
+  const calls = worker.status === "working" ? (guards()?.pending("swarm") ?? []).filter((item) => item.conversationId === worker.conversationId).sort((a, b) => a.taskId - b.taskId) : [];
+  return calls.length ? `awaiting approval: ${calls.map((call) => `/guards-approve swarm:${call.taskId} (${call.reason}): ${call.command.replace(/\s+/g, " ").slice(0, 100)}`).join("; ")}` : worker.status;
 }
 async function recoverWorkers(ctx: ExtensionContext, ref: RuntimeRef) {
   if (!(await hasDurableRuntime(ctx, "pi-swarm"))) return;
