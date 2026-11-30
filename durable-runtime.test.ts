@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDoc } from "@earendil-works/pi-durable";
-import { closeRuntime, getRuntime, hasRuntime } from "./durable-runtime.ts";
+import { closeDurableRuntime, getDurableRuntime, hasDurableRuntime } from "./durable-runtime.ts";
 
 const TestState = defineDoc<{ value: number }>({ kind: "swarm.runtime-test", version: 1, scope: "session", initial: () => ({ value: 0 }), checkpointWhen: () => false });
 
@@ -16,14 +16,14 @@ function context(sessionId: string) {
 
 test("no-session runtime uses memory storage and shares concurrent opens", async () => {
   const ctx = context(`memory-${crypto.randomUUID()}`);
-  assert.equal(await hasRuntime(ctx), false);
-  const [first, second] = await Promise.all([getRuntime(ctx), getRuntime(ctx)]);
+  assert.equal(await hasDurableRuntime(ctx, "pi-swarm"), false);
+  const [first, second] = await Promise.all([getDurableRuntime(ctx, "pi-swarm"), getDurableRuntime(ctx, "pi-swarm")]);
   assert.equal(first.harness, second.harness);
-  assert.equal(await hasRuntime(ctx), true);
+  assert.equal(await hasDurableRuntime(ctx, "pi-swarm"), true);
   await first.harness.commit(async (tx) => { (await tx.doc(TestState)).value = 7; }, BACKGROUND_CONTEXT);
   assert.equal((await second.harness.snapshot(TestState, BACKGROUND_CONTEXT))?.value, 7);
-  await closeRuntime(ctx);
-  assert.equal(await hasRuntime(ctx), false);
+  await closeDurableRuntime(ctx, "pi-swarm");
+  assert.equal(await hasDurableRuntime(ctx, "pi-swarm"), false);
 });
 
 test("a worker's board wait parks across a restart until a post wakes it", async () => {
@@ -90,7 +90,7 @@ test("add refuses review and testCommand without pi-guards, and installs its gua
   (globalThis as any)[key] = { version: 1, extensions: (host: string) => [{ name: `guard-for-${host}` }], init: () => undefined, opened: (host: string) => opened.push(host), closed: () => {} };
   await assert.rejects(add({ review: true }), /unknown or unauthenticated/);
   assert.deepEqual(opened, ["swarm"]);
-  const runtime = await getRuntime(ctx);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
   assert.ok(runtime.registry.snapshot().extension("guard-for-swarm"));
   delete (globalThis as any)[key];
   await on.session_shutdown({ reason: "quit" }, ctx);
@@ -109,7 +109,7 @@ test("after a reload a worker's post reaches the live coordinator, not the reloa
     return { pi, tools, on, sent };
   };
   const old = instance();
-  const runtime = await getRuntime(ctx);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
   await old.tools.swarm.execute("id", { action: "status" }, undefined, undefined, ctx);
   await old.on.session_shutdown({ reason: "reload" }, ctx);
   old.pi.stale = true;
@@ -176,7 +176,7 @@ test("a worker added before pi-guards arrives gets its guards once they are inst
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
   faux.setResponses(Array.from({ length: 4 }, () => () => new Promise(() => {})) as never);
   await tools.swarm.execute("id", { action: "add", name: "early", brief: "b", model: `${model.provider}/${model.id}` }, undefined, undefined, ctx);
-  const runtime = await getRuntime(ctx);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
   const early = (await runtime.harness.snapshot((await import("./index.ts")).Swarm, BACKGROUND_CONTEXT))!.workers[0];
   // pi-guards arrives while the runtime stays open.
   (globalThis as any)[key] = { version: 1, extensions: () => [defineExtension({ name: "guard-late" })], init: () => undefined, opened: () => {}, closed: () => {}, pending: () => [] };
@@ -203,7 +203,7 @@ test("a worker whose run fails with a peer's message queued answers that message
     fauxAssistantMessage("got your message"),
   ] as never);
   await tools.swarm.execute("id", { action: "add", name: "early", brief: "b", model: `${model.provider}/${model.id}` }, undefined, undefined, ctx);
-  const runtime = await getRuntime(ctx);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
   while (faux.state.callCount < 1) await new Promise((resolve) => setTimeout(resolve, 10));
   // A peer's message steers the busy worker, then its run fails.
   await tools.swarm.execute("id", { action: "post", text: "@early here is the file" }, undefined, undefined, ctx);
@@ -330,10 +330,10 @@ test("a mention a wait took over reaches the worker when the wait is aborted bef
 
 test("a shutdown while an open is pending closes that runtime and does not reopen it", async () => {
   const ctx = context(`memory-${crypto.randomUUID()}`);
-  const opening = getRuntime(ctx);
-  await closeRuntime(ctx);
+  const opening = getDurableRuntime(ctx, "pi-swarm");
+  await closeDurableRuntime(ctx, "pi-swarm");
   await assert.rejects(opening, /closed while opening/);
-  assert.equal(await hasRuntime(ctx), false);
+  assert.equal(await hasDurableRuntime(ctx, "pi-swarm"), false);
   // A tool call racing the shutdown of an open runtime does not hand the closed one back to the board.
   const { default: swarm, refFor } = await import("./index.ts");
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
@@ -358,7 +358,7 @@ test("a failed open closes its storage and releases the lock; a lock left by a d
   let storage: any;
   try {
     (Harness as any).open = async (opened: any) => { storage = opened; throw new Error("open failed"); };
-    await assert.rejects(getRuntime(ctx), /open failed/);
+    await assert.rejects(getDurableRuntime(ctx, "pi-swarm"), /open failed/);
     (Harness as any).open = real;
     assert.equal(storage.closed, true);
     assert.deepEqual((await readdir(dir)).filter((name) => name.endsWith(".lock")), []);
@@ -366,8 +366,8 @@ test("a failed open closes its storage and releases the lock; a lock left by a d
     const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
     const sqlite = (await readdir(dir)).find((name) => name.endsWith(".sqlite"))!;
     await writeFile(join(dir, `${sqlite}.lock`), String(dead));
-    await getRuntime(ctx);
-    await closeRuntime(ctx);
+    await getDurableRuntime(ctx, "pi-swarm");
+    await closeDurableRuntime(ctx, "pi-swarm");
     assert.deepEqual((await readdir(dir)).filter((name) => name.endsWith(".lock")), []);
   } finally {
     (Harness as any).open = real;
@@ -381,7 +381,7 @@ test("reclaiming a dead process's lock does not remove the lock another Pi recla
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const { spawnSync } = await import("node:child_process");
-  const { acquireLock } = await import("./durable-runtime.ts");
+  const { acquireLock } = await import("./session-lock.ts");
   const dir = await mkdtemp(join(tmpdir(), "pi-swarm-lock-")), lockPath = join(dir, "s.sqlite.lock");
   const dead = spawnSync(process.execPath, ["-e", ""]).pid!, kill = process.kill;
   try {
@@ -422,7 +422,7 @@ test("stopping a worker drops its returned waits", async () => {
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
   faux.setResponses(Array.from({ length: 4 }, () => () => new Promise(() => {})) as never);
   await tools.swarm.execute("id", { action: "add", name: "early", brief: "b", model: `${model.provider}/${model.id}` }, undefined, undefined, ctx);
-  const runtime = await getRuntime(ctx);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
   await runtime.harness.commit(async (tx) => { (await tx.doc(Waiters)).waiters.push({ taskId: 99, cursor: 0, name: "early", returned: true }, { taskId: 98, cursor: 0, name: "other", returned: true }); }, BACKGROUND_CONTEXT);
   await tools.swarm.execute("id", { action: "stop", name: "early" }, undefined, undefined, ctx);
   assert.deepEqual((await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT))!.waiters.map((waiter) => waiter.name), ["other"]);
@@ -440,7 +440,7 @@ test("a worker's board read in one session does not show another session's board
   const a = { ...context(`memory-${crypto.randomUUID()}`), ...base }, b = { ...context(`memory-${crypto.randomUUID()}`), ...base };
   const first = instance(), second = instance();
   await first.tools.swarm.execute("id", { action: "post", text: "plan for a" }, undefined, undefined, a);
-  const runtime = await getRuntime(a);
+  const runtime = await getDurableRuntime(a, "pi-swarm");
   await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: 777, submissionId: 0, status: "waiting" }); }, BACKGROUND_CONTEXT);
   // The other session uses swarm last; session a's worker then reads its board.
   await second.tools.swarm.execute("id", { action: "post", text: "secret of b" }, undefined, undefined, b);
@@ -468,7 +468,7 @@ test("on session start a stopped worker that still runs is aborted, and a wait c
   await tools.swarm.execute("id", { action: "add", name: "gone", brief: "b", model: spec }, undefined, undefined, ctx);
   while (faux.state.callCount < 1) await new Promise((resolve) => setTimeout(resolve, 10));
   await tools.swarm.execute("id", { action: "add", name: "early", brief: "b", model: spec }, undefined, undefined, ctx);
-  const runtime = await getRuntime(ctx);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
   const workers = async () => (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers;
   while ((await workers()).find((item) => item.name === "early")!.status !== "waiting") await new Promise((resolve) => setTimeout(resolve, 10));
   // As left by a restart: a stop cut off before its abort, and a wait whose task ended before it parked, with a post.

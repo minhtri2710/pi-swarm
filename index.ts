@@ -6,7 +6,7 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import { defineDoc, defineExtension, defineSignal, defineTool, type CompactionSettings, type Conversation, type ConversationId, type SubmissionId, type TaskId, type ToolExecutionApi, type Extension, type ToolPark, type ToolRegistration } from "@earendil-works/pi-durable";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { replaceControlCharacters } from "@earendil-works/pi-tui";
-import { closeRuntime, getRuntime as openRuntime, hasRuntime, isOpen, type DurableRuntime } from "./durable-runtime.ts";
+import { closeDurableRuntime, getDurableRuntime, hasDurableRuntime, isOpen, type DurableRuntime } from "./durable-runtime.ts";
 import { checkWorkerName, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, type BoardMessage } from "./swarm-utils.ts";
 
 /** `joined`: the board's sequence when it was added; earlier posts under its name are a predecessor's. */
@@ -245,9 +245,11 @@ async function ensureRuntime(ctx: ExtensionContext, ref: RuntimeRef) {
   const extensions = [CodingTools, ref.board!, ...(guards()?.extensions("swarm") ?? [])] as Extension<ToolRegistration>[];
   // Every call, not only the first: the cached runtime then takes the session's current models, and an install of an
   // extension it already has publishes nothing.
-  const runtime = await openRuntime(ctx, extensions);
+  // afterFailedRun: a failed run hands the messages queued behind it (peers' posts steered at a busy worker) to the
+  // next run, so nothing a peer sent waits for an input that may never come, with its worker shown as busy.
+  const runtime = await getDurableRuntime(ctx, "pi-swarm", extensions, { afterFailedRun: "continue" });
   // A shutdown that ran meanwhile dropped the reference; a closed runtime must not take it back.
-  if (!isOpen(ctx, runtime)) throw new Error("Durable swarm runtime closed");
+  if (!isOpen(ctx, "pi-swarm", runtime)) throw new Error("Durable swarm runtime closed");
   ref.value = runtime;
   // Also every call: a pi-guards instance started by /reload knows no harness until told, and the same one is a no-op.
   guards()?.opened("swarm", ref.value.harness, defineSignal);
@@ -259,7 +261,7 @@ function workerStatus(worker: WorkerRecord) {
   return call ? `awaiting approval: /guards-approve swarm:${call.taskId} (${call.reason}): ${call.command.replace(/\s+/g, " ").slice(0, 100)}` : worker.status;
 }
 async function recoverWorkers(ctx: ExtensionContext, ref: RuntimeRef) {
-  if (!(await hasRuntime(ctx))) return;
+  if (!(await hasDurableRuntime(ctx, "pi-swarm"))) return;
   const runtime = await ensureRuntime(ctx, ref);
   const state = await snapshot(runtime), parked = await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT);
   for (const worker of state.workers.filter((item) => item.status === "working")) void settleWorker(runtime, worker);
@@ -372,6 +374,6 @@ export default function (pi: ExtensionAPI) {
   } });
   pi.on("session_start", (_event, ctx) => { void recoverWorkers(ctx, live(ctx)).catch((error) => ctx.ui.setStatus("pi-swarm", error instanceof Error ? error.message : String(error))); });
   // The reference is dropped before closing, so nothing reaches a runtime while it closes.
-  pi.on("session_shutdown", async (event: any, ctx) => { if (event.reason !== "reload") { guards()?.closed("swarm"); refFor(ctx).value = undefined; refs.delete(ctx.sessionManager.getSessionId()); await closeRuntime(ctx); } });
+  pi.on("session_shutdown", async (event, ctx) => { if (event.reason !== "reload") { guards()?.closed("swarm"); refFor(ctx).value = undefined; refs.delete(ctx.sessionManager.getSessionId()); await closeDurableRuntime(ctx, "pi-swarm"); } });
 }
 
