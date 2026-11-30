@@ -187,6 +187,39 @@ test("a worker added before pi-guards arrives gets its guards once they are inst
   await on.session_shutdown({ reason: "quit" }, ctx);
 });
 
+test("a worker is recorded with its conversation: a refused add creates none, and a brief not yet sent goes out at the next session start", async () => {
+  const { default: swarm, Swarm } = await import("./index.ts");
+  const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("ok")));
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  const create = runtime.harness.createConversation.bind(runtime.harness);
+  const created: number[] = [];
+  runtime.harness.createConversation = async (options, context) => { const conversation = await create(options, context); created.push(conversation.id); return conversation; };
+  // Both pass the check on the snapshot; the creating commit refuses the second.
+  const adds = await Promise.allSettled([1, 2].map(() => tools.swarm.execute("id", { action: "add", name: "twin", brief: "b", model: spec }, undefined, undefined, ctx)));
+  assert.deepEqual(adds.map((item) => item.status).sort(), ["fulfilled", "rejected"]);
+  assert.match(String((adds.find((item) => item.status === "rejected") as PromiseRejectedResult).reason), /already exists/);
+  assert.equal(created.length, 1);
+  const twin = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers[0];
+  assert.deepEqual([twin.conversationId, twin.submissionId > 0], [created[0], true]);
+  // What a process that died between the creating commit and the brief's admission leaves.
+  const late = await create({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id } } }, BACKGROUND_CONTEXT);
+  await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "late1", name: "late", model: spec, thinking: "off", brief: "the late brief", conversationId: late.id, submissionId: 0, status: "working" }); }, BACKGROUND_CONTEXT);
+  await on.session_start({}, ctx);
+  const sent = async () => JSON.stringify((await late.context(BACKGROUND_CONTEXT)).messages);
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline && !/the late brief/.test(await sent())) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.match(await sent(), /the late brief/);
+  assert.ok((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers.find((item) => item.id === "late1")!.submissionId > 0);
+  await on.session_shutdown({ reason: "quit" }, ctx);
+});
+
 test("a worker whose run fails with a peer's message queued answers that message instead of staying busy", async () => {
   const { default: swarm, Swarm } = await import("./index.ts");
   const { fauxProvider, fauxAssistantMessage } = await import("@earendil-works/pi-ai");
