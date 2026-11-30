@@ -245,6 +245,8 @@ async function settleWorker(runtime: DurableRuntime, worker: WorkerRecord) {
     runtime.settling.delete(submissionId);
   }
 }
+/** The cancel contract pi-orchestrator reads (see its index.ts); this package's declaration is linked there by tests. */
+export type DispatchHost = { version: 1; cancel(ctx: ExtensionContext, ids: readonly string[]): Promise<void> };
 /** pi-guards, when installed: its contract on globalThis (see that package's registry.ts). */
 type ParkedCall = { taskId: number; conversationId: number; command: string; reason: string };
 type GuardsHost = { version: 1; extensions(host: string): readonly Extension[]; init(config: { review?: boolean; testCommand?: string }): ((tx: any, id: any) => Promise<void>) | undefined; opened(host: string, harness: unknown, signals: typeof defineSignal): void; closed(host: string): void; pending(host: string): readonly ParkedCall[] };
@@ -271,6 +273,18 @@ function workerStatus(worker: WorkerRecord) {
   const calls = worker.status === "working" ? (guards()?.pending("swarm") ?? []).filter((item) => item.conversationId === worker.conversationId).sort((a, b) => a.taskId - b.taskId) : [];
   return calls.length ? `awaiting approval: ${calls.map((call) => `/guards-approve swarm:${call.taskId} (${call.reason}): ${call.command.replace(/\s+/g, " ").slice(0, 100)}`).join("; ")}` : worker.status;
 }
+/** Stops `worker` and aborts its conversation. */
+async function stopWorker(runtime: DurableRuntime, worker: WorkerRecord) {
+  // Marked first, so a post landing while the abort runs cannot hand the worker new input. Its returned waits go
+  // too: no later wait of this worker replaces them. One still parked leaves when the abort cancels it.
+  await runtime.harness.commit(async (tx) => {
+    const target = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id), parked = await tx.doc(Waiters);
+    if (target) target.status = "stopped";
+    parked.waiters = parked.waiters.filter((waiter) => !(waiter.returned && waiter.name === worker.name)).map((waiter) => ({ ...waiter }));
+  }, BACKGROUND_CONTEXT);
+  const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
+  await conversation?.abort(BACKGROUND_CONTEXT);
+}
 async function recoverWorkers(ctx: ExtensionContext, ref: RuntimeRef) {
   if (!(await hasDurableRuntime(ctx, "pi-swarm"))) return;
   const runtime = await ensureRuntime(ctx, ref);
@@ -287,6 +301,14 @@ export default function (pi: ExtensionAPI) {
   const live = (ctx: ExtensionContext) => { const ref = refFor(ctx); ref.notifyCoordinator = notify; return ref; };
   // Worker text reaches the terminal through this message: each line is flattened so no escape sequence runs there.
   const notify = (message: BoardMessage) => pi.sendMessage({ customType: "pi-swarm-message", content: `Swarm board #${message.seq} from ${message.workerId} on @${replaceControlCharacters(message.channel)}:\n${message.text.split("\n").map(replaceControlCharacters).join("\n")}`, display: true }, { deliverAs: "followUp", triggerTurn: true });
+  // pi-orchestrator stops the workers its plan dispatched through this; a session without a database has none.
+  // pi-orchestrator's dispatch-contract.test.ts links this shape to the DispatchHost it reads.
+  const host: DispatchHost = { version: 1, cancel: async (ctx: ExtensionContext, ids: readonly string[]) => {
+    if (!(await hasDurableRuntime(ctx, "pi-swarm"))) return;
+    const runtime = await ensureRuntime(ctx, live(ctx));
+    for (const worker of (await snapshot(runtime)).workers.filter((item) => ids.includes(item.id) && item.status !== "stopped")) await stopWorker(runtime, worker);
+  } };
+  (globalThis as Record<symbol, unknown>)[Symbol.for("pi-swarm.host")] = host;
   pi.registerTool({ name: "swarm", label: "Pi Swarm", description: "Manage durable peer Pi conversations and their shared SQLite-backed message board.", parameters: managerSchema,
     async execute(_id, params, signal, _onUpdate, ctx: ExtensionToolContext) {
       const runtime = await ensureRuntime(ctx, live(ctx));
@@ -340,15 +362,7 @@ export default function (pi: ExtensionAPI) {
         }
         case "stop": {
           if (!worker) throw new Error("stop requires an existing worker name");
-          // Marked first, so a post landing while the abort runs cannot hand the worker new input. Its returned waits go
-          // too: no later wait of this worker replaces them. One still parked leaves when the abort cancels it.
-          await runtime.harness.commit(async (tx) => {
-            const target = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id), parked = await tx.doc(Waiters);
-            if (target) target.status = "stopped";
-            parked.waiters = parked.waiters.filter((waiter) => !(waiter.returned && waiter.name === worker.name)).map((waiter) => ({ ...waiter }));
-          }, BACKGROUND_CONTEXT);
-          const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
-          await conversation?.abort(BACKGROUND_CONTEXT);
+          await stopWorker(runtime, worker);
           return { content: [{ type: "text", text: `Stopped ${worker.name} (${worker.id}).` }], details: { worker: worker.id } };
         }
         case "post": {

@@ -459,6 +459,12 @@ test("stopping a worker drops its returned waits", async () => {
   await runtime.harness.commit(async (tx) => { (await tx.doc(Waiters)).waiters.push({ taskId: 99, cursor: 0, name: "early", returned: true }, { taskId: 98, cursor: 0, name: "other", returned: true }); }, BACKGROUND_CONTEXT);
   await tools.swarm.execute("id", { action: "stop", name: "early" }, undefined, undefined, ctx);
   assert.deepEqual((await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT))!.waiters.map((waiter) => waiter.name), ["other"]);
+  // pi-orchestrator stops the workers its plan dispatched through the published host: by id, and only those.
+  const { Swarm } = await import("./index.ts");
+  const added = await tools.swarm.execute("id", { action: "add", name: "late", brief: "b", model: `${model.provider}/${model.id}` }, undefined, undefined, ctx);
+  await tools.swarm.execute("id", { action: "add", name: "kept", brief: "b", model: `${model.provider}/${model.id}` }, undefined, undefined, ctx);
+  await (globalThis as any)[Symbol.for("pi-swarm.host")].cancel(ctx, [added.details.id]);
+  assert.deepEqual((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers.map((worker) => `${worker.name} ${worker.status}`), ["early stopped", "late stopped", "kept working"]);
   await on.session_shutdown({ reason: "quit" }, ctx);
 });
 
