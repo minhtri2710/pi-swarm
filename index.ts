@@ -251,7 +251,7 @@ async function settleWorker(runtime: DurableRuntime, worker: WorkerRecord) {
 export type DispatchHost = { version: 1; cancel(ctx: ExtensionContext, ids: readonly string[]): Promise<void> };
 /** pi-guards, when installed: its contract on globalThis (see that package's registry.ts). */
 type ParkedCall = { taskId: number; conversationId: number; command: string; reason: string };
-type GuardsHost = { version: 1; extensions(host: string): readonly Extension[]; init(config: { review?: boolean; testCommand?: string }): ((tx: any, id: any) => Promise<void>) | undefined; opened(host: string, harness: unknown, signals: typeof defineSignal): void; closed(host: string): void; pending(host: string): readonly ParkedCall[] };
+export type GuardsHost = { version: 1; extensions(host: string): readonly Extension[]; init(config: { review?: boolean; testCommand?: string }): ((tx: any, id: any) => Promise<void>) | undefined; opened(host: string, harness: unknown, signals: typeof defineSignal): void; closed(host: string): void; pending(host: string): readonly ParkedCall[] };
 const guards = () => { const host = (globalThis as Record<symbol, GuardsHost | undefined>)[Symbol.for("pi-guards.host")]; return host?.version === 1 ? host : undefined; };
 async function ensureRuntime(ctx: ExtensionContext, ref: RuntimeRef) {
   // Read every call, as pi-teamwork does: guards installed by a later /reload join a runtime kept open across it. Workers
