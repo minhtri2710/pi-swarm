@@ -41,7 +41,7 @@ const managerSchema = Type.Object({ action: Type.Union([Type.Literal("status"), 
  * `waits`: the coordinator's open board waits; `seen`: posts a read, wait or follow-up showed the coordinator in this
  * process; `busy`: between its run's start and Pi settling; `flushing`: the follow-up hand-over running now.
  */
-export type RuntimeRef = { value?: DurableRuntime; notifyCoordinator?: (messages: BoardMessage[]) => void; board?: Extension; waits?: Set<{ channel?: string; cursor: number; take: (rows: BoardMessage[]) => void }>; seen?: Set<number>; busy?: boolean; flushing?: Promise<void> };
+export type RuntimeRef = { value?: DurableRuntime; notifyCoordinator?: (messages: BoardMessage[]) => void; board?: Extension; waits?: Set<{ channel?: string; cursor: number; unseen: boolean; take: (rows: BoardMessage[]) => void }>; seen?: Set<number>; busy?: boolean; flushing?: Promise<void> };
 /**
  * One per session, process-wide: a runtime kept across /reload keeps the board the first instance installed, whose posts
  * must reach whichever instance is live now. Per session, as sessions sharing a process each have their own runtime, and a
@@ -84,18 +84,19 @@ function markSeen(ref: RuntimeRef, rows: readonly BoardMessage[]) {
   for (const row of rows) seen.add(row.seq);
   for (const seq of seen) { if (seen.size <= MAX_MESSAGES) break; seen.delete(seq); }
 }
-async function nextBoardRows(ref: RuntimeRef, runtime: DurableRuntime, channel: string | undefined, cursor: number, timeoutMs: number, signal: AbortSignal | undefined) {
+/** `unseen`: leave out posts the coordinator has seen, for a wait that starts at the delivered cursor, not at a `since`. */
+async function nextBoardRows(ref: RuntimeRef, runtime: DurableRuntime, channel: string | undefined, cursor: number, unseen: boolean, timeoutMs: number, signal: AbortSignal | undefined) {
   await runtime.harness.commit(async (tx) => { await tx.doc(Swarm); }, BACKGROUND_CONTEXT);
   const watch = await runtime.harness.watchDoc(Swarm, BACKGROUND_CONTEXT);
   if (!watch) throw new Error("Swarm board is missing");
   return await new Promise<BoardMessage[]>((resolve) => {
     let done = false;
-    const wait = { channel, cursor, take: (rows: BoardMessage[]) => finish(rows) };
+    const wait = { channel, cursor, unseen, take: (rows: BoardMessage[]) => finish(rows) };
     const finish = (rows: BoardMessage[]) => { if (done) return; done = true; ref.waits?.delete(wait); markSeen(ref, rows); clearTimeout(timer); signal?.removeEventListener("abort", stop); void watch.stop(); resolve(rows); };
     (ref.waits ??= new Set()).add(wait);
     const stop = () => finish([]);
     const timer = setTimeout(stop, timeoutMs);
-    const check = (state: Readonly<SwarmState>) => { const rows = selectMessages(state.messages, channel, cursor, "coordinator"); if (rows.length) finish(rows); };
+    const check = (state: Readonly<SwarmState>) => { const rows = selectMessages(state.messages, channel, cursor, "coordinator").filter((row) => !unseen || !ref.seen?.has(row.seq)); if (rows.length) finish(rows); };
     if (signal?.aborted) return stop();
     signal?.addEventListener("abort", stop, { once: true });
     void watch.closed.then(stop);
@@ -458,7 +459,9 @@ export default function (pi: ExtensionAPI) {
           return { content: [{ type: "text", text: entries.map((entry) => `[${entry.kind}] ${entry.text}`).join("\n") || "No transcript entries." }], details: { worker: worker.id, entries } };
         }
         case "wait": {
-          const rows = await nextBoardRows(live(ctx), runtime, params.channel, params.since ?? state.sequence, waitMs(params.timeoutMs), signal);
+          // Without `since`, a wait starts where the coordinator stopped seeing posts, not at now: a post landing between
+          // two waits is returned by the next one instead of reaching the coordinator later as a stale follow-up turn.
+          const rows = await nextBoardRows(live(ctx), runtime, params.channel, params.since ?? state.delivered, params.since === undefined, waitMs(params.timeoutMs), signal);
           return { content: [{ type: "text", text: formatRows(rows) || "Wait timed out or was cancelled." }], details: { rows } };
         }
       }

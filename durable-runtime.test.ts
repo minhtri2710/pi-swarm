@@ -636,6 +636,15 @@ test("a worker's post answering the coordinator's wait is not also sent as a fol
   await on.agent_settled({}, ctx);
   assert.equal(sent.length, 1);
   assert.equal((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.delivered, 5);
+  // A post landing between two of the coordinator's waits comes back from the next wait, so none is left for a later turn.
+  on.agent_start({}, ctx);
+  await post("between waits");
+  assert.match((await tools.swarm.execute("id", { action: "wait", timeoutMs: 1000 }, undefined, undefined, ctx)).content[0].text, /^#6 @main Scout: between waits$/);
+  assert.match((await tools.swarm.execute("id", { action: "wait", timeoutMs: 100 }, undefined, undefined, ctx)).content[0].text, /timed out/);
+  await on.agent_settled({}, ctx);
+  assert.equal(sent.length, 1);
+  // An explicit `since` still rereads what the coordinator has seen.
+  assert.match((await tools.swarm.execute("id", { action: "wait", since: 5, timeoutMs: 100 }, undefined, undefined, ctx)).content[0].text, /between waits/);
   await on.session_shutdown({ reason: "quit" }, ctx);
 });
 
