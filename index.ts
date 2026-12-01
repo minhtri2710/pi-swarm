@@ -31,8 +31,11 @@ type WaitCheckpoint = { cursor: number };
 const MAX_WORKERS = 16;
 const MAX_TURNS = 100;
 const MAX_MESSAGES = 10_000;
-const stateSchema = Type.Object({ action: Type.Union([Type.Literal("post"), Type.Literal("read"), Type.Literal("wait")]), channel: Type.Optional(Type.String({ maxLength: 64 })), text: Type.Optional(Type.String({ maxLength: 8000 })), since: Type.Optional(Type.Integer({ minimum: 0 })), timeoutMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 120000 })) });
-const managerSchema = Type.Object({ action: Type.Union([Type.Literal("status"), Type.Literal("models"), Type.Literal("add"), Type.Literal("model"), Type.Literal("stop"), Type.Literal("post"), Type.Literal("read"), Type.Literal("wait"), Type.Literal("transcript")]), name: Type.Optional(Type.String({ minLength: 1, maxLength: 48 })), brief: Type.Optional(Type.String({ maxLength: 12000 })), model: Type.Optional(Type.String()), thinking: Type.Optional(Type.Union(THINKING.map((level) => Type.Literal(level)))), channel: Type.Optional(Type.String({ maxLength: 64 })), text: Type.Optional(Type.String({ maxLength: 8000 })), since: Type.Optional(Type.Integer({ minimum: 0 })), timeoutMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 120000 })), worktree: Type.Optional(Type.Boolean({ description: "add: run the worker in its own git worktree on branch swarm/<name>-<id>; it commits there and the coordinator merges." })), review: Type.Optional(Type.Boolean({ description: "add: a reviewer checks each answer and may send the worker back, at most twice." })), testCommand: Type.Optional(Type.String({ maxLength: 500, description: "add: shell command run after the worker edits files; a failure sends it back, at most twice." })) });
+/** Models ask for longer waits than this; one is shortened rather than refused, which costs a turn to retry. */
+const MAX_WAIT_MS = 120_000;
+const waitMs = (timeoutMs: number | undefined) => Math.min(timeoutMs ?? 30000, MAX_WAIT_MS);
+const stateSchema = Type.Object({ action: Type.Union([Type.Literal("post"), Type.Literal("read"), Type.Literal("wait")]), channel: Type.Optional(Type.String({ maxLength: 64 })), text: Type.Optional(Type.String({ maxLength: 8000 })), since: Type.Optional(Type.Integer({ minimum: 0 })), timeoutMs: Type.Optional(Type.Integer({ minimum: 100, description: "wait: at most 120000; a longer wait ends then" })) });
+const managerSchema = Type.Object({ action: Type.Union([Type.Literal("status"), Type.Literal("models"), Type.Literal("add"), Type.Literal("model"), Type.Literal("stop"), Type.Literal("post"), Type.Literal("read"), Type.Literal("wait"), Type.Literal("transcript")]), name: Type.Optional(Type.String({ minLength: 1, maxLength: 48 })), brief: Type.Optional(Type.String({ maxLength: 12000 })), model: Type.Optional(Type.String()), thinking: Type.Optional(Type.Union(THINKING.map((level) => Type.Literal(level)))), channel: Type.Optional(Type.String({ maxLength: 64 })), text: Type.Optional(Type.String({ maxLength: 8000 })), since: Type.Optional(Type.Integer({ minimum: 0 })), timeoutMs: Type.Optional(Type.Integer({ minimum: 100, description: "wait: at most 120000; a longer wait ends then" })), worktree: Type.Optional(Type.Boolean({ description: "add: run the worker in its own git worktree on branch swarm/<name>-<id>; it commits there and the coordinator merges." })), review: Type.Optional(Type.Boolean({ description: "add: a reviewer checks each answer and may send the worker back, at most twice." })), testCommand: Type.Optional(Type.String({ maxLength: 500, description: "add: shell command run after the worker edits files; a failure sends it back, at most twice." })) });
 /**
  * `waits`: the coordinator's open board waits; `seen`: posts a read or wait showed the coordinator; `pending`: posts held
  * while the coordinator runs; `busy`: between its run's start and Pi settling.
@@ -248,7 +251,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: any, co
     return [];
   }, context);
   if (ready.length) return { output: formatRows(ready) };
-  return { kind: "sleep", checkpoint: { cursor }, signals: [BoardPosted.key("board")], until: api.now() + (args.timeoutMs ?? 30000) };
+  return { kind: "sleep", checkpoint: { cursor }, signals: [BoardPosted.key("board")], until: api.now() + waitMs(args.timeoutMs) };
 }
 export function createSwarmExtension(ref: RuntimeRef) {
   const board = defineTool({ name: "swarm", description: "Post, read, or wait for messages on the durable peer board. @name and @all wake workers with a durable follow-up.", parameters: stateSchema, structuredOutputSchema: Type.Object({ result: Type.String() }), async execute(args, api, context) {
@@ -445,7 +448,7 @@ export default function (pi: ExtensionAPI) {
           return { content: [{ type: "text", text: entries.map((entry) => `[${entry.kind}] ${entry.text}`).join("\n") || "No transcript entries." }], details: { worker: worker.id, entries } };
         }
         case "wait": {
-          const rows = await nextBoardRows(live(ctx), runtime, params.channel, params.since ?? state.sequence, params.timeoutMs ?? 30000, signal);
+          const rows = await nextBoardRows(live(ctx), runtime, params.channel, params.since ?? state.sequence, waitMs(params.timeoutMs), signal);
           return { content: [{ type: "text", text: formatRows(rows) || "Wait timed out or was cancelled." }], details: { rows } };
         }
       }

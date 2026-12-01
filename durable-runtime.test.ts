@@ -603,7 +603,8 @@ test("a worker's post answering the coordinator's wait is not also sent as a fol
     faux.appendResponses([fauxAssistantMessage(fauxToolCall("swarm", { action: "post", text }), { stopReason: "toolUse" }), fauxAssistantMessage("posted")]);
     assert.equal((await (await worker.submit({ type: "input", content: "report" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT)).status, "done");
   };
-  const waited = tools.swarm.execute("id", { action: "wait", timeoutMs: 10000 }, undefined, undefined, ctx);
+  // Longer than the cap: the wait is shortened, not refused.
+  const waited = tools.swarm.execute("id", { action: "wait", timeoutMs: 600000 }, undefined, undefined, ctx);
   await post("found it");
   assert.match((await waited).content[0].text, /#1 @main Scout: found it/);
   // With no wait open, the post still wakes the coordinator, once.
