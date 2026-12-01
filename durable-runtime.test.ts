@@ -585,3 +585,43 @@ test("add with worktree gives the worker its own branch and checkout, and refuse
     await rm(plain, { recursive: true, force: true });
   }
 });
+
+test("a worker's post answering the coordinator's wait is not also sent as a follow-up turn", async () => {
+  const { default: swarm, Swarm } = await import("./index.ts");
+  const { fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const faux = fauxProvider(), model = faux.getModel();
+  // The session's registry: each swarm call syncs the runtime's models from it.
+  const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
+  await tools.swarm.execute("id", { action: "status" }, undefined, undefined, ctx);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  const worker = await runtime.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [runtime.registry.snapshot().extension("swarm")!] } }, BACKGROUND_CONTEXT);
+  await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "working" }); }, BACKGROUND_CONTEXT);
+  const post = async (text: string) => {
+    faux.appendResponses([fauxAssistantMessage(fauxToolCall("swarm", { action: "post", text }), { stopReason: "toolUse" }), fauxAssistantMessage("posted")]);
+    assert.equal((await (await worker.submit({ type: "input", content: "report" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT)).status, "done");
+  };
+  const waited = tools.swarm.execute("id", { action: "wait", timeoutMs: 10000 }, undefined, undefined, ctx);
+  await post("found it");
+  assert.match((await waited).content[0].text, /#1 @main Scout: found it/);
+  // With no wait open, the post still wakes the coordinator, once.
+  await post("second");
+  assert.deepEqual(sent.map((text) => [/found it/.test(text), /second/.test(text)]), [[false, true]]);
+  // While the coordinator runs, posts are held; those it reads are dropped, the rest arrive in one turn once Pi settles.
+  sent.length = 0;
+  on.agent_start({}, ctx);
+  await post("third");
+  await tools.swarm.execute("id", { action: "read", since: 2 }, undefined, undefined, ctx);
+  await post("fourth");
+  await post("fifth");
+  assert.deepEqual(sent, []);
+  on.agent_settled({}, ctx);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /#4 from Scout on @main:\nfourth\n\nSwarm board #5 from Scout on @main:\nfifth/);
+  assert.doesNotMatch(sent[0], /third/);
+  on.agent_settled({}, ctx);
+  assert.equal(sent.length, 1);
+  await on.session_shutdown({ reason: "quit" }, ctx);
+});
