@@ -533,3 +533,55 @@ test("on session start a stopped worker that still runs is aborted, and a wait c
   assert.deepEqual((await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT))!.waiters, []);
   await on.session_shutdown({ reason: "quit" }, ctx);
 });
+
+test("add with worktree gives the worker its own branch and checkout, and refuses outside a git repository", async (t) => {
+  const { mkdtemp, realpath, rm, stat } = await import("node:fs/promises");
+  const { execFileSync } = await import("node:child_process");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { default: swarm, snapshot } = await import("./index.ts");
+  const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const { mkdir } = await import("node:fs/promises");
+  const repo = await realpath(await mkdtemp(join(tmpdir(), "pi-swarm-git-"))), plain = await realpath(await mkdtemp(join(tmpdir(), "pi-swarm-plain-")));
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...args], { cwd: repo, encoding: "utf8" });
+  const ctxFor = (cwd: string) => ({ ...context(`memory-${crypto.randomUUID()}`), cwd, model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry });
+  // The worker's bash call shows where its tools run: in its worktree, at the subdirectory Pi was started in.
+  faux.setResponses([fauxAssistantMessage(fauxToolCall("bash", { command: "pwd > where.txt" }), { stopReason: "toolUse" }), fauxAssistantMessage("done")]);
+  try {
+    git("init", "-q"); await mkdir(join(repo, "pkg")); await (await import("node:fs/promises")).writeFile(join(repo, "pkg", "keep"), ""); git("add", "."); git("commit", "-q", "-m", "init");
+    const ctx = ctxFor(join(repo, "pkg"));
+    await assert.rejects(tools.swarm.execute("id", { action: "add", name: "plainer", brief: "b", model: spec, worktree: true }, undefined, undefined, ctxFor(plain)), /git repository/);
+    const added = await tools.swarm.execute("id", { action: "add", name: "tree", brief: "b", model: spec, worktree: true }, undefined, undefined, ctx);
+    const { branch, cwd } = added.details, runtime = await getDurableRuntime(ctx, "pi-swarm");
+    assert.match(branch, /^swarm\/tree-[0-9a-f]{8}$/);
+    assert.ok((await stat(cwd)).isDirectory());
+    assert.equal(cwd, join(`${repo}.swarm-worktrees`, branch.slice("swarm/".length), "pkg"));
+    const submission = await runtime.harness.submission((await snapshot(runtime)).workers[0].submissionId as never, BACKGROUND_CONTEXT);
+    assert.equal((await submission!.wait(BACKGROUND_CONTEXT)).status, "done");
+    assert.equal((await (await import("node:fs/promises")).readFile(join(cwd, "where.txt"), "utf8")).trim(), cwd);
+    assert.equal(git("status", "--porcelain"), "");
+    // A refused add leaves neither its worktree nor its branch.
+    const create = runtime.harness.createConversation;
+    runtime.harness.createConversation = async () => { throw new Error("refused"); };
+    await assert.rejects(tools.swarm.execute("id", { action: "add", name: "doomed", brief: "b", model: spec, worktree: true }, undefined, undefined, ctx), /refused/);
+    runtime.harness.createConversation = create;
+    assert.doesNotMatch(git("worktree", "list", "--porcelain") + git("branch", "--list", "swarm/*"), /doomed/);
+    assert.match(git("branch", "--list", "swarm/*"), /swarm\/tree-/);
+    assert.ok(git("worktree", "list", "--porcelain").includes(`branch refs/heads/${branch}`));
+    assert.equal((await snapshot(runtime)).workers[0].branch, branch);
+    // A worktree under .git would make pi-guards ask a person for every edit the worker makes.
+    let fileRisk: ((tool: string, path: string, cwd?: string) => string | undefined) | undefined;
+    try { ({ fileRisk } = await import("../pi-guards/risk.ts")); } catch { t.diagnostic("pi-guards is not a sibling of this checkout"); }
+    if (fileRisk) assert.equal(fileRisk("edit", join(cwd, "src.ts"), cwd), undefined);
+  } finally {
+    await on.session_shutdown?.({ reason: "quit" }, ctxFor(join(repo, "pkg")));
+    await rm(`${repo}.swarm-worktrees`, { recursive: true, force: true });
+    await rm(repo, { recursive: true, force: true });
+    await rm(plain, { recursive: true, force: true });
+  }
+});
