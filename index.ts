@@ -355,7 +355,8 @@ export default function (pi: ExtensionAPI) {
           const slash = params.model.indexOf("/"), model = slash > 0 ? ctx.modelRegistry.find(params.model.slice(0, slash), params.model.slice(slash + 1)) : undefined;
           if (!model || !ctx.modelRegistry.hasConfiguredAuth(model)) throw new Error(`Model is unknown or unauthenticated: ${params.model}`);
           const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
-          await conversation?.configure({ model: { provider: model.provider, modelId: model.id }, ...(params.thinking ? { thinkingLevel: params.thinking as any } : {}) }, BACKGROUND_CONTEXT);
+          if (!conversation) throw new Error(`Worker ${worker.name} conversation is missing`);
+          await conversation.configure({ model: { provider: model.provider, modelId: model.id }, ...(params.thinking ? { thinkingLevel: params.thinking as any } : {}) }, BACKGROUND_CONTEXT);
           await runtime.harness.commit(async (tx) => {
             const target = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id);
             if (!target) throw new Error(`Worker ${worker.name} is no longer available`);
