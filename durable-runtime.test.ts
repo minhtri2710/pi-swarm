@@ -556,6 +556,15 @@ test("add with worktree gives the worker its own branch and checkout, and refuse
     git("init", "-q"); await mkdir(join(repo, "pkg")); await (await import("node:fs/promises")).writeFile(join(repo, "pkg", "keep"), ""); git("add", "."); git("commit", "-q", "-m", "init");
     const ctx = ctxFor(join(repo, "pkg"));
     await assert.rejects(tools.swarm.execute("id", { action: "add", name: "plainer", brief: "b", model: spec, worktree: true }, undefined, undefined, ctxFor(plain)), /git repository/);
+    // A repository whose parent takes no writes: the error names the place the worktree needs.
+    const { chmod } = await import("node:fs/promises");
+    const locked = join(plain, "locked"), inner = join(locked, "repo");
+    await mkdir(inner, { recursive: true });
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", "init", "-q"], { cwd: inner });
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m", "chore: init"], { cwd: inner });
+    await chmod(locked, 0o555);
+    try { await assert.rejects(tools.swarm.execute("id", { action: "add", name: "stuck", brief: "b", model: spec, worktree: true }, undefined, undefined, ctxFor(inner)), /write access beside the repository/); }
+    finally { await chmod(locked, 0o755); }
     const added = await tools.swarm.execute("id", { action: "add", name: "tree", brief: "b", model: spec, worktree: true }, undefined, undefined, ctx);
     const { branch, cwd } = added.details, runtime = await getDurableRuntime(ctx, "pi-swarm");
     assert.match(branch, /^swarm\/tree-[0-9a-f]{8}$/);
@@ -609,6 +618,8 @@ test("a worker's post answering the coordinator's wait is not also sent as a fol
   assert.match((await waited).content[0].text, /#1 @main Scout: found it/);
   // With no wait open, the post still wakes the coordinator, once.
   await post("second");
+  const deadline = Date.now() + 5000;
+  while (!sent.length && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.deepEqual(sent.map((text) => [/found it/.test(text), /second/.test(text)]), [[false, true]]);
   // While the coordinator runs, posts are held; those it reads are dropped, the rest arrive in one turn once Pi settles.
   sent.length = 0;
@@ -618,11 +629,52 @@ test("a worker's post answering the coordinator's wait is not also sent as a fol
   await post("fourth");
   await post("fifth");
   assert.deepEqual(sent, []);
-  on.agent_settled({}, ctx);
+  await on.agent_settled({}, ctx);
   assert.equal(sent.length, 1);
   assert.match(sent[0], /#4 from Scout on @main:\nfourth\n\nSwarm board #5 from Scout on @main:\nfifth/);
   assert.doesNotMatch(sent[0], /third/);
-  on.agent_settled({}, ctx);
+  await on.agent_settled({}, ctx);
   assert.equal(sent.length, 1);
+  assert.equal((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.delivered, 5);
   await on.session_shutdown({ reason: "quit" }, ctx);
+});
+
+test("a worker post held while the coordinator ran reaches it after a quit and restart, and only once", async () => {
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { default: swarm, appendMessage } = await import("./index.ts");
+  const dir = await mkdtemp(join(tmpdir(), "pi-swarm-deliver-"));
+  const ctx = { ...context("disk"), sessionManager: { getSessionId: () => `disk-${crypto.randomUUID()}`, getSessionDir: () => dir }, hasUI: false, ui: { setStatus: () => {} } };
+  const id = ctx.sessionManager.getSessionId();
+  ctx.sessionManager.getSessionId = () => id;
+  const instance = () => {
+    const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
+    swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
+    return { tools, on, sent };
+  };
+  const until = async (check: () => boolean) => { const deadline = Date.now() + 5000; while (!check() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10)); };
+  try {
+    const first = instance();
+    await first.tools.swarm.execute("id", { action: "status" }, undefined, undefined, ctx);
+    first.on.agent_start({}, ctx);
+    await appendMessage(await getDurableRuntime(ctx, "pi-swarm"), "Scout", "main", "held over");
+    await first.on.session_shutdown({ reason: "quit" }, ctx);
+    assert.deepEqual(first.sent, []);
+    const second = instance();
+    second.on.session_start({}, ctx);
+    await until(() => second.sent.length > 0);
+    assert.equal(second.sent.length, 1);
+    assert.match(second.sent[0], /#1 from Scout on @main:\nheld over/);
+    await second.on.session_shutdown({ reason: "quit" }, ctx);
+    const third = instance();
+    third.on.session_start({}, ctx);
+    await third.tools.swarm.execute("id", { action: "status" }, undefined, undefined, ctx);
+    await third.on.agent_settled({}, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.deepEqual(third.sent, []);
+    await third.on.session_shutdown({ reason: "quit" }, ctx);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
