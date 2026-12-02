@@ -53,7 +53,7 @@ export function coordinatorDigest(entries: readonly { type?: string; message?: {
   return kept.join("\n\n");
 }
 
-export type StallInput = { workers: readonly { name: string; status: WorkerSubmission["status"]; joined?: number; lastPostSeq?: number }[]; messages: readonly BoardMessage[]; sequence: number; coordinatorLastReadSeq: number; coordinatorSeen: readonly number[]; coordinatorBusy: boolean; waiting: ReadonlySet<string> };
+export type StallInput = { workers: readonly { name: string; status: WorkerSubmission["status"]; joined?: number; lastPostSeq?: number; channels?: readonly string[] }[]; messages: readonly BoardMessage[]; sequence: number; coordinatorLastReadSeq: number; coordinatorSeen: readonly number[]; coordinatorBusy: boolean; waiting: ReadonlySet<string> };
 /** `escalate`: the coordinator's note for when the member a ping names was reminded once and still has not answered. */
 export type Stall = { target: string; sig: string; text: string; escalate?: string };
 /**
@@ -70,7 +70,7 @@ export function evaluateStall(input: StallInput): Stall | "dormant" | undefined 
   const unread = input.messages.filter((message) => message.seq > input.coordinatorLastReadSeq && !seen.has(message.seq) && message.workerId !== "coordinator" && message.workerId !== "monitor");
   if (unread.length) return { target: "coordinator", sig: `unread:${unread.at(-1)!.seq}`, text: `@coordinator [stall] unread board posts: #${unread.map((message) => message.seq).join(", #")}.` };
   const pings = live.flatMap((worker) => {
-    const ping = input.messages.findLast((message) => message.seq > (worker.lastPostSeq ?? worker.joined ?? 0) && message.workerId !== "monitor" && message.workerId.toLowerCase() !== worker.name.toLowerCase() && mentions(message, worker.name));
+    const ping = input.messages.findLast((message) => message.seq > (worker.lastPostSeq ?? worker.joined ?? 0) && message.workerId !== "monitor" && message.workerId.toLowerCase() !== worker.name.toLowerCase() && canSee(worker.channels, message.channel) && mentions(message, worker.name));
     return ping ? [{ worker, ping }] : [];
   });
   // A failed worker (out of quota, say) cannot answer, and a steer to it would only repeat the failure: the coordinator

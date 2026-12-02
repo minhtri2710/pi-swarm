@@ -97,6 +97,16 @@ test("a fork's digest keeps the newest messages within the budget", () => {
 const board = (...rows: [number, string, string][]) => rows.map(([seq, workerId, text]) => ({ seq, id: String(seq), workerId, channel: "main", text, mentions: [...text.matchAll(/@(\w+)/g)].map((match) => match[1].toLowerCase()), timestamp: "t" }));
 const stall = (over: object) => evaluateStall({ workers: [{ name: "builder", status: "waiting", joined: 0 }, { name: "verifier", status: "waiting", joined: 0 }], messages: [], sequence: 0, coordinatorLastReadSeq: 0, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), ...over });
 
+test("a stall pings a worker only for mentions on channels it can see", () => {
+  const post = (seq: number, channel: string, text: string): BoardMessage => ({ seq, id: String(seq), workerId: "coordinator", channel, text, mentions: mentionsIn(text), timestamp: "" });
+  const hidden = stall({ workers: [{ name: "builder", status: "waiting", joined: 0, channels: ["ui"] }], messages: [post(1, "ops", "@all deploy status?")], sequence: 1, coordinatorLastReadSeq: 1 }) as Stall;
+  assert.doesNotMatch(hidden.text, /@builder/, "builder cannot read #ops, so it is not pinged for it");
+  const seen = stall({ workers: [{ name: "builder", status: "waiting", joined: 0, channels: ["ui"] }], messages: [post(1, "ui", "@builder status?")], sequence: 1, coordinatorLastReadSeq: 1 }) as Stall;
+  assert.equal(seen.target, "builder");
+  const main = stall({ workers: [{ name: "builder", status: "waiting", joined: 0, channels: [] }], messages: [post(1, "main", "@builder status?")], sequence: 1, coordinatorLastReadSeq: 1 }) as Stall;
+  assert.equal(main.target, "builder", "main is always visible");
+});
+
 test("a stall names unread posts, then an unanswered mention judged by the member's last post, then plain idleness", () => {
   assert.equal(stall({ coordinatorBusy: true }), undefined);
   assert.equal(stall({ workers: [{ name: "builder", status: "working" }] }), undefined, "a worker that works is not stuck");
