@@ -614,7 +614,7 @@ export default function (pi: ExtensionAPI) {
           // The newest page, shown oldest first; `beforeEntryId` reads the page before it.
           const page = await conversation.entries({ order: "descending", ...(params.beforeEntryId ? { maxEntryId: (params.beforeEntryId - 1) as EntryId } : {}) }, params.limit ?? 40, undefined, BACKGROUND_CONTEXT);
           const entries = [...page.items].reverse().map((entry) => ({ id: entry.id as number, kind: entry.kind, text: entry.model?.flatMap((message) => typeof message.content === "string" ? [message.content] : message.content.filter((part) => part.type === "text").map((part) => part.text)).join("\n") ?? guardNotes([entry]) ?? "" })).filter((entry) => entry.text);
-          return { content: [{ type: "text", text: `${entries.map((entry) => `#${entry.id} [${entry.kind}] ${entry.text}`).join("\n") || "No transcript entries."}${page.next && entries.length ? `\n(older entries: beforeEntryId=${entries[0].id})` : ""}` }], details: { worker: worker.id, entries } };
+          return { content: [{ type: "text", text: `${entries.map((entry) => `#${entry.id} [${entry.kind}] ${entry.text}`.split("\n").map(replaceControlCharacters).join("\n")).join("\n") || "No transcript entries."}${page.next && entries.length ? `\n(older entries: beforeEntryId=${entries[0].id})` : ""}` }], details: { worker: worker.id, entries } };
         }
       }
     },
@@ -693,7 +693,7 @@ export default function (pi: ExtensionAPI) {
           const ref = live(ctx);
           markSeen(ref, rows);
           await noteRead(runtime, rows);
-          return { content: [{ type: "text", text: rows.map((item) => `#${item.seq} @${item.channel} ${item.workerId}: ${item.text}`).join("\n") || "No new board messages." }], details: { rows } };
+          return { content: [{ type: "text", text: rows.map((item) => `#${item.seq} @${item.channel} ${item.workerId}: ${item.text}`.split("\n").map(replaceControlCharacters).join("\n")).join("\n") || "No new board messages." }], details: { rows } };
         }
         case "wait": {
           // Without `since`, a wait starts at the oldest worker post the coordinator has not seen (so one the wake filter passed over is returned), not at now: a post landing between
@@ -704,7 +704,7 @@ export default function (pi: ExtensionAPI) {
           // A gated worker's rows come back after its turn ended: its outcome is known now, while the board note may land later.
           const authors = new Set(rows.map((row) => row.workerId.toLowerCase()));
           const warnings = (await snapshot(runtime)).workers.filter((item) => item.guardNote && authors.has(item.name.toLowerCase())).map((item) => `[guard warning: ${item.name}'s answer stood without passing: ${item.guardNote}]`);
-          return { content: [{ type: "text", text: [formatRows(rows), ...warnings].filter(Boolean).join("\n") || "Wait timed out or was cancelled." }], details: { rows } };
+          return { content: [{ type: "text", text: [formatRows(rows), ...warnings].filter(Boolean).join("\n").split("\n").map(replaceControlCharacters).join("\n") || "Wait timed out or was cancelled." }], details: { rows } };
         }
         case "wake": {
           if (!params.wake) throw new Error("wake requires wake: mentions or all");
