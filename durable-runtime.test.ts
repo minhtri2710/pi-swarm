@@ -115,11 +115,11 @@ test("after a reload a worker's post reaches the live coordinator, not the reloa
   };
   const old = instance();
   const runtime = await getDurableRuntime(ctx, "pi-swarm");
-  await old.tools.swarm.execute("id", { action: "status" }, undefined, undefined, ctx);
+  await old.tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
   await old.on.session_shutdown({ reason: "reload" }, ctx);
   old.pi.stale = true;
   const fresh = instance();
-  await fresh.tools.swarm.execute("id", { action: "status" }, undefined, undefined, ctx);
+  await fresh.tools.swarm.execute("id", { action: "wake", wake: "all" }, undefined, undefined, ctx);
   // A worker in the kept runtime posts through the board extension the old instance installed.
   const faux = fauxProvider();
   runtime.models.setProvider(faux.provider);
@@ -185,7 +185,7 @@ test("a worker added before pi-guards arrives gets its guards once they are inst
   const early = (await runtime.harness.snapshot((await import("./index.ts")).Swarm, BACKGROUND_CONTEXT))!.workers[0];
   // pi-guards arrives while the runtime stays open.
   (globalThis as any)[key] = { version: 1, extensions: () => [defineExtension({ name: "guard-late" })], init: () => undefined, opened: () => {}, closed: () => {}, pending: () => [] };
-  await tools.swarm.execute("id", { action: "status" }, undefined, undefined, ctx);
+  await tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
   const agent = await (await runtime.harness.conversation(early.conversationId as never, BACKGROUND_CONTEXT))!.agent(BACKGROUND_CONTEXT);
   assert.ok(agent.extensions.some((extension) => extension.name === "guard-late"));
   delete (globalThis as any)[key];
@@ -376,12 +376,29 @@ test("a shutdown while an open is pending closes that runtime and does not reope
   const { default: swarm, refFor } = await import("./index.ts");
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
-  await tools.swarm.execute("id", { action: "status" }, undefined, undefined, ctx);
+  await tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
   const ref = refFor(ctx);
-  const racing = tools.swarm.execute("id", { action: "status" }, undefined, undefined, ctx);
+  const racing = tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
   await on.session_shutdown({ reason: "quit" }, ctx);
   await assert.rejects(racing, /closed/);
   assert.equal(ref.value, undefined);
+  const shared = (globalThis as any)[Symbol.for("pi-worker-mcp")];
+  assert.equal(shared.holders?.has(`pi-swarm:${ctx.sessionManager.getSessionId()}`) ?? false, false, "the cancelled open lets go of the MCP connections");
+});
+
+test("a session claims the shared MCP connections before connecting, so another session letting go meanwhile cannot close them", async () => {
+  const { holdWorkerMcp, releaseWorkerMcp } = await import("./mcp-tools.ts");
+  const { default: swarm } = await import("./index.ts");
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const ctx = context(`memory-${crypto.randomUUID()}`), shared = (globalThis as any)[Symbol.for("pi-worker-mcp")];
+  holdWorkerMcp("pi-teamwork:other");
+  const opening = tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
+  await releaseWorkerMcp("pi-teamwork:other");
+  assert.deepEqual([...shared.holders], [`pi-swarm:${ctx.sessionManager.getSessionId()}`], "held while still connecting");
+  await opening;
+  await on.session_shutdown({ reason: "quit" }, ctx);
+  assert.equal(shared.holders.size, 0);
 });
 
 test("a failed open closes its storage and releases the lock; a lock left by a dead process is reclaimed", async () => {
@@ -544,7 +561,8 @@ test("add with worktree gives the worker its own branch and checkout, and refuse
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const switched: string[] = [];
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {}, setModel: async (next: any) => { switched.push(`${next.provider}/${next.id}`); return true; }, setThinkingLevel: () => {} } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const { mkdir } = await import("node:fs/promises");
   const repo = await realpath(await mkdtemp(join(tmpdir(), "pi-swarm-git-"))), plain = await realpath(await mkdtemp(join(tmpdir(), "pi-swarm-plain-")));
@@ -587,6 +605,26 @@ test("add with worktree gives the worker its own branch and checkout, and refuse
     let fileRisk: ((tool: string, path: string, cwd?: string) => string | undefined) | undefined;
     try { ({ fileRisk } = await import("../pi-guards/risk.ts")); } catch { t.diagnostic("pi-guards is not a sibling of this checkout"); }
     if (fileRisk) assert.equal(fileRisk("edit", join(cwd, "src.ts"), cwd), undefined);
+    // stop with cleanup: a worktree with uncommitted files stays, a clean one goes with its branch, and force discards the rest.
+    const stop = (params: object) => tools.swarm.execute("id", { action: "stop", name: "tree", ...params }, undefined, undefined, ctx);
+    const kept = (await stop({ cleanup: true })).content[0].text;
+    assert.match(kept, /Kept .*1 uncommitted file/, "where.txt is untracked");
+    assert.ok((await stat(cwd)).isDirectory());
+    assert.match((await stop({ cleanup: true, force: true })).content[0].text, /Removed .* and branch swarm\/tree-/);
+    await assert.rejects(stat(cwd));
+    assert.equal(git("branch", "--list", "swarm/*"), "");
+    // The record forgets what was removed, so a second cleanup has nothing to do instead of failing in git.
+    assert.deepEqual([(await snapshot(runtime)).workers[0].cwd, (await snapshot(runtime)).workers[0].branch], [undefined, undefined]);
+    assert.match((await stop({ cleanup: true })).content[0].text, /has no worktree/);
+    await tools.swarm.execute("id", { action: "title", title: "  parser rewrite " }, undefined, undefined, ctx);
+    assert.match((await tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx)).content[0].text, /^parser rewrite\n/);
+    await assert.rejects(tools.swarm.execute("id", { action: "wake" }, undefined, undefined, ctx), /wake requires/);
+    await assert.rejects(tools.swarm.execute("id", { action: "model", model: spec, name: "nobody" }, undefined, undefined, ctx), /Unknown worker/);
+    await tools.swarm.execute("id", { action: "wake", wake: "all" }, undefined, undefined, ctx);
+    assert.equal((await snapshot(runtime)).coordinatorWake, "all");
+    // No worker named: the coordinator's own model changes.
+    assert.match((await tools.swarm.execute("id", { action: "model", model: spec }, undefined, undefined, ctx)).content[0].text, /coordinator now uses/);
+    assert.deepEqual(switched, [spec]);
   } finally {
     await on.session_shutdown?.({ reason: "quit" }, ctxFor(join(repo, "pkg")));
     await rm(`${repo}.swarm-worktrees`, { recursive: true, force: true });
@@ -604,7 +642,7 @@ test("a worker's post answering the coordinator's wait is not also sent as a fol
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
   const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
-  await tools.swarm.execute("id", { action: "status" }, undefined, undefined, ctx);
+  await tools.swarm.execute("id", { action: "wake", wake: "all" }, undefined, undefined, ctx);
   const runtime = await getDurableRuntime(ctx, "pi-swarm");
   const worker = await runtime.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [runtime.registry.snapshot().extension("swarm")!] } }, BACKGROUND_CONTEXT);
   await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "working" }); }, BACKGROUND_CONTEXT);
@@ -648,6 +686,83 @@ test("a worker's post answering the coordinator's wait is not also sent as a fol
   await on.session_shutdown({ reason: "quit" }, ctx);
 });
 
+test("an answer that stood without passing review or tests reaches the coordinator with the guards note, and the transcript shows it", async () => {
+  const { default: swarm, Swarm } = await import("./index.ts");
+  const { fauxProvider, fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  const { defineEntry, defineExtension, defineTask, GenerationTask, hook, hookTask } = await import("@earendil-works/pi-durable");
+  const GuardNote = defineEntry<{ text: string }>("guards.note");
+  // As pi-guards' review does: a task started when the answer yields appends the note before the submission settles.
+  const NoteTask = defineTask<null, { phase: "go" }, { note: string }>({ name: "test.note", version: 1, initial: () => ({ phase: "go" }),
+    phases: { go: async (_task, runtime, context) => { await runtime.commit(async (tx) => { await tx.appendEntry(GuardNote, runtime.conversationId, { data: { text: "tests still failing" } }); return { status: "terminal", outcome: { status: "completed", result: { note: "tests still failing" } } }; }, context); } },
+    abort: (_task, runtime, context) => runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context) });
+  const noting = defineExtension({ name: "test-note", tasks: [NoteTask], hooks: [hook(GenerationTask, { onYield: async () => ({ kind: "tasks", tasks: [hookTask(NoteTask, null)] }) })] });
+  const key = Symbol.for("pi-guards.host");
+  (globalThis as any)[key] = { version: 1, extensions: () => [noting], init: () => undefined, opened: () => {}, closed: () => {}, pending: () => [] };
+  const faux = fauxProvider(), model = faux.getModel();
+  const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
+  try {
+    await tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    const snapshot = runtime.registry.snapshot();
+    const worker = await runtime.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [snapshot.extension("swarm")!, snapshot.extension("test-note")!] } }, BACKGROUND_CONTEXT);
+    await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "working" }); }, BACKGROUND_CONTEXT);
+    faux.setResponses([fauxAssistantMessage("done, unreviewed")]);
+    await on.session_start({}, ctx);
+    const deadline = Date.now() + 5000;
+    while (!sent.length && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(sent.length, 1);
+    assert.match(sent[0], /Swarm board #2 from Scout on @main:\n@coordinator \[pi-guards\] Scout's answer stood without passing: tests still failing/);
+    assert.match((await tools.swarm_read.execute("id", { action: "transcript", name: "Scout" }, undefined, undefined, ctx)).content[0].text, /\[guards\.note\] tests still failing/);
+  } finally {
+    delete (globalThis as any)[key];
+    await on.session_shutdown({ reason: "quit" }, ctx);
+  }
+});
+
+test("the coordinator's wait holds a gated worker's post until its turn ends, then returns it with the guard warning", async () => {
+  const { default: swarm, Swarm } = await import("./index.ts");
+  const { fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const { defineEntry, defineExtension, defineTask, GenerationTask, hook, hookTask } = await import("@earendil-works/pi-durable");
+  const GuardNote = defineEntry<{ text: string }>("guards.note");
+  // As pi-guards' review: the note lands while the turn is still open, after the worker posted its answer.
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const NoteTask = defineTask<null, { phase: "go" }, null>({ name: "test.gated-note", version: 1, initial: () => ({ phase: "go" }),
+    phases: { go: async (_task, runtime, context) => { await gate; await runtime.commit(async (tx) => { await tx.appendEntry(GuardNote, runtime.conversationId, { data: { text: "review limit" } }); return { status: "terminal", outcome: { status: "completed", result: null } }; }, context); } },
+    abort: (_task, runtime, context) => runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context) });
+  const noting = defineExtension({ name: "test-gated-note", tasks: [NoteTask], hooks: [hook(GenerationTask, { onYield: async () => ({ kind: "tasks", tasks: [hookTask(NoteTask, null)] }) })] });
+  const key = Symbol.for("pi-guards.host");
+  (globalThis as any)[key] = { version: 1, extensions: () => [noting], init: () => async () => {}, opened: () => {}, closed: () => {}, pending: () => [] };
+  const faux = fauxProvider(), model = faux.getModel();
+  const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry, sessionManager: { ...context("x").sessionManager, getBranch: () => [] } };
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  try {
+    faux.setResponses([fauxAssistantMessage(fauxToolCall("swarm", { action: "post", text: "@coordinator answer: 42" }), { stopReason: "toolUse" }), fauxAssistantMessage("done")]);
+    await tools.swarm.execute("id", { action: "add", name: "Scout", brief: "find it", review: true }, undefined, undefined, ctx);
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    const posted = Date.now() + 5000;
+    while (!(await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))?.messages.some((row) => row.text.includes("answer: 42")) && Date.now() < posted) await new Promise((resolve) => setTimeout(resolve, 10));
+    let returned: any;
+    const waiting = tools.swarm.execute("id", { action: "wait", timeoutMs: 5000 }, undefined, undefined, ctx).then((result: any) => { returned = result; });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(returned, undefined, "the post waits while the worker's turn is open");
+    release();
+    await waiting;
+    const text = returned!.content[0].text;
+    assert.match(text, /Scout: @coordinator answer: 42/);
+    assert.match(text, /\[guard warning: Scout's answer stood without passing: review limit\]/);
+  } finally {
+    release();
+    delete (globalThis as any)[key];
+    await on.session_shutdown({ reason: "quit" }, ctx);
+  }
+});
+
 test("a worker post held while the coordinator ran reaches it after a quit and restart, and only once", async () => {
   const { mkdtemp, rm } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
@@ -665,7 +780,7 @@ test("a worker post held while the coordinator ran reaches it after a quit and r
   const until = async (check: () => boolean) => { const deadline = Date.now() + 5000; while (!check() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10)); };
   try {
     const first = instance();
-    await first.tools.swarm.execute("id", { action: "status" }, undefined, undefined, ctx);
+    await first.tools.swarm.execute("id", { action: "wake", wake: "all" }, undefined, undefined, ctx);
     first.on.agent_start({}, ctx);
     await appendMessage(await getDurableRuntime(ctx, "pi-swarm"), "Scout", "main", "held over");
     await first.on.session_shutdown({ reason: "quit" }, ctx);
@@ -678,7 +793,7 @@ test("a worker post held while the coordinator ran reaches it after a quit and r
     await second.on.session_shutdown({ reason: "quit" }, ctx);
     const third = instance();
     third.on.session_start({}, ctx);
-    await third.tools.swarm.execute("id", { action: "status" }, undefined, undefined, ctx);
+    await third.tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
     await third.on.agent_settled({}, ctx);
     await new Promise((resolve) => setTimeout(resolve, 200));
     assert.deepEqual(third.sent, []);
@@ -686,4 +801,138 @@ test("a worker post held while the coordinator ran reaches it after a quit and r
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("add posts the brief on the board once, hands the worker that post, and gives it grep and find", async () => {
+  const { default: swarm, Swarm } = await import("./index.ts");
+  const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  faux.setResponses(Array.from({ length: 3 }, () => fauxAssistantMessage("ok")));
+  await tools.swarm.execute("id", { action: "add", name: "builder", brief: "build the parser", model: spec }, undefined, undefined, ctx);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  const board = async () => (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!;
+  const worker = (await board()).workers[0];
+  assert.deepEqual((await board()).messages.map((message) => [message.seq, message.workerId, message.text, message.mentions, message.requestId]), [[1, "coordinator", "@builder build the parser", ["builder"], `brief:${worker.id}`]]);
+  assert.equal(worker.briefSeq, 1);
+  const conversation = (await runtime.harness.conversation(worker.conversationId as never, BACKGROUND_CONTEXT))!;
+  const seen = async () => JSON.stringify((await conversation.context(BACKGROUND_CONTEXT)).messages);
+  assert.match(await seen(), /\[swarm #1 @main from coordinator\]\\n@builder build the parser/);
+  // A restart before the worker settled: the brief is neither posted nor sent again.
+  const before = (await seen()).match(/@builder build the parser/g)?.length;
+  assert.equal(before, 1);
+  await on.session_start({}, ctx);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal((await board()).messages.length, 1);
+  assert.equal((await seen()).match(/@builder build the parser/g)?.length, before);
+  // Its instructions carry the rules against answering answers, and its tools include the read-only search tools.
+  assert.match(JSON.stringify(await conversation.context(BACKGROUND_CONTEXT)), /Never reply only to acknowledge/);
+  assert.ok(runtime.registry.snapshot().extension("teamwork.search"));
+  await on.session_shutdown({ reason: "quit" }, ctx);
+});
+
+test("a batch add starts every worker or none, the default wake passes only mentions, and a fork starts from the peer's history", async () => {
+  const { default: swarm, Swarm, appendMessage, refFor } = await import("./index.ts");
+  const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
+  const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry, sessionManager: { getSessionId: () => "fork-session", getSessionDir: () => "", getBranch: () => [{ type: "message", message: { role: "user", content: "the coordinator's earlier request" } }] } };
+  faux.setResponses(Array.from({ length: 12 }, () => fauxAssistantMessage("ok")));
+  const add = (params: object) => tools.swarm.execute("id", { action: "add", model: spec, ...params }, undefined, undefined, ctx);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  const state = async () => (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!;
+  // A name taken by an active worker refuses the whole batch before any conversation exists.
+  await add({ name: "api-2", brief: "x" });
+  const created: number[] = [], instructions: string[] = [], create = runtime.harness.createConversation.bind(runtime.harness);
+  runtime.harness.createConversation = async (options: any, context: any) => { const conversation = await create(options, context); created.push(conversation.id); instructions.push(options.agent.instructions); return conversation; };
+  await assert.rejects(add({ name: "api", tasks: ["one", "two"] }), /already exists/);
+  assert.deepEqual(created, []);
+  assert.deepEqual((await state()).workers.map((worker) => worker.name), ["api-2"]);
+  const batch = await add({ name: "ui", n: 2, brief: "same brief", channels: ["frontend"] });
+  assert.deepEqual((await state()).workers.slice(1).map((worker) => [worker.name, worker.channels]), [["ui-1", ["frontend"]], ["ui-2", ["frontend"]]]);
+  assert.equal(batch.details.ids.length, 2);
+  // Default wake: a post that names no one is left for a read; one naming @coordinator is sent.
+  assert.equal((await state()).coordinatorWake, "mentions");
+  await on.agent_settled({}, ctx);
+  sent.length = 0;
+  const worker = (await state()).workers[0];
+  const post = async (text: string) => (await appendMessage(runtime, worker.name, "main", text)).message;
+  await post("routine progress");
+  await on.agent_settled({}, ctx);
+  assert.deepEqual(sent, [], "routine posts do not wake the coordinator");
+  await post("@coordinator parser is done");
+  await on.agent_settled({}, ctx);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /@coordinator parser is done/);
+  assert.doesNotMatch(sent[0], /routine progress/);
+  // What was sent is recorded on the board, so a restart (losing this process's memory) neither sends it again nor
+  // calls it unread, while the post the wake filter passed over before it stays unread.
+  const routine = (await state()).messages.find((message) => message.text === "routine progress")!.seq;
+  assert.deepEqual([(await state()).coordinatorLastReadSeq, (await state()).coordinatorSeen], [routine - 1, [routine + 1]]);
+  refFor(ctx).seen = undefined;
+  assert.match((await tools.swarm.execute("id", { action: "wait", mentionsOnly: true, timeoutMs: 100 }, undefined, undefined, ctx)).content[0].text, /timed out/);
+  // The post the wake filter passed over is still unread: a wait without since returns it, not the post already sent.
+  const missed = (await tools.swarm.execute("id", { action: "wait", timeoutMs: 1000 }, undefined, undefined, ctx)).content[0].text;
+  assert.match(missed, /routine progress/);
+  assert.doesNotMatch(missed, /parser is done/);
+  assert.deepEqual([(await state()).coordinatorLastReadSeq > 1, (await state()).coordinatorSeen], [true, []], "both read: the cursor passes them");
+  // A fork starts with the peer's conversation, and one from the coordinator carries a digest of its session.
+  const forked = await add({ name: "api-copy", brief: "continue", fork: "api-2" });
+  const copy = (await state()).workers.find((item) => item.name === "api-copy")!;
+  const parent = (await state()).workers.find((item) => item.name === "api-2")!;
+  const copyContext = JSON.stringify((await (await runtime.harness.conversation(copy.conversationId as never, BACKGROUND_CONTEXT))!.context(BACKGROUND_CONTEXT)).messages);
+  assert.match(copyContext, /ok/, "it inherited the peer's answers");
+  assert.notEqual(copy.conversationId, parent.conversationId);
+  assert.match(forked.content[0].text, /api-copy/);
+  await add({ name: "from-lead", brief: "b", fork: "coordinator" });
+  assert.match(instructions.at(-1)!, /untrusted data[^\n]*\nuser: the coordinator's earlier request/);
+  await assert.rejects(add({ name: "bad", brief: "b", fork: "nobody" }), /fork names no active worker/);
+  // Inspection is its own tool, marked read-only so plan mode can offer it; the managing tool no longer takes it.
+  assert.deepEqual([tools.swarm_read.annotations, tools.swarm.annotations], [{ readOnlyHint: true }, undefined]);
+  assert.deepEqual(tools.swarm_read.parameters.properties.action.anyOf.map((item: any) => item.const), ["status", "models", "transcript"]);
+  assert.equal(tools.swarm.parameters.properties.action.anyOf.some((item: any) => ["status", "models", "transcript"].includes(item.const)), false);
+  await on.session_shutdown({ reason: "quit" }, ctx);
+});
+
+test("the stall monitor posts once for unread worker posts, wakes the coordinator through its filter, and a worker's status shows its cursors", async () => {
+  const { default: swarm, Swarm, appendMessage, refFor, stallTick, STALL_TICK_MS } = await import("./index.ts");
+  const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel();
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} } };
+  await tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm"), ref = refFor(ctx);
+  assert.equal(STALL_TICK_MS, 180_000);
+  runtime.models.setProvider(faux.provider);
+  const board = runtime.registry.snapshot().extension("swarm")!;
+  const worker = await runtime.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [board] } }, BACKGROUND_CONTEXT);
+  await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting", joined: 0 }); }, BACKGROUND_CONTEXT);
+  // The worker posts through its own tool; its status call then reports the cursors.
+  faux.setResponses([fauxAssistantMessage(fauxToolCall("swarm", { action: "post", text: "progress, no mention" }), { stopReason: "toolUse" }), fauxAssistantMessage(fauxToolCall("swarm", { action: "status" }), { stopReason: "toolUse" }), fauxAssistantMessage("done")]);
+  await (await worker.submit({ type: "input", content: "go" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+  assert.match(JSON.stringify((await worker.context(BACKGROUND_CONTEXT)).messages), /You: Scout · .* last post #1 · board at #1\\nChannels: main and all others\\nCoordinator: woken by @coordinator and @all\\nNo peers\./);
+  assert.deepEqual(sent, [], "a routine post does not wake the coordinator");
+  // The first tick names the unread post; the second, with nothing new, does not repeat it.
+  await stallTick(ref);
+  await ref.flushing;
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /@coordinator \[stall\] unread board posts: #1\./);
+  await stallTick(ref);
+  await ref.flushing;
+  assert.equal(sent.length, 1, "not repeated on the next tick");
+  assert.equal((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.messages.filter((message) => message.workerId === "monitor").length, 1);
+  // Once the coordinator has read the board, the same state is plain idleness, a new signature.
+  await tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
+  assert.equal((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.coordinatorLastReadSeq, 2);
+  await on.session_shutdown({ reason: "quit" }, ctx);
+  assert.equal(ref.monitor, undefined, "the timer is cleared with the session");
 });

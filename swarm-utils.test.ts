@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkWorkerName, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, type BoardMessage } from "./swarm-utils.ts";
+import { checkWorkerName, coordinatorDigest, evaluateStall, expandBatch, guardNotes, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type StallHistory } from "./swarm-utils.ts";
 
 const rows = [
   { seq: 1, id: "a", workerId: "lead", channel: "main", text: "hello", mentions: ["worker"], timestamp: "now" },
   { seq: 2, id: "b", workerId: "worker", channel: "other", text: "own", mentions: [], timestamp: "now" },
   { seq: 3, id: "c", workerId: "lead", channel: "main", text: "all", mentions: ["all"], timestamp: "now" },
 ];
+
+test("guard notes among an answer's following entries are joined; none means the answer passed", () => {
+  assert.equal(guardNotes([{ kind: "model" }]), undefined);
+  assert.equal(guardNotes([{ kind: "guards.note", data: { text: "tests still failing" } }, { kind: "guards.note", data: { text: "review limit" } }, { kind: "guards.note", data: {} }]), "tests still failing; review limit");
+});
 
 test("mentions normalize and deduplicate worker names", () => {
   assert.deepEqual(mentionsIn("Ping @Coder and @all; again @coder"), ["coder", "all"]);
@@ -60,4 +65,88 @@ test("the board overview counts workers by state and lists each with its latest 
 test("a worker that took a stopped worker's name shows only its own posts", () => {
   const row = (seq: number, workerId: string, text: string): BoardMessage => ({ seq, id: String(seq), workerId, channel: "main", text, mentions: [], timestamp: "" });
   assert.deepEqual(overview([{ name: "api", id: "a2", status: "working", joined: 1 }], [row(1, "api", "old work")]), ["Overview · 1 workers · 1 working", "  api · working"]);
+});
+
+test("a member sees main and its own channels, and mentionsOf keeps only posts that name it or @all", () => {
+  const board: BoardMessage[] = [
+    { seq: 1, id: "a", workerId: "lead", channel: "main", text: "x", mentions: [], timestamp: "t" },
+    { seq: 2, id: "b", workerId: "lead", channel: "backend", text: "x", mentions: ["scout"], timestamp: "t" },
+    { seq: 3, id: "c", workerId: "lead", channel: "frontend", text: "x", mentions: ["all"], timestamp: "t" },
+  ];
+  assert.deepEqual(selectMessages(board, undefined, 0, undefined, { channels: ["backend"] }).map((row) => row.seq), [1, 2]);
+  assert.deepEqual(selectMessages(board, undefined, 0, undefined, { channels: [] }).map((row) => row.seq), [1]);
+  assert.deepEqual(selectMessages(board).map((row) => row.seq), [1, 2, 3], "no channel list: every channel");
+  assert.deepEqual(selectMessages(board, undefined, 0, undefined, { mentionsOf: "Scout" }).map((row) => row.seq), [2, 3]);
+});
+
+test("a batch add expands to <name>-1..k, and refuses n with tasks, too many, or a reserved name", () => {
+  assert.deepEqual(expandBatch("w", "b"), [{ name: "w", brief: "b" }]);
+  assert.deepEqual(expandBatch("w", "b", 2), [{ name: "w-1", brief: "b" }, { name: "w-2", brief: "b" }]);
+  assert.deepEqual(expandBatch("w", "", undefined, ["x", "y"]), [{ name: "w-1", brief: "x" }, { name: "w-2", brief: "y" }]);
+  assert.throws(() => expandBatch("w", "b", 2, ["x"]), /not both/);
+  assert.throws(() => expandBatch("w", "b", 17), /1 to 16/);
+  assert.throws(() => checkWorkerName("Monitor"), /reserved/);
+});
+
+test("a fork's digest keeps the newest messages within the budget", () => {
+  const entries = [{ type: "message", message: { role: "user", content: "old question" } }, { type: "custom" }, { type: "message", message: { role: "assistant", content: [{ type: "text", text: "newest answer" }, { type: "toolCall" }] } }];
+  assert.equal(coordinatorDigest(entries), "user: old question\n\nassistant: newest answer");
+  assert.equal(coordinatorDigest(entries, 16), "assistant: newes...");
+});
+
+const board = (...rows: [number, string, string][]) => rows.map(([seq, workerId, text]) => ({ seq, id: String(seq), workerId, channel: "main", text, mentions: [...text.matchAll(/@(\w+)/g)].map((match) => match[1].toLowerCase()), timestamp: "t" }));
+const stall = (over: object) => evaluateStall({ workers: [{ name: "builder", status: "waiting", joined: 0 }, { name: "verifier", status: "waiting", joined: 0 }], messages: [], sequence: 0, coordinatorLastReadSeq: 0, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), ...over });
+
+test("a stall names unread posts, then an unanswered mention judged by the member's last post, then plain idleness", () => {
+  assert.equal(stall({ coordinatorBusy: true }), undefined);
+  assert.equal(stall({ workers: [{ name: "builder", status: "working" }] }), undefined, "a worker that works is not stuck");
+  assert.equal((stall({ workers: [{ name: "builder", status: "working" }], waiting: new Set(["builder"]) }) as Stall).sig, "idle:0", "a worker parked in a board wait is idle");
+  assert.deepEqual(stall({ messages: board([1, "builder", "done with parser"]), sequence: 1 }), { target: "coordinator", sig: "unread:1", text: "@coordinator [stall] unread board posts: #1." });
+  // Read by the coordinator, but verifier was asked and never answered: its own last post decides, not its wait.
+  const asked = board([1, "builder", "@verifier please check"], [2, "builder", "ok"]);
+  assert.deepEqual(stall({ messages: asked, sequence: 2, coordinatorLastReadSeq: 2 }), { target: "verifier", sig: "mention:verifier:1", text: "@verifier [stall] #1 names you and has no answer.", escalate: "@coordinator [stall] verifier was reminded of #1 and still has not answered; steer it (swarm post) or stop it." });
+  const answered = board([1, "builder", "@verifier please check"], [2, "verifier", "checked"]);
+  // The board records each author's last post on its worker, as the monitor reads it.
+  const workers = [{ name: "builder", status: "waiting" as const, lastPostSeq: 1 }, { name: "verifier", status: "waiting" as const, lastPostSeq: 2 }];
+  assert.equal((stall({ workers, messages: answered, sequence: 2, coordinatorLastReadSeq: 2 }) as Stall).sig, "idle:2");
+  // A failed worker cannot answer a mention: the coordinator is told, not the worker.
+  const failedWorkers = [{ name: "builder", status: "waiting" as const }, { name: "verifier", status: "failed" as const }];
+  assert.deepEqual(stall({ workers: failedWorkers, messages: asked, sequence: 2, coordinatorLastReadSeq: 2 }), { target: "coordinator", sig: "failed:verifier:1", text: "@coordinator [stall] verifier failed and never answered #1; switch its model (swarm model) or stop it." });
+  // A live member's unanswered ping earlier in the list does not hide the failed one.
+  const both = board([1, "coordinator", "@builder build"], [2, "coordinator", "@verifier check"]);
+  assert.equal((stall({ workers: [{ name: "builder", status: "waiting", joined: 0 }, { name: "verifier", status: "failed", joined: 0 }], messages: both, sequence: 2 }) as Stall).sig, "failed:verifier:2");
+  // Posts the coordinator saw past its contiguous cursor are not unread.
+  assert.equal((stall({ messages: board([1, "builder", "a"], [2, "builder", "@coordinator b"]), sequence: 2, coordinatorSeen: [2] }) as Stall).sig, "unread:1");
+  assert.equal(stall({ messages: board([1, "coordinator", "[done] all merged"]), sequence: 1 }), "dormant");
+  assert.equal(stall({ workers: [{ name: "builder", status: "stopped" }] }), "dormant");
+});
+
+test("a stall is not repeated on consecutive ticks, at most three times, and the watch ends when the board stands still", () => {
+  const verdict: Stall = { target: "coordinator", sig: "idle:5", text: "t" };
+  // The board does not move, as in a real stall: tick 1 posts, 2 and 3 fall inside the repeat window, 4 repeats.
+  let history: StallHistory = { tick: 0, posted: {}, unchanged: 0, sequence: 4 };
+  const outcome: string[] = [];
+  for (let tick = 1; tick <= 4; tick++) {
+    const step = stallStep(history, verdict, 5);
+    history = step.history;
+    outcome.push(step.dormant ? "dormant" : step.post ? "post" : "quiet");
+  }
+  assert.deepEqual(outcome, ["post", "quiet", "quiet", "post"]);
+  // The board moved on tick 1; five ticks without a new post after that end the watch.
+  assert.equal(stallStep(history, verdict, 5).dormant, undefined, "four unchanged ticks");
+  assert.equal(stallStep(stallStep(history, verdict, 5).history, verdict, 5).dormant, true, "five unchanged ticks: the monitor sleeps");
+  // A new post resets the count, and a different signature is posted at once.
+  const moved = stallStep(history, { ...verdict, sig: "unread:6" }, 6);
+  assert.deepEqual([moved.dormant, moved.post?.sig, moved.history.unchanged], [undefined, "unread:6", 0]);
+  // The same signature is posted three times at most, however long the board moves.
+  let capped: StallHistory = { tick: 0, posted: {}, unchanged: 0, sequence: 0 };
+  let count = 0;
+  for (let i = 1; i <= 12; i++) { const step = stallStep(capped, verdict, i); capped = step.history; if (step.post) count++; }
+  assert.equal(count, 3);
+  // A reminded member that still does not answer goes to the coordinator on the repeat, before the board goes dormant.
+  const ping: Stall = { target: "verifier", sig: "mention:verifier:1", text: "@verifier remind", escalate: "@coordinator escalate" };
+  let quiet: StallHistory = { tick: 0, posted: {}, unchanged: 0, sequence: 1 };
+  const posts: (string | undefined)[] = [];
+  for (let tick = 1; tick <= STALL_DORMANT_TICKS; tick++) { const step = stallStep(quiet, ping, 1); quiet = step.history; posts.push(step.dormant ? "dormant" : step.post && `${step.post.target}:${step.post.text}`); }
+  assert.deepEqual(posts, ["verifier:@verifier remind", undefined, undefined, "coordinator:@coordinator escalate", "dormant"]);
 });
