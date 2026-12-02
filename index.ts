@@ -101,7 +101,8 @@ function flushToCoordinator(ref: RuntimeRef) {
     const firstHeld = state.messages.find((message) => message.seq > state.delivered && held.has(message.workerId.toLowerCase()))?.seq;
     const upTo = firstHeld === undefined ? state.sequence : firstHeld - 1;
     const unseen = state.messages.filter((message) => message.seq > state.delivered && !held.has(message.workerId.toLowerCase()) && message.workerId !== "coordinator" && !isSeen(ref, state, message.seq) && (state.coordinatorWake === "all" || mentions(message, "coordinator")));
-    if (unseen.length) { markSeen(ref, unseen); await noteRead(runtime, unseen); ref.notifyCoordinator(unseen); }
+    // Sent first: a send that throws leaves the posts unread for the next flush, and a crash after it sends them again, never none.
+    if (unseen.length) { ref.notifyCoordinator(unseen); markSeen(ref, unseen); await noteRead(runtime, unseen); }
     if (upTo > state.delivered) await runtime.harness.commit(async (tx) => { const doc = await tx.doc(Swarm); doc.delivered = Math.max(doc.delivered, upTo); }, BACKGROUND_CONTEXT);
   };
   return ref.flushing = (ref.flushing ?? Promise.resolve()).then(run).catch(() => {});
@@ -601,12 +602,17 @@ export default function (pi: ExtensionAPI) {
   (globalThis as Record<symbol, unknown>)[Symbol.for("pi-swarm.host")] = host;
   pi.registerTool({ name: "swarm_read", label: "Pi Swarm Read", description: "Inspect the durable swarm without changing it: status of the workers, models they can use, or a worker's transcript (paged with beforeEntryId).", parameters: readSchema, annotations: { readOnlyHint: true },
     async execute(_id, params, _signal, _onUpdate, ctx: ExtensionToolContext) {
+      // A read never creates the swarm: the models come from the registry, and with no database there are no workers to show.
+      if (params.action === "models") { const models = await ctx.modelRegistry.getAvailable(); return { content: [{ type: "text", text: models.map((item) => `${item.provider}/${item.id}`).join("\n") || "No authenticated models available." }], details: { models: models.map(({ provider, id, name: label }) => ({ provider, id, name: label })) } }; }
+      if (!(await hasDurableRuntime(ctx, "pi-swarm"))) {
+        if (params.action === "transcript") throw new Error("transcript requires an existing worker name");
+        return { content: [{ type: "text", text: "No swarm workers." }], details: { workers: [] } };
+      }
       const runtime = await ensureRuntime(ctx, live(ctx));
       const state = await snapshot(runtime), name = params.name?.toLowerCase();
       const worker = state.workers.find((item) => item.name.toLowerCase() === name || item.id === params.name);
       switch (params.action) {
         case "status": return { content: [{ type: "text", text: `${state.title ? `${state.title}\n` : ""}${(await workerMcp()).errors.map((error) => `[worker MCP unavailable] ${error}\n`).join("")}${state.workers.length ? state.workers.map((item) => `${item.name} (${item.id}) · ${workerStatus(item)} · ${item.model}/${item.thinking}${item.branch ? ` · ${item.branch}` : ""}${item.guardNote ? ` · [guard warning: ${item.guardNote}]` : ""}`).join("\n") : "No swarm workers."}` }], details: { workers: state.workers } };
-        case "models": { const models = await ctx.modelRegistry.getAvailable(); return { content: [{ type: "text", text: models.map((item) => `${item.provider}/${item.id}`).join("\n") || "No authenticated models available." }], details: { models: models.map(({ provider, id, name: label }) => ({ provider, id, name: label })) } }; }
         case "transcript": {
           if (!worker) throw new Error("transcript requires an existing worker name");
           const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
@@ -736,6 +742,7 @@ export default function (pi: ExtensionAPI) {
   // Posts a quit cut off before their follow-up go out now: the durable cursor still stands before them.
   pi.on("session_start", (_event, ctx) => { const ref = live(ctx); void recoverWorkers(ctx, ref).then(() => flushToCoordinator(ref)).catch((error) => ctx.ui.setStatus("pi-swarm", error instanceof Error ? error.message : String(error))); });
   // The reference is dropped before closing, so nothing reaches a runtime while it closes.
-  pi.on("session_shutdown", async (event, ctx) => { if (event.reason !== "reload") { const id = ctx.sessionManager.getSessionId(); const ref = refs.get(id); if (ref) { if (ref.monitor) clearInterval(ref.monitor); ref.monitor = undefined; ref.value = undefined; refs.delete(id); } if (refs.size === 0) guards()?.closed("swarm"); await closeDurableRuntime(ctx, "pi-swarm"); await releaseWorkerMcp(holder(ctx)); await releaseWorkerCodemode(holder(ctx)); } });
+  // The stall timer closes over this module's code: a reload stops it too, and session_start's recoverWorkers starts the new instance's.
+  pi.on("session_shutdown", async (event, ctx) => { const monitored = refs.get(ctx.sessionManager.getSessionId()); if (monitored?.monitor) clearInterval(monitored.monitor); if (monitored) monitored.monitor = undefined; if (event.reason !== "reload") { const id = ctx.sessionManager.getSessionId(); const ref = refs.get(id); if (ref) { ref.value = undefined; refs.delete(id); } if (refs.size === 0) guards()?.closed("swarm"); await closeDurableRuntime(ctx, "pi-swarm"); await releaseWorkerMcp(holder(ctx)); await releaseWorkerCodemode(holder(ctx)); } });
 }
 
