@@ -30,6 +30,17 @@ test("workers get only the MCP servers the allowlist names, and a call reaches t
   } finally { await closeWorkerMcp(); }
 });
 
+test("a server listed twice is connected once, with one set of tools", async () => {
+  write("mcp.json", { mcpServers: { fixture: { command: process.execPath, args: [fixture] } } });
+  write(WORKER_MCP_FILE, { servers: ["fixture", "fixture"] });
+  try {
+    const { extensions, tools, errors } = await workerMcp();
+    assert.deepEqual(errors, []);
+    assert.deepEqual(extensions.map((extension) => extension.name), ["workers.mcp.fixture"]);
+    assert.deepEqual(tools.map((tool) => tool.name), ["mcp__fixture__echo"]);
+  } finally { await closeWorkerMcp(); }
+});
+
 test("an HTTP server signed in through Pi's stored OAuth tokens is usable by workers, and one not signed in names the login command", async () => {
   const { createServer } = await import("node:http");
   const seen: (string | undefined)[] = [];

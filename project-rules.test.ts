@@ -24,3 +24,8 @@ test("rules come from the agent directory and each directory down to cwd, neares
   assert.match(cut, /package rule$/);
   assert.doesNotMatch(cut, /user rule/);
 });
+
+test("a cwd inside the agent directory lists its rules once", () => {
+  writeFileSync(join(AGENT_DIR, "AGENTS.md"), "user rule");
+  assert.equal(projectRules(AGENT_DIR).split("user rule").length - 1, 1);
+});
