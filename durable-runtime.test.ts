@@ -507,12 +507,6 @@ test("stopping a worker drops its returned waits", async () => {
   await runtime.harness.commit(async (tx) => { (await tx.doc(Waiters)).waiters.push({ taskId: 99, cursor: 0, name: "early", conversationId: earlyConversation, returned: true }, { taskId: 98, cursor: 0, name: "other", conversationId: -1, returned: true }, { taskId: 97, cursor: 0, name: "early", conversationId: -2, returned: true }); }, BACKGROUND_CONTEXT);
   await tools.swarm.execute("id", { action: "stop", name: "early" }, undefined, undefined, ctx);
   assert.deepEqual((await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT))!.waiters.map((waiter) => waiter.taskId), [98, 97]);
-  // pi-orchestrator stops the workers its plan dispatched through the published host: by id, and only those.
-  const { Swarm } = await import("./index.ts");
-  const added = await tools.swarm.execute("id", { action: "add", name: "late", brief: "b", model: `${model.provider}/${model.id}` }, undefined, undefined, ctx);
-  await tools.swarm.execute("id", { action: "add", name: "kept", brief: "b", model: `${model.provider}/${model.id}` }, undefined, undefined, ctx);
-  await (globalThis as any)[Symbol.for("pi-swarm.host")].cancel(ctx, [added.details.id]);
-  assert.deepEqual((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers.map((worker) => `${worker.name} ${worker.status}`), ["early stopped", "late stopped", "kept working"]);
   await on.session_shutdown({ reason: "quit" }, ctx);
 });
 
@@ -1235,36 +1229,6 @@ test("a post that finds a parked wait already ended keeps the entry that holds e
   } finally { await closeDurableRuntime(ctx, "pi-swarm"); }
 });
 
-
-test("another session's cancel through the published host does not take over this session's coordinator notifications", async () => {
-  const { default: swarm, refFor } = await import("./index.ts");
-  const { fauxProvider } = await import("@earendil-works/pi-ai");
-  delete (globalThis as any)[Symbol.for("pi-guards.host")];
-  const faux = fauxProvider(), model = faux.getModel();
-  const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
-  const instance = () => {
-    const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-    swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
-    return { tools, on, host: (globalThis as any)[Symbol.for("pi-swarm.host")] };
-  };
-  const make = () => ({ ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry });
-  const ctxA = make(), ctxB = make();
-  faux.setResponses(Array.from({ length: 4 }, () => abortableHang) as never);
-  const a = instance();
-  const added = await a.tools.swarm.execute("id", { action: "add", name: "w", brief: "b", model: `${model.provider}/${model.id}` }, undefined, undefined, ctxA);
-  const mine = refFor(ctxA).notifyCoordinator;
-  assert.equal(typeof mine, "function");
-  // Pi runs both sessions in one process; the host is the one the later instance published.
-  const b = instance();
-  await b.tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctxB);
-  try {
-    await b.host.cancel(ctxA, [added.details.id]);
-    assert.equal(refFor(ctxA).notifyCoordinator, mine, "session A still notifies through its own instance");
-  } finally {
-    await a.on.session_shutdown({ reason: "quit" }, ctxA);
-    await b.on.session_shutdown({ reason: "quit" }, ctxB);
-  }
-});
 
 test("a session that ends while its workers are being recovered starts no stall monitor", async () => {
   const { default: swarm, refFor, Swarm } = await import("./index.ts");

@@ -538,8 +538,6 @@ async function settleWorker(runtime: DurableRuntime, worker: WorkerRecord) {
     runtime.settling.delete(submissionId);
   }
 }
-/** The cancel contract pi-orchestrator reads (see its index.ts); this package's declaration is linked there by tests. */
-export type DispatchHost = { version: 1; cancel(ctx: ExtensionContext, ids: readonly string[]): Promise<void> };
 /** pi-guards, when installed: its contract on globalThis (see that package's registry.ts). */
 type ParkedCall = { taskId: number; conversationId: number; command: string; reason: string };
 export type GuardsHost = { version: 1; extensions(host: string): readonly Extension[]; init(config: { review?: boolean; testCommand?: string }): ((tx: any, id: any) => Promise<void>) | undefined; opened(host: string, harness: unknown, signals: typeof defineSignal): void; closed(host: string): void; pending(host: string): readonly ParkedCall[] };
@@ -605,15 +603,6 @@ export default function (pi: ExtensionAPI) {
   const live = (ctx: ExtensionContext) => { const ref = refFor(ctx); ref.notifyCoordinator = notify; return ref; };
   // Worker text reaches the terminal through this message: each line is flattened so no escape sequence runs there.
   const notify = (messages: BoardMessage[]) => pi.sendMessage({ customType: "pi-swarm-message", content: messages.map((message) => `Swarm board #${message.seq} from ${message.workerId} on @${replaceControlCharacters(message.channel)}:\n${message.text.split("\n").map(replaceControlCharacters).join("\n")}`).join("\n\n"), display: true }, { deliverAs: "followUp", triggerTurn: true });
-  // pi-orchestrator stops the workers its plan dispatched through this; a session without a database has none.
-  // pi-orchestrator's dispatch-contract.test.ts links this shape to the DispatchHost it reads.
-  const host: DispatchHost = { version: 1, cancel: async (ctx: ExtensionContext, ids: readonly string[]) => {
-    if (!(await hasDurableRuntime(ctx, "pi-swarm"))) return;
-    // refFor, not live: another session's cancel must not make this instance the one that takes that session's posts.
-    const runtime = await ensureRuntime(ctx, refFor(ctx));
-    for (const worker of (await snapshot(runtime)).workers.filter((item) => ids.includes(item.id) && item.status !== "stopped")) await stopWorker(runtime, worker);
-  } };
-  (globalThis as Record<symbol, unknown>)[Symbol.for("pi-swarm.host")] = host;
   pi.registerTool({ name: "swarm_read", label: "Pi Swarm Read", description: "Inspect the durable swarm without changing it: status of the workers, models they can use, or a worker's transcript (paged with beforeEntryId).", parameters: readSchema, annotations: { readOnlyHint: true },
     async execute(_id, params, _signal, _onUpdate, ctx: ExtensionToolContext) {
       // A read never creates the swarm: the models come from the registry, and with no database there are no workers to show.
