@@ -40,7 +40,7 @@ export const Swarm = defineDoc<SwarmState>({ kind: "swarm.state", version: 1, sc
  * stays listed as `returned` (no post is due to it), as an abort may still drop its result; the worker's next wait
  * replaces it.
  */
-type Waiter = { taskId: number; cursor: number; channel?: string; name?: string; channels?: string[]; mentionsOnly?: true; held?: number[]; returned?: true };
+type Waiter = { taskId: number; cursor: number; channel?: string; name?: string; conversationId?: number; channels?: string[]; mentionsOnly?: true; held?: number[]; returned?: true };
 export const Waiters = defineDoc<{ waiters: Waiter[] } & Record<string, JsonValue>>({ kind: "swarm.waiters", version: 1, scope: "session", initial: () => ({ waiters: [] }), checkpointWhen: (_value, _ops, info) => info.deltasSinceBase > 64 });
 const BoardPosted = defineSignal({ name: "swarm.board-posted", version: 1, schema: Type.Object({ seq: Type.Integer() }) });
 type WaitCheckpoint = { cursor: number };
@@ -102,6 +102,8 @@ function flushToCoordinator(ref: RuntimeRef) {
     const upTo = firstHeld === undefined ? state.sequence : firstHeld - 1;
     const unseen = state.messages.filter((message) => message.seq > state.delivered && !held.has(message.workerId.toLowerCase()) && message.workerId !== "coordinator" && !isSeen(ref, state, message.seq) && (state.coordinatorWake === "all" || mentions(message, "coordinator")));
     // Sent first: a send that throws leaves the posts unread for the next flush, and a crash after it sends them again, never none.
+    // The coordinator's turn may have begun during the awaits above: a follow-up now would land inside it. agent_settled flushes again.
+    if (ref.busy) return;
     if (unseen.length) { ref.notifyCoordinator(unseen); markSeen(ref, unseen); await noteRead(runtime, unseen); }
     if (upTo > state.delivered) await runtime.harness.commit(async (tx) => { const doc = await tx.doc(Swarm); doc.delivered = Math.max(doc.delivered, upTo); }, BACKGROUND_CONTEXT);
   };
@@ -207,6 +209,7 @@ export async function snapshot(runtime: DurableRuntime) { return await runtime.h
  * `requestId` already on the board, appends nothing and returns that message, with no one woken.
  */
 export async function appendMessage(runtime: DurableRuntime, workerId: string, channel: string, text: string, requestId?: string) {
+  if (!channel.trim() || channel !== replaceControlCharacters(channel)) throw new Error("A channel name is not empty and has no control characters");
   if (!text.trim()) throw new Error("post requires non-empty text");
   if (text.length > 8000) throw new Error("Swarm message exceeds 8000 characters");
   const mentions = mentionsIn(text), id = randomUUID();
@@ -257,9 +260,9 @@ async function deliver(runtime: DurableRuntime, recipients: readonly WorkerRecor
     const conversation = await runtime.harness.conversation(recipient.conversationId as ConversationId, BACKGROUND_CONTEXT);
     if (!conversation) continue;
     try {
-      await submitToWorker(runtime, conversation, recipient, boardLine({ ...message, workerId: author }));
+      const submitted = await submitToWorker(runtime, conversation, recipient, boardLine({ ...message, workerId: author }));
       delivered.push(recipient.name);
-      void settleWorker(runtime, recipient);
+      void settleWorker(runtime, submitted);
     } catch { /* Worker may have stopped concurrently. */ }
   }
   return delivered;
@@ -299,8 +302,9 @@ async function addWorker(runtime: DurableRuntime, ctx: ExtensionContext, compact
   const thinking = params.thinking ?? ctx.thinkingLevel ?? "medium";
   const id = randomUUID().slice(0, 8), record: WorkerRecord = { id, name, model: modelSpec, thinking, brief, conversationId: 0, submissionId: 0, status: "working", ...(params.channels ? { channels: [...new Set(params.channels)] } : {}) };
   const guardInit = guards()?.init({ review: params.review, testCommand: params.testCommand });
-  if (guardInit) record.gated = true;
   const parent = params.fork && params.fork.toLowerCase() !== "coordinator" ? state.find((item) => item.name.toLowerCase() === params.fork!.toLowerCase() && item.status !== "stopped") : undefined;
+  // A fork inherits its parent's guard config (the Guards doc forks "current"), so it is gated whenever its parent is.
+  if (guardInit || parent?.gated) record.gated = true;
   if (params.fork && params.fork.toLowerCase() !== "coordinator" && !parent) throw new Error(`fork names no active worker: ${params.fork}`);
   const tree = params.worktree ? await createWorktree(ctx.cwd, name, id) : undefined;
   if (tree) { record.cwd = tree.cwd; record.branch = tree.branch; }
@@ -376,9 +380,9 @@ async function reclaimWaiter(runtime: DurableRuntime, taskId: number) {
     const parked = await tx.doc(Waiters), own = parked.waiters.find((waiter) => waiter.taskId === taskId && !waiter.returned);
     if (!own) return undefined;
     parked.waiters = parked.waiters.filter((waiter) => waiter !== own);
-    return { name: own.name, held: [...own.held ?? []] };
+    return { name: own.name, conversationId: own.conversationId, held: [...own.held ?? []] };
   }, BACKGROUND_CONTEXT);
-  if (stranded?.name && stranded.held.length) await deliverHeld(runtime, stranded.held, (worker) => worker.name === stranded.name);
+  if (stranded?.name && stranded.held.length) await deliverHeld(runtime, stranded.held, (worker) => worker.conversationId === stranded.conversationId);
 }
 async function deliverHeld(runtime: DurableRuntime, held: readonly number[], owns: (worker: WorkerRecord) => boolean) {
   if (!held.length) return;
@@ -388,8 +392,7 @@ async function deliverHeld(runtime: DurableRuntime, held: readonly number[], own
   const conversation = missed.length ? await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT) : undefined;
   if (!conversation) return;
   try {
-    await submitToWorker(runtime, conversation, worker, missed.map(boardLine).join("\n\n"));
-    void settleWorker(runtime, worker);
+    void settleWorker(runtime, await submitToWorker(runtime, conversation, worker, missed.map(boardLine).join("\n\n")));
   } catch { /* Worker may have stopped concurrently. */ }
 }
 async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: any, context: Context): Promise<BoardResult | ToolPark> {
@@ -450,8 +453,8 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: any, co
     }
     const parked = await tx.doc(Waiters);
     // This worker's earlier wait, which returned, is done with: one entry per worker.
-    parked.waiters = parked.waiters.filter((waiter) => !(waiter.returned && waiter.name === worker?.name));
-    if (!parked.waiters.some((waiter) => waiter.taskId === api.taskId)) parked.waiters.push({ taskId: api.taskId, cursor, ...(args.channel ? { channel: args.channel } : {}), ...(worker ? { name: worker.name } : {}), ...(worker?.channels ? { channels: [...worker.channels] } : {}), ...(args.mentionsOnly && worker ? { mentionsOnly: true as const } : {}) });
+    parked.waiters = parked.waiters.filter((waiter) => !(waiter.returned && waiter.conversationId === worker?.conversationId));
+    if (!parked.waiters.some((waiter) => waiter.taskId === api.taskId)) parked.waiters.push({ taskId: api.taskId, cursor, ...(args.channel ? { channel: args.channel } : {}), ...(worker ? { name: worker.name, conversationId: worker.conversationId } : {}), ...(worker?.channels ? { channels: [...worker.channels] } : {}), ...(args.mentionsOnly && worker ? { mentionsOnly: true as const } : {}) });
     return [];
   }, context);
   if (ready.length) return { output: formatRows(ready) };
@@ -466,14 +469,17 @@ export function createSwarmExtension(ref: RuntimeRef) {
   }, async cancel(_args, api, context) { await dropWaiter(ref, api, context); } });
   return defineExtension({ name: "swarm", tools: [board] });
 }
-async function submitToWorker(runtime: DurableRuntime, conversation: Conversation, worker: WorkerRecord, content: string) {
+/** Sends the content to the worker and returns its settle-ready record. Only the transaction's copy changes: the caller's record is a shared snapshot. */
+async function submitToWorker(runtime: DurableRuntime, conversation: Conversation, worker: WorkerRecord, content: string): Promise<WorkerRecord> {
+  let submitted = 0;
   await conversation.commit(async (tx) => {
     const submissionId = await conversation.admit(tx, { type: "input", content, whenBusy: "steer" });
     const current = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id);
     if (!current || current.status === "stopped") throw new Error(`Worker ${worker.name} is no longer active`);
     setWorkerSubmission(current, submissionId);
-    setWorkerSubmission(worker, submissionId);
+    submitted = submissionId;
   }, BACKGROUND_CONTEXT);
+  return { ...worker, submissionId: submitted, status: "working" };
 }
 /**
  * Gives a worker its brief as a board post, so every peer sees who owns what, and sends it that post as its first input.
@@ -542,9 +548,13 @@ async function ensureRuntime(ctx: ExtensionContext, ref: RuntimeRef) {
   // stays the first one installed, whose posts reach the live instance through `ref`.
   // Held before connecting, so another session letting go meanwhile cannot close the set this one is about to use.
   holdWorkerMcp(holder(ctx)); holdWorkerCodemode(holder(ctx));
+  try { return await openRuntime(ctx, ref); }
+  catch (error) { if (!ref.value) { await releaseWorkerMcp(holder(ctx)); await releaseWorkerCodemode(holder(ctx)); } throw error; }
+}
+async function openRuntime(ctx: ExtensionContext, ref: RuntimeRef) {
   const mcp = (await workerMcp()).extensions;
   // A shutdown that ran during the connection dropped the ref: opening now would bring back a runtime that was just closed.
-  if (refs.get(ctx.sessionManager.getSessionId()) !== ref) { await releaseWorkerMcp(holder(ctx)); await releaseWorkerCodemode(holder(ctx)); throw new Error("Durable swarm runtime closed"); }
+  if (refs.get(ctx.sessionManager.getSessionId()) !== ref) throw new Error("Durable swarm runtime closed");
   const extensions = [CodingTools, SearchTools, ...mcp, workerCodemode(), ref.board!, ...(guards()?.extensions("swarm") ?? [])] as Extension<ToolRegistration>[];
   // Every call, not only the first: the cached runtime then takes the session's current models, and an install of an
   // extension it already has publishes nothing.
@@ -570,7 +580,7 @@ async function stopWorker(runtime: DurableRuntime, worker: WorkerRecord) {
   await runtime.harness.commit(async (tx) => {
     const target = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id), parked = await tx.doc(Waiters);
     if (target) target.status = "stopped";
-    parked.waiters = parked.waiters.filter((waiter) => !(waiter.returned && waiter.name === worker.name)).map((waiter) => ({ ...waiter }));
+    parked.waiters = parked.waiters.filter((waiter) => !(waiter.returned && waiter.conversationId === worker.conversationId)).map((waiter) => ({ ...waiter }));
   }, BACKGROUND_CONTEXT);
   const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
   await conversation?.abort(BACKGROUND_CONTEXT);
@@ -612,7 +622,7 @@ export default function (pi: ExtensionAPI) {
       const state = await snapshot(runtime), name = params.name?.toLowerCase();
       const worker = state.workers.find((item) => item.name.toLowerCase() === name || item.id === params.name);
       switch (params.action) {
-        case "status": return { content: [{ type: "text", text: `${state.title ? `${state.title}\n` : ""}${(await workerMcp()).errors.map((error) => `[worker MCP unavailable] ${error}\n`).join("")}${state.workers.length ? state.workers.map((item) => `${item.name} (${item.id}) · ${workerStatus(item)} · ${item.model}/${item.thinking}${item.branch ? ` · ${item.branch}` : ""}${item.guardNote ? ` · [guard warning: ${item.guardNote}]` : ""}`).join("\n") : "No swarm workers."}` }], details: { workers: state.workers } };
+        case "status": return { content: [{ type: "text", text: `${state.title ? `${state.title}\n` : ""}${(await workerMcp()).errors.map((error) => `[worker MCP unavailable] ${error}\n`).join("")}${state.workers.length ? state.workers.map((item) => `${item.name} (${item.id}) · ${workerStatus(item)} · ${item.model}/${item.thinking}${item.branch ? ` · ${item.branch}` : ""}${item.guardNote ? ` · [guard warning: ${item.guardNote}]` : ""}`).join("\n") : "No swarm workers."}`.split("\n").map(replaceControlCharacters).join("\n") }], details: { workers: state.workers } };
         case "transcript": {
           if (!worker) throw new Error("transcript requires an existing worker name");
           const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
@@ -647,7 +657,11 @@ export default function (pi: ExtensionAPI) {
             for (const { record } of started) await admitBrief(runtime, record);
           } catch (error) {
             // A batch starts all or none: the workers already made are stopped and their worktrees removed.
-            for (const done of started) { await stopWorker(runtime, done.record).catch(() => {}); await done.tree?.undo(); }
+            for (const done of started) {
+              await stopWorker(runtime, done.record).catch(() => {}); await done.tree?.undo();
+              // The worktree is gone, so the stopped record must not point at it.
+              if (done.tree) await runtime.harness.commit(async (tx) => { const target = (await tx.doc(Swarm)).workers.find((item) => item.id === done.record.id); if (target) { delete target.cwd; delete target.branch; } }, BACKGROUND_CONTEXT).catch(() => {});
+            }
             throw error;
           }
           for (const { record } of started) void settleWorker(runtime, record);
@@ -677,8 +691,7 @@ export default function (pi: ExtensionAPI) {
           // An idle or failed worker, such as one that ran out of quota, is told to carry on; a busy one just takes the model.
           const nudged = worker.status === "waiting" || worker.status === "failed";
           if (nudged) {
-            await submitToWorker(runtime, conversation, worker, `[swarm] Your model is now ${params.model}. Resume any unfinished work, and post the result to @coordinator.`);
-            void settleWorker(runtime, worker);
+            void settleWorker(runtime, await submitToWorker(runtime, conversation, worker, `[swarm] Your model is now ${params.model}. Resume any unfinished work, and post the result to @coordinator.`));
           }
           return { content: [{ type: "text", text: `${worker.name} now uses ${params.model}${nudged ? "; told to resume" : ""}.` }], details: { id: worker.id, model: params.model } };
         }
@@ -719,15 +732,18 @@ export default function (pi: ExtensionAPI) {
         }
         case "title": {
           if (!params.title?.trim()) throw new Error("title requires a title");
-          await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).title = params.title!.trim(); }, BACKGROUND_CONTEXT);
-          return { content: [{ type: "text", text: `Swarm titled: ${params.title.trim()}` }], details: { title: params.title.trim() } };
+          await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).title = replaceControlCharacters(params.title!.trim()); }, BACKGROUND_CONTEXT);
+          return { content: [{ type: "text", text: `Swarm titled: ${replaceControlCharacters(params.title.trim())}` }], details: { title: replaceControlCharacters(params.title.trim()) } };
         }
       }
     },
   });
   pi.registerCommand("swarm", { description: "/swarm <goal> runs the goal as a swarm; /swarm status or /swarm board inspects workers", handler: async (args, ctx) => {
+    const input = args.trim();
+    // Looking opens nothing: with no runtime there is no swarm to show.
+    if ((!input || input === "status" || input === "board") && !(await hasDurableRuntime(ctx, "pi-swarm"))) { ctx.ui.notify(input === "board" ? "Board is empty." : "No swarm workers.", "info"); return; }
     const runtime = await ensureRuntime(ctx, live(ctx));
-    const state = await snapshot(runtime), input = args.trim();
+    const state = await snapshot(runtime);
     if (!input || input === "status") ctx.ui.notify(state.workers.length ? state.workers.map((item) => replaceControlCharacters(`${item.name} · ${workerStatus(item)} · ${item.model}${item.branch ? ` · ${item.branch}` : ""}`)).join("\n") : "No swarm workers.", "info");
     // Workers write the board: each row is flattened so none of its escape sequences reaches the terminal.
     else if (input === "board") {
@@ -743,6 +759,6 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", (_event, ctx) => { const ref = live(ctx); void recoverWorkers(ctx, ref).then(() => flushToCoordinator(ref)).catch((error) => ctx.ui.setStatus("pi-swarm", error instanceof Error ? error.message : String(error))); });
   // The reference is dropped before closing, so nothing reaches a runtime while it closes.
   // The stall timer closes over this module's code: a reload stops it too, and session_start's recoverWorkers starts the new instance's.
-  pi.on("session_shutdown", async (event, ctx) => { const monitored = refs.get(ctx.sessionManager.getSessionId()); if (monitored?.monitor) clearInterval(monitored.monitor); if (monitored) monitored.monitor = undefined; if (event.reason !== "reload") { const id = ctx.sessionManager.getSessionId(); const ref = refs.get(id); if (ref) { ref.value = undefined; refs.delete(id); } if (refs.size === 0) guards()?.closed("swarm"); await closeDurableRuntime(ctx, "pi-swarm"); await releaseWorkerMcp(holder(ctx)); await releaseWorkerCodemode(holder(ctx)); } });
+  pi.on("session_shutdown", async (event, ctx) => { const monitored = refs.get(ctx.sessionManager.getSessionId()); if (monitored?.monitor) clearInterval(monitored.monitor); if (monitored) { monitored.monitor = undefined; monitored.notifyCoordinator = undefined; } if (event.reason !== "reload") { const id = ctx.sessionManager.getSessionId(); const ref = refs.get(id); if (ref) { ref.value = undefined; refs.delete(id); } if (refs.size === 0) guards()?.closed("swarm"); await closeDurableRuntime(ctx, "pi-swarm"); await releaseWorkerMcp(holder(ctx)); await releaseWorkerCodemode(holder(ctx)); } });
 }
 

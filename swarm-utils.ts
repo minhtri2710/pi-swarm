@@ -64,7 +64,9 @@ export type Stall = { target: string; sig: string; text: string; escalate?: stri
  */
 export function evaluateStall(input: StallInput): Stall | "dormant" | undefined {
   const live = input.workers.filter((worker) => worker.status !== "stopped");
-  if (!live.length || input.messages.some((message) => message.workerId === "coordinator" && /\[done\]/i.test(message.text))) return "dormant";
+  // A [done] ends the watch only if it came after the newest live worker joined: an earlier one belongs to earlier work.
+  const joined = Math.max(0, ...live.map((worker) => worker.joined ?? 0));
+  if (!live.length || input.messages.some((message) => message.seq > joined && message.workerId === "coordinator" && /\[done\]/i.test(message.text))) return "dormant";
   if (input.coordinatorBusy || live.some((worker) => worker.status === "working" && !input.waiting.has(worker.name.toLowerCase()))) return undefined;
   const seen = new Set(input.coordinatorSeen);
   const unread = input.messages.filter((message) => message.seq > input.coordinatorLastReadSeq && !seen.has(message.seq) && message.workerId !== "coordinator" && message.workerId !== "monitor");

@@ -129,6 +129,8 @@ test("a stall names unread posts, then an unanswered mention judged by the membe
   assert.equal((stall({ messages: board([1, "builder", "a"], [2, "builder", "@coordinator b"]), sequence: 2, coordinatorSeen: [2] }) as Stall).sig, "unread:1");
   assert.equal(stall({ messages: board([1, "coordinator", "[done] all merged"]), sequence: 1 }), "dormant");
   assert.equal(stall({ workers: [{ name: "builder", status: "stopped" }] }), "dormant");
+  // A [done] from before a worker joined does not silence the watch of that worker.
+  assert.notEqual(stall({ workers: [{ name: "late", status: "waiting", joined: 1 }], messages: board([1, "coordinator", "[done] first goal"]), sequence: 1, coordinatorLastReadSeq: 1 }), "dormant");
 });
 
 test("a stall is not repeated on consecutive ticks, at most three times, and the watch ends when the board stands still", () => {

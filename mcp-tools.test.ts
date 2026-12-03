@@ -301,3 +301,18 @@ test("a set with an unusable server is opened again after a while, keeping the s
     assert.equal(second.links.find((link) => first.links.includes(link)), first.links[0], "the connected server is kept, not opened again");
   } finally { await closeWorkerMcp(); }
 });
+
+test("a write to a symlinked OAuth store keeps the link and changes the real file", async () => {
+  const { lstatSync, readFileSync, readdirSync, symlinkSync, mkdirSync: mk } = await import("node:fs");
+  const { withFile } = await import("./mcp-oauth.ts");
+  const real = join(AGENT_DIR, "elsewhere"), file = join(AGENT_DIR, "mcp-auth.json");
+  mk(real);
+  writeFileSync(join(real, "auth.json"), "{}");
+  rmSync(file, { force: true });
+  symlinkSync(join(real, "auth.json"), file);
+  withFile((states) => { states.added = { serverUrl: "v" } as never; return { result: undefined, write: true }; });
+  assert.ok(lstatSync(file).isSymbolicLink());
+  assert.ok("added" in JSON.parse(readFileSync(join(real, "auth.json"), "utf8")));
+  assert.deepEqual(readdirSync(real), ["auth.json"]);
+  rmSync(file); rmSync(real, { recursive: true });
+});

@@ -29,3 +29,15 @@ test("a cwd inside the agent directory lists its rules once", () => {
   writeFileSync(join(AGENT_DIR, "AGENTS.md"), "user rule");
   assert.equal(projectRules(AGENT_DIR).split("user rule").length - 1, 1);
 });
+
+test("a symlinked or oversized rules file is not read as the worker's instructions", async () => {
+  const { symlinkSync } = await import("node:fs");
+  const dir = join(ROOT, "linked");
+  mkdirSync(dir);
+  writeFileSync(join(ROOT, "secret.txt"), "SECRET");
+  symlinkSync(join(ROOT, "secret.txt"), join(dir, "AGENTS.md"));
+  assert.doesNotMatch(projectRules(dir), /SECRET/);
+  rmSync(join(dir, "AGENTS.md"));
+  writeFileSync(join(dir, "AGENTS.md"), "x".repeat(400 * 1024));
+  assert.ok(projectRules(dir, 1e9).length < 300 * 1024, "reads a bounded number of bytes");
+});
