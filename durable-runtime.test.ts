@@ -1216,3 +1216,109 @@ test("a channel name must be non-empty text, and the status shows the title and 
     assert.doesNotMatch(status.content[0].text, /\u001b/);
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });
+
+test("a post that finds a parked wait already ended keeps the entry that holds earlier posts, so its cancel still hands them over", async () => {
+  const { appendMessage, Swarm, Waiters } = await import("./index.ts");
+  const ctx = context(`memory-${crypto.randomUUID()}`);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  try {
+    await runtime.harness.commit(async (tx) => {
+      await tx.doc(Swarm);
+      // Its task does not exist any more, as one aborted before its cancel committed: not live, and holding #1.
+      (await tx.doc(Waiters)).waiters.push({ taskId: 424242, cursor: 0, name: "early", conversationId: 1, held: [1] });
+      const state = await tx.doc(Swarm);
+      state.messages.push({ seq: 1, id: "m1", workerId: "coordinator", channel: "main", text: "@early first", mentions: ["early"], timestamp: "" });
+      state.sequence = 1;
+    }, BACKGROUND_CONTEXT);
+    await appendMessage(runtime, "coordinator", "main", "@early second");
+    assert.deepEqual((await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT))!.waiters.map((waiter) => [waiter.name, waiter.held]), [["early", [1]]]);
+  } finally { await closeDurableRuntime(ctx, "pi-swarm"); }
+});
+
+
+test("another session's cancel through the published host does not take over this session's coordinator notifications", async () => {
+  const { default: swarm, refFor } = await import("./index.ts");
+  const { fauxProvider } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel();
+  const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const instance = () => {
+    const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+    swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+    return { tools, on, host: (globalThis as any)[Symbol.for("pi-swarm.host")] };
+  };
+  const make = () => ({ ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry });
+  const ctxA = make(), ctxB = make();
+  faux.setResponses(Array.from({ length: 4 }, () => abortableHang) as never);
+  const a = instance();
+  const added = await a.tools.swarm.execute("id", { action: "add", name: "w", brief: "b", model: `${model.provider}/${model.id}` }, undefined, undefined, ctxA);
+  const mine = refFor(ctxA).notifyCoordinator;
+  assert.equal(typeof mine, "function");
+  // Pi runs both sessions in one process; the host is the one the later instance published.
+  const b = instance();
+  await b.tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctxB);
+  try {
+    await b.host.cancel(ctxA, [added.details.id]);
+    assert.equal(refFor(ctxA).notifyCoordinator, mine, "session A still notifies through its own instance");
+  } finally {
+    await a.on.session_shutdown({ reason: "quit" }, ctxA);
+    await b.on.session_shutdown({ reason: "quit" }, ctxB);
+  }
+});
+
+test("a session that ends while its workers are being recovered starts no stall monitor", async () => {
+  const { default: swarm, refFor, Swarm } = await import("./index.ts");
+  const { fauxProvider } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel();
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} } };
+  await tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm"), ref = refFor(ctx);
+  const conversation = await runtime.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [] } }, BACKGROUND_CONTEXT);
+  await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: conversation.id, submissionId: 0, status: "waiting" }); }, BACKGROUND_CONTEXT);
+  const recovering = on.session_start({}, ctx);
+  await on.session_shutdown({ reason: "quit" }, ctx);
+  await recovering;
+  for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ref.monitor, undefined, "no timer outlives the session");
+});
+
+
+test("a transcript page whose newest entries have no text still offers the cursor to the older ones", async () => {
+  const { default: swarm, Swarm } = await import("./index.ts");
+  const { fauxProvider } = await import("@earendil-works/pi-ai");
+  const { defineEntry } = await import("@earendil-works/pi-durable");
+  const Blank = defineEntry<{ n: number }>("test.blank");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel();
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} } };
+  try {
+    await tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    const conversation = await runtime.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [] } }, BACKGROUND_CONTEXT);
+    await runtime.harness.commit(async (tx) => {
+      (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: conversation.id, submissionId: 0, status: "stopped" });
+      for (let n = 0; n < 4; n++) await tx.appendEntry(Blank, conversation.id, { data: { n } });
+    }, BACKGROUND_CONTEXT);
+    const text = (await tools.swarm_read.execute("id", { action: "transcript", name: "Scout", limit: 2 }, undefined, undefined, ctx)).content[0].text;
+    assert.match(text, /No transcript entries\.\n\(older entries: beforeEntryId=\d+\)/);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
+
+test("/swarm <goal> sends the goal without opening a runtime", async () => {
+  const ctx = context(`memory-${crypto.randomUUID()}`);
+  const { default: swarm } = await import("./index.ts");
+  const commands: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
+  swarm({ registerTool: () => {}, registerCommand: (name: string, command: any) => { commands[name] = command; }, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {}, sendUserMessage: (text: string) => { sent.push(text); } } as any);
+  try {
+    await commands.swarm.handler("write a haiku", ctx);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0], /write a haiku/);
+    assert.equal(await hasDurableRuntime(ctx, "pi-swarm"), false);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});

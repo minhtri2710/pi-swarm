@@ -162,3 +162,13 @@ test("a stall is not repeated on consecutive ticks, at most three times, and the
   for (let tick = 1; tick <= STALL_DORMANT_TICKS; tick++) { const step = stallStep(quiet, ping, 1); quiet = step.history; posts.push(step.dormant ? "dormant" : step.post && `${step.post.target}:${step.post.text}`); }
   assert.deepEqual(posts, ["verifier:@verifier remind", undefined, undefined, "coordinator:@coordinator escalate", "dormant"]);
 });
+
+test("a stall over many unread posts names the newest few, so the note stays inside the board's size limit", () => {
+  const rows = Array.from({ length: 1500 }, (_, i): [number, string, string] => [i + 1, "builder", "progress"]);
+  const verdict = stall({ messages: board(...rows), sequence: 1500 }) as Stall;
+  assert.equal(verdict.sig, "unread:1500");
+  // The board refuses a post over 8000 characters; naming all 1500 posts would be about 9700.
+  assert.ok(verdict.text.length < 300, String(verdict.text.length));
+  assert.match(verdict.text, /1500 posts, the newest #1481, #1482/);
+  assert.match(verdict.text, /#1500\.$/);
+});

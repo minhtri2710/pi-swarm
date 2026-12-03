@@ -30,6 +30,17 @@ test("workers get only the MCP servers the allowlist names, and a call reaches t
   } finally { await closeWorkerMcp(); }
 });
 
+test("CIMD config is validated and disabled servers are not connected", async () => {
+  write("mcp.json", { mcpServers: { cimd: { url: "https://mcp.invalid", enabled: false, oauth: { clientRegistration: "cimd", callbackUrl: "http://localhost/callback" } }, bad: { url: "https://mcp.invalid", enabled: false, oauth: { clientRegistration: "cimd", callbackUrl: "http://localhost/elsewhere" } } } });
+  write(WORKER_MCP_FILE, { servers: ["cimd", "bad"] });
+  try {
+    const { tools, errors } = await workerMcp();
+    assert.deepEqual(tools, []);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /^server "bad": .*requires oauth\.callbackUrl/);
+  } finally { await closeWorkerMcp(); }
+});
+
 test("a server listed twice is connected once, with one set of tools", async () => {
   write("mcp.json", { mcpServers: { fixture: { command: process.execPath, args: [fixture] } } });
   write(WORKER_MCP_FILE, { servers: ["fixture", "fixture"] });
@@ -122,6 +133,7 @@ test("workers take code mode from Pi's settings: defaultTools names it, and the 
     [{ defaultTools: ["+codemode"], codemode: { mode: "on" } }, { enabled: true, only: false }],
     [{ defaultTools: ["+codemode"], codemode: { mode: "only" } }, { enabled: true, only: true }],
     [{ defaultTools: ["+codemode", "-codemode"], codemode: { mode: "only" } }, { enabled: false, only: false }],
+    [{ defaultTools: ["-codemode", "codemode"], codemode: { mode: "only" } }, { enabled: true, only: true }],
     [{ codemode: { mode: "only" } }, { enabled: false, only: false }],
   ];
   for (const [settings, expected] of cases) assert.deepEqual(codemodeOf(settings), expected, JSON.stringify(settings));

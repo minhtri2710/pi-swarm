@@ -62,6 +62,8 @@ export type Stall = { target: string; sig: string; text: string; escalate?: stri
  * worker, or the coordinator posted [done]). A member's answer is judged by its last post, not by its wait.
  * shortcut: workers waiting on each other in a cycle are reported as the general idle case, not named.
  */
+/** The most post numbers one [stall] note names: the whole list could pass the board's 8000-character limit and the note would never post. */
+const MAX_STALL_SEQS = 20;
 export function evaluateStall(input: StallInput): Stall | "dormant" | undefined {
   const live = input.workers.filter((worker) => worker.status !== "stopped");
   // A [done] ends the watch only if it came after the newest live worker joined: an earlier one belongs to earlier work.
@@ -70,7 +72,7 @@ export function evaluateStall(input: StallInput): Stall | "dormant" | undefined 
   if (input.coordinatorBusy || live.some((worker) => worker.status === "working" && !input.waiting.has(worker.name.toLowerCase()))) return undefined;
   const seen = new Set(input.coordinatorSeen);
   const unread = input.messages.filter((message) => message.seq > input.coordinatorLastReadSeq && !seen.has(message.seq) && message.workerId !== "coordinator" && message.workerId !== "monitor");
-  if (unread.length) return { target: "coordinator", sig: `unread:${unread.at(-1)!.seq}`, text: `@coordinator [stall] unread board posts: #${unread.map((message) => message.seq).join(", #")}.` };
+  if (unread.length) return { target: "coordinator", sig: `unread:${unread.at(-1)!.seq}`, text: `@coordinator [stall] unread board posts: ${unread.length > MAX_STALL_SEQS ? `${unread.length} posts, the newest #${unread.slice(-MAX_STALL_SEQS).map((message) => message.seq).join(", #")}` : `#${unread.map((message) => message.seq).join(", #")}`}.` };
   const pings = live.flatMap((worker) => {
     const ping = input.messages.findLast((message) => message.seq > (worker.lastPostSeq ?? worker.joined ?? 0) && message.workerId !== "monitor" && message.workerId.toLowerCase() !== worker.name.toLowerCase() && canSee(worker.channels, message.channel) && mentions(message, worker.name));
     return ping ? [{ worker, ping }] : [];
