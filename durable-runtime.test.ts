@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDoc } from "@earendil-works/pi-durable";
-import { closeDurableRuntime, getDurableRuntime, hasDurableRuntime } from "./durable-runtime.ts";
+import { closeDurableRuntime, getDurableRuntime, hasDurableRuntime } from "pi-durable-shared/durable-runtime";
 
 const TestState = defineDoc<{ value: number }>({ kind: "swarm.runtime-test", version: 1, scope: "session", initial: () => ({ value: 0 }), checkpointWhen: () => false });
 
@@ -18,18 +18,6 @@ function context(sessionId: string) {
     modelRegistry: { getAll: () => [], getProvider: () => undefined },
   } as any;
 }
-
-test("no-session runtime uses memory storage and shares concurrent opens", async () => {
-  const ctx = context(`memory-${crypto.randomUUID()}`);
-  assert.equal(await hasDurableRuntime(ctx, "pi-swarm"), false);
-  const [first, second] = await Promise.all([getDurableRuntime(ctx, "pi-swarm"), getDurableRuntime(ctx, "pi-swarm")]);
-  assert.equal(first.harness, second.harness);
-  assert.equal(await hasDurableRuntime(ctx, "pi-swarm"), true);
-  await first.harness.commit(async (tx) => { (await tx.doc(TestState)).value = 7; }, BACKGROUND_CONTEXT);
-  assert.equal((await second.harness.snapshot(TestState, BACKGROUND_CONTEXT))?.value, 7);
-  await closeDurableRuntime(ctx, "pi-swarm");
-  assert.equal(await hasDurableRuntime(ctx, "pi-swarm"), false);
-});
 
 test("a worker's board wait parks across a restart until a post wakes it", async () => {
   const { mkdtemp, rm } = await import("node:fs/promises");
@@ -387,7 +375,7 @@ test("a shutdown while an open is pending closes that runtime and does not reope
 });
 
 test("a session claims the shared MCP connections before connecting, so another session letting go meanwhile cannot close them", async () => {
-  const { holdWorkerMcp, releaseWorkerMcp } = await import("./mcp-tools.ts");
+  const { holdWorkerMcp, releaseWorkerMcp } = await import("pi-durable-shared/mcp-tools");
   const { default: swarm } = await import("./index.ts");
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
@@ -422,57 +410,6 @@ test("reading models, status or a transcript creates no swarm database; only the
     assert.equal(await hasDurableRuntime(ctx, "pi-swarm"), true);
     assert.equal((await read({ action: "status" })).content[0].text.includes("No swarm workers."), true);
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); await rm(dir, { recursive: true, force: true }); }
-});
-
-test("a failed open closes its storage and releases the lock; a lock left by a dead process is reclaimed", async () => {
-  const { mkdtemp, readdir, rm, writeFile } = await import("node:fs/promises");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const { spawnSync } = await import("node:child_process");
-  const { Harness } = await import("@earendil-works/pi-durable");
-  const dir = await mkdtemp(join(tmpdir(), "pi-swarm-lock-"));
-  const ctx = { ...context(`disk-${crypto.randomUUID()}`), sessionManager: { getSessionId: () => "disk", getSessionDir: () => dir } };
-  const real = Harness.open;
-  let storage: any;
-  try {
-    (Harness as any).open = async (opened: any) => { storage = opened; throw new Error("open failed"); };
-    await assert.rejects(getDurableRuntime(ctx, "pi-swarm"), /open failed/);
-    (Harness as any).open = real;
-    assert.equal(storage.closed, true);
-    assert.deepEqual((await readdir(dir)).filter((name) => name.endsWith(".lock")), []);
-    // A lock whose process has exited.
-    const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
-    const sqlite = (await readdir(dir)).find((name) => name.endsWith(".sqlite"))!;
-    await writeFile(join(dir, `${sqlite}.lock`), String(dead));
-    await getDurableRuntime(ctx, "pi-swarm");
-    await closeDurableRuntime(ctx, "pi-swarm");
-    assert.deepEqual((await readdir(dir)).filter((name) => name.endsWith(".lock")), []);
-  } finally {
-    (Harness as any).open = real;
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("reclaiming a dead process's lock does not remove the lock another Pi reclaimed meanwhile", async () => {
-  const { mkdtemp, readdir, readFile, rm, writeFile } = await import("node:fs/promises");
-  const { unlinkSync, writeFileSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const { spawnSync } = await import("node:child_process");
-  const { acquireLock } = await import("./session-lock.ts");
-  const dir = await mkdtemp(join(tmpdir(), "pi-swarm-lock-")), lockPath = join(dir, "s.sqlite.lock");
-  const dead = spawnSync(process.execPath, ["-e", ""]).pid!, kill = process.kill;
-  try {
-    await writeFile(lockPath, String(dead));
-    // Between this opener's read and its removal, another Pi (here: this pid, alive) reclaims the lock.
-    (process as any).kill = (pid: number, signal?: number) => { if (pid === dead) { unlinkSync(lockPath); writeFileSync(lockPath, String(process.pid)); } return kill.call(process, pid, signal); };
-    await assert.rejects(acquireLock(lockPath), /already open/);
-    assert.equal(await readFile(lockPath, "utf8"), String(process.pid));
-    assert.deepEqual(await readdir(dir), ["s.sqlite.lock"]);
-  } finally {
-    (process as any).kill = kill;
-    await rm(dir, { recursive: true, force: true });
-  }
 });
 
 test("a post from a conversation that is no swarm worker is refused", async () => {
@@ -1081,23 +1018,6 @@ test("the stall monitor posts once for unread worker posts, wakes the coordinato
   assert.equal((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.coordinatorLastReadSeq, 2);
   await on.session_shutdown({ reason: "quit" }, ctx);
   assert.equal(ref.monitor, undefined, "the timer is cleared with the session");
-});
-
-test("releasing a session lock twice leaves the lock another acquisition made since", async () => {
-  const { mkdtemp, readFile, rm } = await import("node:fs/promises");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const { acquireSessionLock } = await import("./session-lock.ts");
-  const dir = await mkdtemp(join(tmpdir(), "pi-swarm-lock-")), lockPath = join(dir, "s.sqlite.lock");
-  try {
-    const first = await acquireSessionLock(lockPath);
-    await first();
-    const second = await acquireSessionLock(lockPath);
-    await first();
-    assert.equal(await readFile(lockPath, "utf8"), String(process.pid), "the second holder keeps its lock");
-    await second();
-    await assert.rejects(readFile(lockPath), /ENOENT/);
-  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 test("telling a worker to resume changes only the stored record, not the shared snapshot a caller holds", async () => {

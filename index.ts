@@ -8,12 +8,12 @@ import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@eare
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { defineDoc, defineExtension, defineSignal, defineTool, type CompactionSettings, type Conversation, type ConversationId, type EntryId, type SubmissionId, type TaskId, type ToolExecutionApi, type Extension, type ToolPark, type ToolRegistration } from "@earendil-works/pi-durable";
-import { SearchTools } from "./search-tools.ts";
+import { SearchTools } from "pi-durable-shared/search-tools";
 import { replaceControlCharacters } from "@earendil-works/pi-tui";
-import { holdWorkerMcp, invalidateWorkerMcp, releaseWorkerMcp, workerMcp } from "./mcp-tools.ts";
-import { codemodeAgent, codemodeOf, holdWorkerCodemode, releaseWorkerCodemode, workerCodemode, type WorkerCodemode } from "./worker-codemode.ts";
-import { projectRules } from "./project-rules.ts";
-import { closeDurableRuntime, flushDurableUsage, getDurableRuntime, hasDurableRuntime, isOpen, workerCodingTools, type DurableRuntime } from "./durable-runtime.ts";
+import { holdWorkerMcp, invalidateWorkerMcp, releaseWorkerMcp, workerMcp } from "pi-durable-shared/mcp-tools";
+import { codemodeAgent, codemodeOf, configureWorkerCodemode, holdWorkerCodemode, releaseWorkerCodemode, workerCodemode, type WorkerCodemode } from "pi-durable-shared/worker-codemode";
+import { projectRules } from "pi-durable-shared/project-rules";
+import { closeDurableRuntime, flushDurableUsage, getDurableRuntime, hasDurableRuntime, isOpen, workerCodingTools, type DurableRuntime } from "pi-durable-shared/durable-runtime";
 import { boardLine, canSee, checkWorkerName, coordinatorDigest, evaluateStall, expandBatch, guardNotes, mentions, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, workerInstructions, type BoardMessage, type StallHistory } from "./swarm-utils.ts";
 
 /** The thinking levels Pi knows; a model takes the ones it supports. */
@@ -815,7 +815,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_settled", async (_event, ctx) => { const ref = live(ctx); ref.busy = false; await flushToCoordinator(ref); });
   pi.on("mcp_servers_change", () => { invalidateWorkerMcp(); });
   // Posts a quit cut off before their follow-up go out now: the durable cursor still stands before them.
-  pi.on("session_start", (_event, ctx) => { const ref = live(ctx); void recoverWorkers(ctx, ref).then(() => flushToCoordinator(ref)).catch((error) => { if (ctx.hasUI) ctx.ui.setStatus("pi-swarm", replaceControlCharacters(error instanceof Error ? error.message : String(error))); }); });
+  pi.on("session_start", (_event, ctx) => { configureWorkerCodemode(codemodeOf(pi.getSettings() as any)); const ref = live(ctx); void recoverWorkers(ctx, ref).then(() => flushToCoordinator(ref)).catch((error) => { if (ctx.hasUI) ctx.ui.setStatus("pi-swarm", replaceControlCharacters(error instanceof Error ? error.message : String(error))); }); });
   // The reference is dropped before closing, so nothing reaches a runtime while it closes.
   // The stall timer closes over this module's code: a reload stops it too, and session_start's recoverWorkers starts the new instance's.
   pi.on("session_shutdown", async (event, ctx) => {
