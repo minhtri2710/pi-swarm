@@ -3,6 +3,14 @@ import test from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDoc } from "@earendil-works/pi-durable";
 import { closeDurableRuntime, getDurableRuntime, hasDurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
+import { mkdtempSync as mkAgentDir, rmSync as rmAgentDir } from "node:fs";
+import { tmpdir as agentTmp } from "node:os";
+import { join as agentJoin } from "node:path";
+
+// Workers connect every server of the agent dir's mcp.json: the tests get an empty one, not the user's.
+const AGENT_DIR = mkAgentDir(agentJoin(agentTmp(), "agent-dir-"));
+process.env.PI_CODING_AGENT_DIR = AGENT_DIR;
+process.once("exit", () => rmAgentDir(AGENT_DIR, { recursive: true, force: true }));
 
 const TestState = defineDoc<{ value: number }>({ kind: "swarm.runtime-test", version: 1, scope: "session", initial: () => ({ value: 0 }), checkpointWhen: () => false });
 
