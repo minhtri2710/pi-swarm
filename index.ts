@@ -12,6 +12,7 @@ import { SearchTools } from "pi-durable-shared/search-tools";
 import { replaceControlCharacters } from "@earendil-works/pi-tui";
 import { holdWorkerMcp, invalidateWorkerMcp, releaseWorkerMcp, workerMcp } from "pi-durable-shared/mcp-tools";
 import { codemodeAgent, codemodeOf, configureWorkerCodemode, holdWorkerCodemode, releaseWorkerCodemode, workerCodemode, type WorkerCodemode } from "pi-durable-shared/worker-codemode";
+import { processState } from "pi-durable-shared/process-state";
 import { projectRules } from "pi-durable-shared/project-rules";
 import { closeDurableRuntime, flushDurableUsage, getDurableRuntime, hasDurableRuntime, isOpen, workerCodingTools, type DurableRuntime } from "pi-durable-shared/durable-runtime";
 import { boardLine, canSee, checkWorkerName, coordinatorDigest, evaluateStall, expandBatch, guardNotes, mentions, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, workerInstructions, type BoardMessage, type StallHistory } from "./swarm-utils.ts";
@@ -66,7 +67,7 @@ export type RuntimeRef = { value?: DurableRuntime; notifyCoordinator?: (messages
  * must reach whichever instance is live now. Per session, as sessions sharing a process each have their own runtime, and a
  * board tool must read only its own.
  */
-const refs: Map<string, RuntimeRef> = ((globalThis as Record<symbol, any>)[Symbol.for("pi-swarm.refs")] ??= new Map());
+const refs = processState("pi-swarm.refs", () => new Map<string, RuntimeRef>());
 export function refFor(ctx: ExtensionContext) { const id = ctx.sessionManager.getSessionId(); let ref = refs.get(id); if (!ref) { ref = {}; ref.board = createSwarmExtension(ref); refs.set(id, ref); } return ref; }
 /** This session's claim on the process-wide worker MCP connections and code mode sandbox, which pi-teamwork shares. */
 const holder = (ctx: ExtensionContext) => `pi-swarm:${ctx.sessionManager.getSessionId()}`;

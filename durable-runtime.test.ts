@@ -89,6 +89,19 @@ test("add refuses review and testCommand without pi-guards, and installs its gua
   await on.session_shutdown({ reason: "quit" }, ctx);
 });
 
+test("a reload that loads index.ts again keeps the session's board: the new copy finds the ref and board the old one made", async () => {
+  const { loadTwice } = await import("pi-durable-shared/testing");
+  const [older, newer] = await loadTwice<typeof import("./index.ts")>(new URL("./index.ts", import.meta.url).href);
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} } };
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  older.default({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  try {
+    await tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
+    assert.equal(newer.refFor(ctx), older.refFor(ctx), "one ref per session across module copies");
+    assert.equal(newer.refFor(ctx).board, older.refFor(ctx).board);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
 test("after a reload a worker's post reaches the live coordinator, not the reloaded-away instance", async () => {
   const { default: swarm, snapshot, Swarm } = await import("./index.ts");
   const { fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
