@@ -8,13 +8,13 @@ import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@eare
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { defineDoc, defineExtension, defineSignal, defineTool, type CompactionSettings, type Conversation, type ConversationId, type EntryId, type SubmissionId, type TaskId, type ToolExecutionApi, type Extension, type ToolPark, type ToolRegistration } from "@earendil-works/pi-durable";
-import { SearchTools } from "pi-durable-shared/search-tools";
+import { SearchTools } from "@minhtri2710/pi-durable-shared/search-tools";
 import { replaceControlCharacters } from "@earendil-works/pi-tui";
-import { holdWorkerMcp, invalidateWorkerMcp, releaseWorkerMcp, workerMcp } from "pi-durable-shared/mcp-tools";
-import { codemodeAgent, codemodeOf, configureWorkerCodemode, holdWorkerCodemode, releaseWorkerCodemode, workerCodemode, type WorkerCodemode } from "pi-durable-shared/worker-codemode";
-import { processState } from "pi-durable-shared/process-state";
-import { projectRules } from "pi-durable-shared/project-rules";
-import { closeDurableRuntime, flushDurableUsage, getDurableRuntime, hasDurableRuntime, isOpen, workerCodingTools, type DurableRuntime } from "pi-durable-shared/durable-runtime";
+import { holdWorkerMcp, invalidateWorkerMcp, releaseWorkerMcp, workerMcp } from "@minhtri2710/pi-durable-shared/mcp-tools";
+import { codemodeAgent, codemodeOf, configureWorkerCodemode, holdWorkerCodemode, releaseWorkerCodemode, workerCodemode, type WorkerCodemode } from "@minhtri2710/pi-durable-shared/worker-codemode";
+import { processState } from "@minhtri2710/pi-durable-shared/process-state";
+import { projectRules } from "@minhtri2710/pi-durable-shared/project-rules";
+import { closeDurableRuntime, flushDurableUsage, getDurableRuntime, hasDurableRuntime, isOpen, workerCodingTools, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { boardLine, canSee, checkWorkerName, coordinatorDigest, evaluateStall, expandBatch, guardNotes, mentions, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, workerInstructions, type BoardMessage, type StallHistory } from "./swarm-utils.ts";
 
 /** The thinking levels Pi knows; a model takes the ones it supports. */

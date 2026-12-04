@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDoc } from "@earendil-works/pi-durable";
-import { closeDurableRuntime, getDurableRuntime, hasDurableRuntime } from "pi-durable-shared/durable-runtime";
+import { closeDurableRuntime, getDurableRuntime, hasDurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 
 const TestState = defineDoc<{ value: number }>({ kind: "swarm.runtime-test", version: 1, scope: "session", initial: () => ({ value: 0 }), checkpointWhen: () => false });
 
@@ -90,7 +90,7 @@ test("add refuses review and testCommand without pi-guards, and installs its gua
 });
 
 test("a reload that loads index.ts again keeps the session's board: the new copy finds the ref and board the old one made", async () => {
-  const { loadTwice } = await import("pi-durable-shared/testing");
+  const { loadTwice } = await import("@minhtri2710/pi-durable-shared/testing");
   const [older, newer] = await loadTwice<typeof import("./index.ts")>(new URL("./index.ts", import.meta.url).href);
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} } };
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
@@ -388,7 +388,7 @@ test("a shutdown while an open is pending closes that runtime and does not reope
 });
 
 test("a session claims the shared MCP connections before connecting, so another session letting go meanwhile cannot close them", async () => {
-  const { holdWorkerMcp, releaseWorkerMcp } = await import("pi-durable-shared/mcp-tools");
+  const { holdWorkerMcp, releaseWorkerMcp } = await import("@minhtri2710/pi-durable-shared/mcp-tools");
   const { default: swarm } = await import("./index.ts");
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
