@@ -608,6 +608,15 @@ test("add with worktree gives the worker its own branch and checkout, and refuse
     // The record forgets what was removed, so a second cleanup has nothing to do instead of failing in git.
     assert.deepEqual([(await snapshot(runtime)).workers[0].cwd, (await snapshot(runtime)).workers[0].branch], [undefined, undefined]);
     assert.match((await stop({ cleanup: true })).content[0].text, /has no worktree/);
+    // An already-stopped worker is cleaned up by a later stop: a fresh read of the stored record no longer has its cwd or branch.
+    faux.setResponses([fauxAssistantMessage("done")]);
+    const second = await tools.swarm.execute("id", { action: "add", name: "tree2", brief: "b", model: spec, worktree: true }, undefined, undefined, ctx);
+    const stopTwo = (params: object) => tools.swarm.execute("id", { action: "stop", name: "tree2", ...params }, undefined, undefined, ctx);
+    await stopTwo({});
+    const recordTwo = async () => (await snapshot(runtime)).workers.find((worker) => worker.name === "tree2")!;
+    assert.equal((await recordTwo()).cwd, second.details.cwd, "stopping alone keeps the worktree");
+    await stopTwo({ cleanup: true, force: true });
+    assert.deepEqual([(await recordTwo()).cwd, (await recordTwo()).branch], [undefined, undefined]);
     await tools.swarm.execute("id", { action: "title", title: "  parser rewrite " }, undefined, undefined, ctx);
     assert.match((await tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx)).content[0].text, /^parser rewrite\n/);
     await assert.rejects(tools.swarm.execute("id", { action: "wake" }, undefined, undefined, ctx), /wake requires/);
@@ -873,7 +882,7 @@ test("add posts the brief on the board once, hands the worker that post, and giv
   assert.equal(worker.briefSeq, 1);
   const conversation = (await runtime.harness.conversation(worker.conversationId as never, BACKGROUND_CONTEXT))!;
   const seen = async () => JSON.stringify((await conversation.context(BACKGROUND_CONTEXT)).messages);
-  assert.match(await seen(), /\[swarm #1 @main from coordinator\]\\n@builder build the parser/);
+  assert.match(await seen(), /\[swarm #1 @main from coordinator\]\\n  @builder build the parser/);
   // A restart before the worker settled: the brief is neither posted nor sent again.
   const before = (await seen()).match(/@builder build the parser/g)?.length;
   assert.equal(before, 1);

@@ -94,10 +94,10 @@ export type StallHistory = { tick: number; posted: Record<string, { count: numbe
  * One monitor tick: whether to post `stall` or go dormant, and the history after. The same signature is not posted on
  * consecutive ticks, repeats only after `STALL_REPEAT_TICKS`, at most `STALL_MAX_ALERTS` times, and a repeat of one with
  * `escalate` goes to the coordinator as that note, before the board can go dormant; the board standing still
- * for `STALL_DORMANT_TICKS` ticks, or a `dormant` verdict, ends the watch.
+ * for `STALL_DORMANT_TICKS` ticks with no worker working (a long turn is not a standstill), or a `dormant` verdict, ends the watch.
  */
-export function stallStep(history: StallHistory, verdict: Stall | "dormant" | undefined, sequence: number): { history: StallHistory; post?: Stall; dormant?: true } {
-  const tick = history.tick + 1, unchanged = sequence === history.sequence ? history.unchanged + 1 : 0;
+export function stallStep(history: StallHistory, verdict: Stall | "dormant" | undefined, sequence: number, working = false): { history: StallHistory; post?: Stall; dormant?: true } {
+  const tick = history.tick + 1, unchanged = sequence !== history.sequence ? 0 : working ? history.unchanged : history.unchanged + 1;
   const next: StallHistory = { tick, posted: history.posted, unchanged, sequence };
   if (verdict === "dormant" || unchanged >= STALL_DORMANT_TICKS) return { history: next, dormant: true };
   if (!verdict) return { history: next };
@@ -114,7 +114,8 @@ export function guardNotes(entries: readonly { kind: string; data?: unknown }[])
 }
 
 /** What a worker is told, and the board shows, of its own brief and of every post: the same line for both. */
-export const boardLine = (message: Pick<BoardMessage, "seq" | "channel" | "workerId" | "text">) => `[swarm #${message.seq} @${message.channel} from ${message.workerId}]\n${message.text}`;
+// Every body line is indented, so no post can start a line with a header of its own and pass as another author's post.
+export const boardLine = (message: Pick<BoardMessage, "seq" | "channel" | "workerId" | "text">) => `[swarm #${message.seq} @${message.channel} from ${message.workerId}]\n${message.text.split("\n").map((line) => `  ${line}`).join("\n")}`;
 
 /** The instructions of a worker: its brief once, and the rules that keep peers from answering each other without end. */
 export function workerInstructions(name: string, brief: string, branch?: string, context?: string, rules?: string) {

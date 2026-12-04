@@ -54,10 +54,10 @@ const MAX_BRIEF = 7_950;
 const MAX_WAIT_MS = 120_000;
 const waitMs = (timeoutMs: number | undefined) => Math.min(timeoutMs ?? 30000, MAX_WAIT_MS);
 const mentionsOnly = Type.Optional(Type.Boolean({ description: "read, wait: only posts that name you or @all" }));
-const stateSchema = Type.Object({ mentionsOnly, action: Type.Union([Type.Literal("post"), Type.Literal("read"), Type.Literal("wait"), Type.Literal("status")]), channel: Type.Optional(Type.String({ maxLength: 64 })), text: Type.Optional(Type.String({ maxLength: 8000 })), since: Type.Optional(Type.Integer({ minimum: 0 })), timeoutMs: Type.Optional(Type.Integer({ minimum: 100, description: "wait: at most 120000; a longer wait ends then" })) });
+const stateSchema = Type.Object({ mentionsOnly, action: Type.Union([Type.Literal("post"), Type.Literal("read"), Type.Literal("wait"), Type.Literal("status")]), channel: Type.Optional(Type.String({ maxLength: 64 })), text: Type.Optional(Type.String({ maxLength: 8000 })), since: Type.Optional(Type.Integer({ minimum: 0, description: "read: only posts after this number; without it, the posts you have not read, and 0 is the whole board. wait: start after this number" })), timeoutMs: Type.Optional(Type.Integer({ minimum: 100, description: "wait: at most 120000; a longer wait ends then" })) });
 /** What `swarm_read` shows without changing anything, so plan mode may offer it. */
 const readSchema = Type.Object({ action: Type.Union([Type.Literal("status"), Type.Literal("models"), Type.Literal("transcript")]), name: Type.Optional(Type.String({ minLength: 1, maxLength: 48, description: "transcript: the worker" })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: "transcript: entries per page, default 40" })), beforeEntryId: Type.Optional(Type.Integer({ minimum: 1, description: "transcript: entries older than this one" })) });
-const managerSchema = Type.Object({ mentionsOnly, action: Type.Union([Type.Literal("add"), Type.Literal("model"), Type.Literal("stop"), Type.Literal("post"), Type.Literal("read"), Type.Literal("wait"), Type.Literal("wake"), Type.Literal("title")]), name: Type.Optional(Type.String({ minLength: 1, maxLength: 48 })), brief: Type.Optional(Type.String({ maxLength: MAX_BRIEF })), model: Type.Optional(Type.String()), thinking: Type.Optional(Type.Union(THINKING.map((level) => Type.Literal(level)))), channel: Type.Optional(Type.String({ maxLength: 64 })), text: Type.Optional(Type.String({ maxLength: 8000 })), since: Type.Optional(Type.Integer({ minimum: 0 })), timeoutMs: Type.Optional(Type.Integer({ minimum: 100, description: "wait: at most 120000; a longer wait ends then" })), worktree: Type.Optional(Type.Boolean({ description: "add: run the worker in its own git worktree on branch swarm/<name>-<id>; it commits there and the coordinator merges." })), review: Type.Optional(Type.Boolean({ description: "add: a reviewer checks each answer and may send the worker back, at most twice." })), testCommand: Type.Optional(Type.String({ maxLength: 500, description: "add: shell command run after the worker edits files; a failure sends it back, at most twice." })), n: Type.Optional(Type.Integer({ minimum: 1, maximum: 16, description: "add: start n workers named <name>-1..n with the same brief" })), tasks: Type.Optional(Type.Array(Type.String({ maxLength: MAX_BRIEF }), { minItems: 1, maxItems: 16, description: "add: one worker per brief, named <name>-1..k; brief is then unused" })), fork: Type.Optional(Type.String({ description: "add: start from a copy of a worker's conversation (its name), or of the coordinator's recent session (coordinator)" })), channels: Type.Optional(Type.Array(Type.String({ maxLength: 64 }), { maxItems: 16, description: "add: channels the worker sees besides main" })), wake: Type.Optional(Type.Union([Type.Literal("mentions"), Type.Literal("all")], { description: "wake: mentions wakes the coordinator only for @coordinator and @all; all, for every worker post" })), title: Type.Optional(Type.String({ maxLength: 120, description: "title: the swarm's title" })), cleanup: Type.Optional(Type.Boolean({ description: "stop: also remove the worker's worktree and branch, when it has no uncommitted files (and the branch is merged) or force is set" })), force: Type.Optional(Type.Boolean({ description: "stop with cleanup: remove even with uncommitted files or an unmerged branch" })) });
+const managerSchema = Type.Object({ mentionsOnly, action: Type.Union([Type.Literal("add"), Type.Literal("model"), Type.Literal("stop"), Type.Literal("post"), Type.Literal("read"), Type.Literal("wait"), Type.Literal("wake"), Type.Literal("title")]), name: Type.Optional(Type.String({ minLength: 1, maxLength: 48 })), brief: Type.Optional(Type.String({ maxLength: MAX_BRIEF })), model: Type.Optional(Type.String()), thinking: Type.Optional(Type.Union(THINKING.map((level) => Type.Literal(level)))), channel: Type.Optional(Type.String({ maxLength: 64 })), text: Type.Optional(Type.String({ maxLength: 8000 })), since: Type.Optional(Type.Integer({ minimum: 0, description: "read: only posts after this number; without it, the posts you have not read, and 0 is the whole board. wait: start after this number" })), timeoutMs: Type.Optional(Type.Integer({ minimum: 100, description: "wait: at most 120000; a longer wait ends then" })), worktree: Type.Optional(Type.Boolean({ description: "add: run the worker in its own git worktree on branch swarm/<name>-<id>; it commits there and the coordinator merges." })), review: Type.Optional(Type.Boolean({ description: "add: a reviewer checks each answer and may send the worker back, at most twice." })), testCommand: Type.Optional(Type.String({ maxLength: 500, description: "add: shell command run after the worker edits files; a failure sends it back, at most twice." })), n: Type.Optional(Type.Integer({ minimum: 1, maximum: 16, description: "add: start n workers named <name>-1..n with the same brief" })), tasks: Type.Optional(Type.Array(Type.String({ maxLength: MAX_BRIEF }), { minItems: 1, maxItems: 16, description: "add: one worker per brief, named <name>-1..k; brief is then unused" })), fork: Type.Optional(Type.String({ description: "add: start from a copy of a worker's conversation (its name), or of the coordinator's recent session (coordinator)" })), channels: Type.Optional(Type.Array(Type.String({ maxLength: 64 }), { maxItems: 16, description: "add: channels the worker sees besides main" })), wake: Type.Optional(Type.Union([Type.Literal("mentions"), Type.Literal("all")], { description: "wake: mentions wakes the coordinator only for @coordinator and @all; all, for every worker post" })), title: Type.Optional(Type.String({ maxLength: 120, description: "title: the swarm's title" })), cleanup: Type.Optional(Type.Boolean({ description: "stop: also remove the worker's worktree and branch, when it has no uncommitted files (and the branch is merged) or force is set" })), force: Type.Optional(Type.Boolean({ description: "stop with cleanup: remove even with uncommitted files or an unmerged branch" })) });
 /**
  * `waits`: the coordinator's open board waits; `seen`: posts a read, wait or follow-up showed the coordinator in this
  * process, known before `noteRead` commits them as `coordinatorSeen`; `busy`: between its run's start and Pi settling; `flushing`: the follow-up hand-over running now.
@@ -123,7 +123,7 @@ export async function stallTick(ref: RuntimeRef) {
   const state = await snapshot(runtime), parked = await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT);
   const sequence = Math.max(0, ...state.messages.filter((message) => message.workerId !== "monitor").map((message) => message.seq));
   const verdict = evaluateStall({ workers: state.workers, messages: state.messages, sequence, coordinatorLastReadSeq: state.coordinatorLastReadSeq, coordinatorSeen: [...state.coordinatorSeen, ...ref.seen ?? []], coordinatorBusy: ref.busy === true, waiting: new Set((parked?.waiters ?? []).filter((waiter) => !waiter.returned && waiter.name).map((waiter) => waiter.name!.toLowerCase())) });
-  const step = stallStep(ref.stall ?? { tick: 0, posted: {}, unchanged: 0, sequence }, verdict, sequence);
+  const step = stallStep(ref.stall ?? { tick: 0, posted: {}, unchanged: 0, sequence }, verdict, sequence, state.workers.some((worker) => worker.status === "working"));
   ref.stall = step.history;
   if (step.dormant) { if (ref.monitor) clearInterval(ref.monitor); ref.monitor = undefined; return; }
   if (!step.post) return;
@@ -349,7 +349,6 @@ async function removeWorktree(runtime: DurableRuntime, worker: WorkerRecord, for
   const at = async (dir: string, ...args: string[]) => (await git("git", args, { cwd: dir })).stdout.trim();
   // What is gone leaves the record, so a later cleanup deletes a kept branch instead of failing in a removed directory.
   const forget = async (key: "cwd" | "branch") => {
-    delete worker[key];
     await runtime.harness.commit(async (tx) => { const target = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id); if (target) delete target[key]; }, BACKGROUND_CONTEXT);
   };
   try {
@@ -444,7 +443,8 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: any, co
     const peers = state.workers.filter((item) => item.id !== worker.id && item.status !== "stopped").map((item) => `${item.name} · ${item.status} · last post #${item.lastPostSeq ?? "-"}`);
     return { output: [`You: ${worker.name} · ${worker.status} · read up to #${worker.lastReadSeq ?? 0} · last post #${worker.lastPostSeq ?? "-"} · board at #${state.sequence}`, `Channels: main${worker.channels?.length ? `, ${worker.channels.join(", ")}` : worker.channels ? "" : " and all others"}`, `Coordinator: ${state.coordinatorWake === "all" ? "woken by every post" : "woken by @coordinator and @all"}`, ...(peers.length ? ["Peers:", ...peers.map((line) => `  ${line}`)] : ["No peers."])].join("\n") };
   }
-  const since = args.since ?? 0;
+  // Without `since`, a read returns what this worker has not read; since: 0 is the whole board.
+  const since = args.since ?? worker?.lastReadSeq ?? 0;
   if (args.action === "read") {
     const rows = selectMessages(state.messages, args.channel, since, undefined, view);
     await markRead(rows);
@@ -563,7 +563,8 @@ async function settleWorker(runtime: DurableRuntime, worker: WorkerRecord) {
     const ref = [...refs.values()].find((item) => item.value === runtime);
     await ref?.flushUsage?.().catch(() => {});
     if (ref && worker.gated) releaseParked(ref);
-    if (worker.gated && ref && !ref.busy) void flushToCoordinator(ref);
+    // A failed worker may be the last one the monitor was waiting on.
+    if (ref) ensureMonitor(ref);
   } finally {
     runtime.settling.delete(submissionId);
   }
@@ -765,7 +766,7 @@ export default function (pi: ExtensionAPI) {
           return { content: [{ type: "text", text: `Posted swarm message #${message.seq} on @${message.channel}; notified ${delivered.join(", ") || "no workers"}.` }], details: message };
         }
         case "read": {
-          const rows = selectMessages(state.messages, params.channel, params.since ?? 0, undefined, { mentionsOf: params.mentionsOnly ? "coordinator" : undefined });
+          const rows = selectMessages(state.messages, params.channel, params.since ?? state.coordinatorLastReadSeq, undefined, { mentionsOf: params.mentionsOnly ? "coordinator" : undefined });
           const ref = live(ctx);
           markSeen(ref, rows);
           await noteRead(runtime, rows);
