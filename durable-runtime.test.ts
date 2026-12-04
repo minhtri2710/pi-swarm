@@ -1286,3 +1286,43 @@ test("/swarm <goal> sends the goal without opening a runtime", async () => {
     assert.equal(await hasDurableRuntime(ctx, "pi-swarm"), false);
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });
+
+test("review fixes: stopped model rejection, invalid channels, uncleaned stopped name reuse, and transcript toolCalls", async () => {
+  const { fauxProvider, fauxToolCall, fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  const faux = fauxProvider(), model = faux.getModel();
+  const modelSpec = `${model.provider}/${model.id}`;
+  const registry = { getAll: () => [model], getAvailable: () => [model], getProvider: () => undefined, find: (p: string, id: string) => p === model.provider && id === model.id ? model : undefined, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const fullCtx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  const { default: swarm, Swarm } = await import("./index.ts");
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {}, setModel: async () => true, setThinkingLevel: () => {} } as any);
+  try {
+    await assert.rejects(tools.swarm.execute("id", { action: "add", name: "badch", brief: "work", channels: ["  "] }, undefined, undefined, fullCtx), /channel name/i);
+    await assert.rejects(tools.swarm.execute("id", { action: "add", name: "badch2", brief: "work", channels: ["ops\u0007"] }, undefined, undefined, fullCtx), /channel name/i);
+
+    await tools.swarm.execute("id", { action: "read" }, undefined, undefined, fullCtx);
+    const runtime = await getDurableRuntime(fullCtx, "pi-swarm");
+    const conv = await runtime.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [] } }, BACKGROUND_CONTEXT);
+    await runtime.harness.commit(async (tx) => {
+      (await tx.doc(Swarm)).workers.push(
+        { id: "s1", name: "StoppedWorker", model: modelSpec, thinking: "off", brief: "b", conversationId: conv.id, submissionId: 0, status: "stopped", branch: "swarm/stopped", cwd: "/tmp/nonexistent-worktree" },
+      );
+    }, BACKGROUND_CONTEXT);
+
+    await assert.rejects(tools.swarm.execute("id", { action: "model", name: "StoppedWorker", model: modelSpec }, undefined, undefined, fullCtx), /stopped/i);
+    await assert.rejects(tools.swarm.execute("id", { action: "add", name: "StoppedWorker", brief: "reuse" }, undefined, undefined, fullCtx), /uncleaned worktree/i);
+
+    faux.setResponses([fauxAssistantMessage(fauxToolCall("swarm", { action: "status" }), { stopReason: "toolUse" }), fauxAssistantMessage("all good")]);
+    await tools.swarm.execute("id", { action: "add", name: "Caller", brief: "check status", model: modelSpec }, undefined, undefined, fullCtx);
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const tr = (await tools.swarm_read.execute("id", { action: "transcript", name: "Caller" }, undefined, undefined, fullCtx)).content[0].text;
+      if (tr.includes("all good")) {
+        assert.match(tr, /\[tool: swarm\(\{"action":"status"\}\)\]/);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.fail("timed out waiting for Caller transcript with toolCall and answer");
+  } finally { await on.session_shutdown({ reason: "quit" }, fullCtx); }
+});
