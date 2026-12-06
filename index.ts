@@ -547,7 +547,7 @@ const parkedOf = (worker: Pick<WorkerRecord, "conversationId" | "status">): Park
 /** A worker's status, with the command it waits on when pi-guards parked one, and why its last run failed. */
 function workerStatus(worker: WorkerRecord) {
   const calls = parkedOf(worker);
-  const status = calls.length ? `awaiting approval: ${calls.map((call) => `/guards-approve swarm:${call.taskId} (${call.reason}): ${call.command.replace(/\s+/g, " ").slice(0, 100)}`).join("; ")}` : worker.status;
+  const status = calls.length ? `awaiting approval: ${calls.map((call) => `swarm:${call.taskId} (${call.reason}): ${call.command.replace(/\s+/g, " ").slice(0, 100)}`).join("; ")}` : worker.status;
   return worker.lastError ? `${status} (${worker.lastError})` : status;
 }
 const STATUS = { status: "pi-swarm", widget: "pi-swarm-workers" };
