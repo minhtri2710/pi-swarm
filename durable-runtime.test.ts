@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { defineDoc } from "@earendil-works/pi-durable";
 import { closeDurableRuntime, getDurableRuntime, hasDurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { mkdtempSync as mkAgentDir, rmSync as rmAgentDir } from "node:fs";
 import { tmpdir as agentTmp } from "node:os";
@@ -11,8 +10,6 @@ import { join as agentJoin } from "node:path";
 const AGENT_DIR = mkAgentDir(agentJoin(agentTmp(), "agent-dir-"));
 process.env.PI_CODING_AGENT_DIR = AGENT_DIR;
 process.once("exit", () => rmAgentDir(AGENT_DIR, { recursive: true, force: true }));
-
-const TestState = defineDoc<{ value: number }>({ kind: "swarm.runtime-test", version: 1, scope: "session", initial: () => ({ value: 0 }), checkpointWhen: () => false });
 
 const abortableHang = (_c: unknown, options?: { signal?: AbortSignal }) => new Promise((_resolve, reject) => {
   if (options?.signal?.aborted) { reject(new Error("aborted")); return; }
@@ -181,7 +178,7 @@ test("a post landing while a worker's wait expires reaches the worker", async ()
 
 test("a worker added before pi-guards arrives gets its guards once they are installed", async () => {
   const { default: swarm } = await import("./index.ts");
-  const { createModels, fauxProvider } = await import("@earendil-works/pi-ai");
+  const { fauxProvider } = await import("@earendil-works/pi-ai");
   const { defineExtension } = await import("@earendil-works/pi-durable");
   const key = Symbol.for("pi-guards.host");
   delete (globalThis as any)[key];
@@ -744,7 +741,6 @@ test("add posts the brief on the board once, hands the worker that post, and giv
   const board = async () => (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!;
   const worker = (await board()).workers[0];
   assert.deepEqual((await board()).messages.map((message) => [message.seq, message.workerId, message.text, message.mentions, message.requestId]), [[1, "coordinator", "@builder build the parser", ["builder"], `brief:${worker.id}`]]);
-  assert.equal(worker.briefSeq, 1);
   const conversation = (await runtime.harness.conversation(worker.conversationId as never, BACKGROUND_CONTEXT))!;
   const seen = async () => JSON.stringify((await conversation.context(BACKGROUND_CONTEXT)).messages);
   assert.match(await seen(), /\[swarm #1 @main from coordinator\]\\n  @builder build the parser/);
@@ -880,7 +876,7 @@ test("a reload stops the stall timer of the old module and the new instance star
 });
 
 test("the stall monitor posts once for unread worker posts, wakes the coordinator through its filter, and a worker's status shows its cursors", async () => {
-  const { default: swarm, Swarm, appendMessage, refFor, stallTick, STALL_TICK_MS } = await import("./index.ts");
+  const { default: swarm, Swarm, refFor, stallTick, STALL_TICK_MS } = await import("./index.ts");
   const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel();
@@ -1113,7 +1109,7 @@ test("review fixes: stopped model rejection, invalid channels, uncleaned stopped
     while (Date.now() < deadline) {
       const tr = (await tools.swarm_read.execute("id", { action: "transcript", name: "Caller" }, undefined, undefined, fullCtx)).content[0].text;
       if (tr.includes("all good")) {
-        assert.match(tr, /\[tool: swarm\(\{"action":"status"\}\)\]/);
+        assert.match(tr, /-> swarm \{"action":"status"\}/);
         return;
       }
       await new Promise((r) => setTimeout(r, 20));
