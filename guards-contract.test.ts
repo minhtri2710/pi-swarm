@@ -16,5 +16,5 @@ test("the published pi-guards host provides every member swarm's copy of the con
   guards({ on: () => {}, registerCommand: () => {}, registerMessageRenderer: () => {}, registerFlag: () => {}, getFlag: () => undefined, appendEntry: () => {} });
   const host = (globalThis as Record<symbol, Record<string, unknown>>)[Symbol.for("pi-guards.host")];
   assert.equal(conformance, true);
-  for (const member of ["version", "extensions", "init", "opened", "closed", "pending"]) assert.ok(member in host, member);
+  for (const member of ["version", "extensions", "opened", "closed", "pending", "subscribe", "decide", "watch"]) assert.ok(member in host, member);
 });

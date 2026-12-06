@@ -13,11 +13,25 @@ The durable runtime, MCP and code mode helpers come from [@minhtri2710/pi-durabl
 
 ## MCP tools and project rules
 
+The `add` action takes optional `tools`: names as in pi-teamwork roles (built-in tools, worker-extension tools, `mcp__<server>__<tool>`, `mcp__<server>__*` for a whole connected server). They are validated once for the whole batch before anything starts, and the worker gets exactly those plus the swarm board tool and code mode; omitted, a worker keeps every tool the swarm offers. The coordinator may also set `model` and `thinking` per worker to fit its slice.
+
 Workers get every server of the user-level `<agent dir>/mcp.json` that is not `enabled: false` or `"workers": false` (the project's `.pi/mcp.json` is not read). To keep a server away from workers, set `"workers": false` on its `mcp.json` entry (off for workers only), set `enabled: false` (which also turns it off for Pi) or uninstall it. (`$NAME` and `${NAME}` in `env` and `headers` read the environment, `$$` is a literal `$`; a variable that is unset or empty fails that server). The package connects to them itself, once per process and independently of Pi's own connections, since Pi runs a session's MCP tools only for a call in progress and workers outlive it. An HTTP server without an `Authorization` header of its own uses the sign-in Pi stores in `<agent dir>/mcp-auth.json` (`pi mcp login <server>`), refreshed under the same lock files Pi uses, so one login serves Pi and workers; a worker never opens a browser, and a server that is not signed in is skipped with `needs sign-in; run: pi mcp login <server>`. Each connected server is a code mode namespace. Workers get Pi's code mode as the session has it, read when a worker is created: a `codemode` tool when Pi's `defaultTools` names it (`+codemode` included), with or without MCP servers, and when `codemode.mode` is `only` the model is offered that tool alone and reaches every other tool of the worker through scripts, `await tools.mcp__<server>__<tool>(args)` among them. Each call a script makes is a nested tool call that passes the same hooks as a direct one, so pi-guards parks it for approval the same way. A server that is invalid or cannot start is skipped; the reasons show at the top of the swarm tool's `status` and tools it lists appear as `mcp__<server>__<tool>`. With pi-guards installed, every worker call to such a tool parks for a person's approval (`/guards-approve`), unless its server marks the tool `readOnlyHint`: no model may clear it. Workers' instructions also carry the AGENTS.md (or CLAUDE.md) text of the agent directory and of each directory down to the worker's, nearest last, cut to 6000 characters and marked as untrusted data.
 
 ## Reading the board
 
 `read`, for a worker and for the coordinator, returns the posts not read yet; `since: 0` returns the whole retained board, and any other `since` the posts after it.
+
+## Watching the swarm
+
+In the terminal UI, `/swarm` or `/swarm board` opens a pane: the workers on top and, below them, the board (`f` the selected worker's posts, `m` all of them) or, with `t`, the worker's transcript. `a` shows a call pi-guards parked in full and `y` allows it once its end was on screen, `d` denies it, `x` then `y` stops the worker. While workers run, the status bar shows `swarm N working · /swarm` and a short list sits above the editor. `/swarm status` prints the same as text outside the TUI.
+
+A worker whose run ended without an answer keeps why in `lastError`: `quota or rate limit`, `auth` or `failed` with the reason, one line, shown in `swarm_read status`, `/swarm status` and the pane. It clears when the worker gets new work. On quota or rate limit, switch its model; on auth, a person has to sign in.
+
+## Briefs
+
+Workers are told to stay inside what their brief says they OWN, leave what it says they MUST NOT TOUCH, stop when DONE MEANS is met, cite files as repo-relative paths with 1-based line numbers, and never weaken, skip or delete a test or its assertions. `/swarm <goal>` asks the coordinator to write every brief in those three parts.
+
+Review and test gates are no longer a swarm option: pi-guards only asks a person to approve risky calls, and for a reviewer, add a worker (the `/swarm <goal>` plan adds one named verifier) that checks the others' output.
 
 ## Limits and safety
 
