@@ -9,7 +9,7 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import type { JsonValue } from "@earendil-works/chord/json";
 import { defineDoc, defineExtension, defineSignal, defineTool, type CompactionSettings, type Conversation, type ConversationId, type EntryId, type SubmissionId, type TaskId, type ToolExecutionApi, type Extension, type ToolPark, type ToolRegistration } from "@earendil-works/pi-durable";
 import { SearchTools } from "@minhtri2710/pi-durable-shared/search-tools";
-import { replaceControlCharacters } from "@earendil-works/pi-tui";
+import { replaceControlCharacters, truncateToWidth } from "@earendil-works/pi-tui";
 import { holdWorkerMcp, invalidateWorkerMcp, releaseWorkerMcp, workerMcp } from "@minhtri2710/pi-durable-shared/mcp-tools";
 import { selectWorkerTools, WORKER_TOOLS_DESCRIPTION } from "@minhtri2710/pi-durable-shared/worker-tools";
 import { codemodeOf, configureWorkerCodemode, holdWorkerCodemode, releaseWorkerCodemode, workerCodemode, type WorkerCodemode } from "@minhtri2710/pi-durable-shared/worker-codemode";
@@ -22,14 +22,14 @@ import { codemodeSection as codemodeSectionFor, entryText, projectRulesBlock, wo
 import { MODEL_THINKING_LEVELS } from "@earendil-works/pi-ai/providers/model-schema";
 import { parseJsonStringArguments } from "@minhtri2710/pi-durable-shared/tool-arguments";
 import { closeDurableRuntime, flushDurableUsage, getDurableRuntime, hasDurableRuntime, isOpen, workerCodingTools, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
-import { BRIEF_DISCIPLINE, PEER_PREFIX, boardBatch, boardLine, boardRow, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, normalizeOverview, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, workerInstructions, type BoardMessage, type StallHistory, type SwarmOverview } from "./swarm-utils.ts";
+import { BRIEF_DISCIPLINE, PEER_PREFIX, boardBatch, boardLine, boardRow, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, normalizeOverview, overview, selectMessages, widgetLines, settleWorkerSubmission, setWorkerSubmission, stallStep, workerInstructions, type BoardMessage, type StallHistory, type SwarmOverview, type WidgetKind } from "./swarm-utils.ts";
 import { openSwarmPane, type PaneSource, type PaneView } from "./pane.ts";
 
 /**
  * `joined`: the board's sequence when it was added; earlier posts under its name are a predecessor's.  `lastReadSeq`,
  * `lastPostSeq`: the newest post it read and wrote; `lastError`: why its last run failed (quota, auth or other), until it works again.
  */
-type WorkerRecord = { id: string; name: string; model: string; thinking: string; brief: string; conversationId: number; submissionId: number; status: "working" | "waiting" | "stopped" | "failed"; joined?: number; lastReadSeq?: number; lastPostSeq?: number; lastError?: string; cwd?: string; branch?: string };
+type WorkerRecord = { id: string; name: string; model: string; thinking: string; brief: string; conversationId: number; submissionId: number; status: "working" | "waiting" | "stopped" | "failed"; joined?: number; lastReadSeq?: number; lastPostSeq?: number; lastError?: string; startedAt?: string; cwd?: string; branch?: string };
 /**
  * `delivered`: every worker post up to it was handed to the coordinator, by a follow-up turn or a read or wait before one;
  * with `coordinatorWake` `mentions`, a post that names neither it nor @all is passed over, left to a read or the stall
@@ -64,7 +64,7 @@ const managerSchema = Type.Object({ mentionsOnly, action: Type.Union([Type.Liter
  * `waits`: the coordinator's open board waits; `seen`: posts a read, wait or follow-up showed the coordinator in this
  * process, known before `noteRead` commits them as `coordinatorSeen`; `busy`: between its run's start and Pi settling; `flushing`: the follow-up hand-over running now.
  */
-export type RuntimeRef = { value?: DurableRuntime; notifyCoordinator?: (messages: BoardMessage[]) => void; flushUsage?: () => Promise<void>; board?: Extension; waits?: Set<{ cursor: number; unseen: boolean; mentionsOnly: boolean; take: (rows: BoardMessage[]) => void; recheck: () => Promise<void> }>; seen?: Set<number>; busy?: boolean; flushing?: Promise<void>; monitor?: ReturnType<typeof setInterval>; stall?: StallHistory; tracked?: Tracked };
+export type RuntimeRef = { value?: DurableRuntime; notifyCoordinator?: (messages: BoardMessage[]) => void; flushUsage?: () => Promise<void>; board?: Extension; waits?: Set<{ cursor: number; unseen: boolean; mentionsOnly: boolean; take: (rows: BoardMessage[]) => void; recheck: () => Promise<void> }>; seen?: Set<number>; busy?: boolean; flushing?: Promise<void>; monitor?: ReturnType<typeof setInterval>; stall?: StallHistory; tracked?: Tracked; state?: Readonly<SwarmState>; dismissedSeq?: number; widget?: { sync(): void } };
 /**
  * One per session, process-wide: a runtime kept across /reload keeps the board the first instance installed, whose posts
  * must reach whichever instance is live now. Per session, as sessions sharing a process each have their own runtime, and a
@@ -271,7 +271,7 @@ async function addWorker(runtime: DurableRuntime, ctx: ExtensionContext, compact
   const modelSpec = params.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "");
   const model = resolveModel(ctx.modelRegistry, modelSpec);
   const thinking = params.thinking ?? ctx.thinkingLevel ?? "medium";
-  const id = randomUUID().slice(0, 8), record: WorkerRecord = { id, name, model: modelSpec, thinking, brief, conversationId: 0, submissionId: 0, status: "working" };
+  const id = randomUUID().slice(0, 8), record: WorkerRecord = { id, name, model: modelSpec, thinking, brief, conversationId: 0, submissionId: 0, status: "working", startedAt: new Date().toISOString() };
   const parent = params.fork && params.fork.toLowerCase() !== "coordinator" ? state.find((item) => item.name.toLowerCase() === params.fork!.toLowerCase() && item.status !== "stopped") : undefined;
   if (params.fork && params.fork.toLowerCase() !== "coordinator" && !parent) throw new Error(`fork names no active worker: ${params.fork}`);
   const tree = params.worktree ? await createWorktree(ctx.cwd, "swarm", `${name}-${id}`) : undefined;
@@ -522,7 +522,7 @@ async function ensureRuntime(ctx: ExtensionContext, ref: RuntimeRef) {
   holdWorkerMcp(sessionHolder("pi-swarm", ctx)); holdWorkerCodemode(sessionHolder("pi-swarm", ctx));
   try {
     const runtime = await openRuntime(ctx, ref);
-    if (ctx.hasUI) void trackStatus(ref, ctx.ui, runtime, STATUS_VIEW).catch(() => {});
+    if (ctx.hasUI) void trackStatus(ref, ctx.ui, runtime, statusView(ref, ctx.ui)).catch(() => {});
     return runtime;
   } catch (error) { if (!ref.value) { await releaseWorkerMcp(sessionHolder("pi-swarm", ctx)); await releaseWorkerCodemode(sessionHolder("pi-swarm", ctx)); } throw error; }
 }
@@ -554,22 +554,71 @@ function workerStatus(worker: WorkerRecord) {
   return worker.lastError ? `${status} (${worker.lastError})` : status;
 }
 const STATUS = { status: "pi-swarm", widget: "pi-swarm-workers" };
-/** The status bar and the compact checklist above the editor, redrawn on every swarm or parked-call change. */
-const STATUS_VIEW = {
+type Ui = ExtensionContext["ui"];
+// trackStatus clears `STATUS.widget` on every render that returns no lines, so the swarm's own widget has its own key.
+const WIDGET_KEY = "pi-swarm-board";
+/** Whether the widget shows: a live worker, and a post since the user dismissed it. */
+const widgetVisible = (ref: RuntimeRef) => !!ref.state && ref.state.workers.some((worker) => worker.status !== "stopped") && ref.state.sequence > (ref.dismissedSeq ?? -1);
+/** Installs, redraws or removes the swarm widget to match `ref.state` and `ref.dismissedSeq`. */
+export function syncWidget(ref: RuntimeRef, ui: Ui) {
+  if (!widgetVisible(ref)) { if (ref.widget) ui.setWidget(WIDGET_KEY, undefined); return; }
+  if (ref.widget) { ref.widget.sync(); return; }
+  ui.setWidget(WIDGET_KEY, (tui, theme) => {
+    const paints: Record<WidgetKind, (text: string) => string> = {
+      header: (text) => theme.bold(theme.fg("accent", text)), working: (text) => theme.fg("accent", text), approval: (text) => theme.fg("warning", text),
+      waiting: (text) => theme.fg("muted", text), failed: (text) => theme.fg("error", text), detail: (text) => theme.fg("dim", text), more: (text) => theme.fg("dim", text),
+    };
+    let timer: ReturnType<typeof setInterval> | undefined;
+    // The turn time ticks only while a worker works.
+    const tick = () => {
+      const working = ref.state?.workers.some((worker) => worker.status === "working") === true;
+      if (working && !timer) timer = setInterval(() => tui.requestRender(), 1000);
+      else if (!working && timer) { clearInterval(timer); timer = undefined; }
+    };
+    const handle = { sync() { tick(); tui.requestRender(); } };
+    ref.widget = handle;
+    tick();
+    return {
+      render(width: number) {
+        const state = ref.state;
+        if (!state) return [];
+        const parked = new Set(state.workers.filter((worker) => parkedOf(worker).length).map((worker) => worker.id));
+        return widgetLines(state, parked, Date.now(), (kind, text) => paints[kind](replaceControlCharacters(text))).map((line) => truncateToWidth(line, width, "…"));
+      },
+      invalidate() {},
+      dispose() { if (timer) clearInterval(timer); timer = undefined; if (ref.widget === handle) ref.widget = undefined; },
+    };
+  }, { placement: "aboveEditor" });
+}
+/** Stops the status watch and removes the status bar entry and the widget. */
+function stopSwarmStatus(ref: RuntimeRef, ui: Ui | undefined) {
+  stopStatus(ref, STATUS, ui);
+  ui?.setWidget(WIDGET_KEY, undefined);
+  ref.state = undefined;
+}
+/** The status bar text, redrawn on every swarm or parked-call change; the checklist above the editor is the swarm's own widget. */
+function statusView(ref: RuntimeRef, ui: Ui) {
+  return {
   ...STATUS,
   doc: Swarm,
   onChange: (redraw: () => void) => guards()?.subscribe("swarm", redraw) ?? (() => {}),
   render(state: Readonly<SwarmState>) {
+    ref.state = state;
+    syncWidget(ref, ui);
     const workers = state.workers.filter((worker) => worker.status !== "stopped");
     const working = workers.filter((worker) => worker.status === "working");
-    const waiting = workers.reduce((count, worker) => count + parkedOf(worker).length, 0);
+    const parked = new Set(working.filter((worker) => parkedOf(worker).length).map((worker) => worker.id));
+    const waiting = working.reduce((count, worker) => count + parkedOf(worker).length, 0);
     const failed = workers.filter((worker) => worker.status === "failed");
     return {
       status: workers.length ? `swarm ${[waiting ? `${waiting} approval` : "", `${working.length} working`, failed.length ? `${failed.length} failed` : ""].filter(Boolean).join(" · ")} · /swarm` : undefined,
-      lines: [...working.map((worker) => `● ${worker.name}${parkedOf(worker).length ? " · awaiting approval" : ""}`), ...failed.map((worker) => `✗ ${worker.name}${worker.lastError ? ` · ${worker.lastError}` : ""}`)].slice(0, 6),
+      lines: [],
     };
   },
-};
+  };
+}
+/** The board pane, as `/swarm board` and alt+s open it. */
+const openBoardPane = (ctx: ExtensionContext, runtime: DurableRuntime) => openSwarmPane(ctx, paneSource(runtime, ctx));
 /** What the pane reads and does, over one runtime. */
 function paneSource(runtime: DurableRuntime, ctx: ExtensionContext): PaneSource {
   const host = guards(), ref = refFor(ctx);
@@ -795,6 +844,15 @@ export default function (pi: ExtensionAPI) {
       }
     },
   });
+  pi.registerShortcut("alt+s", { description: "Open the swarm board", handler: async (ctx) => {
+    if (!(await hasDurableRuntime(ctx, "pi-swarm"))) { ctx.ui.notify("No swarm workers.", "info"); return; }
+    await openBoardPane(ctx, await ensureRuntime(ctx, live(ctx)));
+  } });
+  pi.registerShortcut("alt+x", { description: "Dismiss the swarm widget until the next board post", handler: (ctx) => {
+    const ref = live(ctx);
+    ref.dismissedSeq = ref.state?.sequence ?? 0;
+    if (ctx.hasUI) syncWidget(ref, ctx.ui);
+  } });
   pi.registerCommand("swarm", { description: "/swarm <goal> runs the goal as a swarm; /swarm status or /swarm board inspects workers", handler: async (args, ctx) => {
     const input = args.trim();
     // Looking opens nothing: with no runtime there is no swarm to show.
@@ -804,7 +862,7 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     const ref = live(ctx), runtime = await ensureRuntime(ctx, ref);
-    if ((!input || input === "board") && ctx.mode === "tui") { await openSwarmPane(ctx, paneSource(runtime, ctx)); return; }
+    if ((!input || input === "board") && ctx.mode === "tui") { await openBoardPane(ctx, runtime); return; }
     const state = await snapshot(runtime);
     if (!input || input === "status") ctx.ui.notify(state.workers.length ? state.workers.map((item) => replaceControlCharacters(`${item.name} · ${workerStatus(item)} · ${item.model}${item.branch ? ` · ${item.branch}` : ""}`)).join("\n") : "No swarm workers.", "info");
     // Workers write the board: each row is flattened so none of its escape sequences reaches the terminal.
@@ -825,7 +883,7 @@ export default function (pi: ExtensionAPI) {
     const id = ctx.sessionManager.getSessionId();
     const monitored = refs.get(id);
     if (monitored?.monitor) clearInterval(monitored.monitor);
-    if (monitored) { monitored.monitor = undefined; monitored.notifyCoordinator = undefined; stopStatus(monitored, STATUS, ctx.hasUI ? ctx.ui : undefined); }
+    if (monitored) { monitored.monitor = undefined; monitored.notifyCoordinator = undefined; stopSwarmStatus(monitored, ctx.hasUI ? ctx.ui : undefined); }
     const runtimeToFlush = monitored?.value;
     if (event.reason !== "reload") {
       if (monitored) { monitored.value = undefined; refs.delete(id); }

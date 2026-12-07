@@ -2,11 +2,12 @@ import { replaceControlCharacters } from "@earendil-works/pi-tui";
 import { JUDGMENT, NO_WEAKENING } from "@minhtri2710/pi-durable-shared/worker-prompts";
 /** `requestId`: set by a post that must land once, such as a worker's brief; a retry finds the first instead of posting again. */
 export type BoardMessage = { seq: number; id: string; workerId: string; text: string; mentions: string[]; timestamp: string; requestId?: string };
-/** `lastError`: why the worker's last run failed, concise; it stays until the worker is given new work. */
-type WorkerSubmission = { submissionId: number; status: "working" | "waiting" | "stopped" | "failed"; lastError?: string };
+/** `lastError`: why the worker's last run failed, concise; it stays until the worker is given new work. `startedAt`: when its current turn began (ISO). */
+type WorkerSubmission = { submissionId: number; status: "working" | "waiting" | "stopped" | "failed"; lastError?: string; startedAt?: string };
 export function setWorkerSubmission(worker: WorkerSubmission, submissionId: number) {
   worker.submissionId = submissionId;
   worker.status = "working";
+  worker.startedAt = new Date().toISOString();
   delete worker.lastError;
 }
 /** A failed run records `lastError`; one that ends in an answer, or none given, leaves the worker without one. */
@@ -177,19 +178,51 @@ export function workerInstructions(name: string, brief: string, branch?: string,
 }
 
 const ORDER = ["working", "approval", "waiting", "failed", "stopped"] as const;
+type OverviewWorker = { name: string; id: string; status: WorkerSubmission["status"]; joined?: number };
+// A post's author is the worker's name, as the board tool records it; a post from before the worker joined is by an
+// earlier worker of that name.
+const postOf = (worker: OverviewWorker, messages: readonly BoardMessage[]) => messages.findLast((message) => message.seq > (worker.joined ?? 0) && message.workerId.toLowerCase() === worker.name.toLowerCase());
+const flat = (text: string, max: number) => { const line = text.replace(/\s+/g, " ").trim(); return line.length > max ? `${line.slice(0, max - 1)}…` : line; };
+const GLYPH = { working: "●", approval: "!", waiting: "○", failed: "✗", stopped: "·" } as const;
+const MAX_WIDGET_WORKERS = 6;
+/** A duration for a status line: `45s`, `3m12s`, `1h05m`. */
+export function formatElapsed(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000)), h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
+  if (h) return `${h}h${String(m).padStart(2, "0")}m`;
+  return m ? `${m}m${String(s).padStart(2, "0")}s` : `${s}s`;
+}
+/** The parts of the widget that take their own colour; `paint` wraps one whole segment, never text inside a post. */
+export type WidgetKind = "header" | "working" | "approval" | "waiting" | "failed" | "detail" | "more";
+/**
+ * The compact widget above the editor: the swarm with its post count and latest post, then each live worker with its
+ * state and latest post, working ones first. `approval` names the workers whose call pi-guards parked.
+ */
+export function widgetLines(state: { title?: string; workers: readonly (OverviewWorker & { lastError?: string; startedAt?: string })[]; messages: readonly BoardMessage[] }, approval: ReadonlySet<string> = new Set(), nowMs = Date.now(), paint: (kind: WidgetKind, text: string) => string = (_kind, text) => text): string[] {
+  const live = state.workers.filter((worker) => worker.status !== "stopped");
+  if (!live.length) return [];
+  const latest = state.messages.at(-1);
+  const head = [`● Swarm(${flat(state.title ?? "swarm", 60)})`, ...(latest ? [`${latest.workerId}: ${flat(latest.text, 80)}`] : []), `${state.messages.length} posts`, "alt+s board · alt+x dismiss"].join(" · ");
+  const stateOf = (worker: OverviewWorker) => worker.status === "working" && approval.has(worker.id) ? "approval" : worker.status;
+  const rows = [...live].sort((a, b) => ORDER.indexOf(stateOf(a)) - ORDER.indexOf(stateOf(b))).map((worker) => {
+    const label = stateOf(worker) as Exclude<ReturnType<typeof stateOf>, "stopped">, post = postOf(worker, state.messages);
+    const started = worker.startedAt ? Date.parse(worker.startedAt) : NaN;
+    const elapsed = label === "working" && !Number.isNaN(started) ? ` · ${formatElapsed(nowMs - started)}` : "";
+    const detail = label === "failed" && worker.lastError ? worker.lastError : post ? `#${post.seq}: ${post.text}` : "";
+    return paint(label, `  ${GLYPH[label]} ${worker.name} · ${label === "approval" ? "awaiting approval" : label}${elapsed}`) + (detail ? paint("detail", ` · ${flat(detail, 100)}`) : "");
+  });
+  const hidden = rows.length - MAX_WIDGET_WORKERS;
+  return [paint("header", head), ...(hidden > 0 ? [...rows.slice(0, MAX_WIDGET_WORKERS - 1), paint("more", `  … ${hidden + 1} more`)] : rows)];
+}
 /**
  * The board's overview: how many workers are in each state, then each worker with its state and latest board post,
  * newest activity first. `approval` names the workers whose call pi-guards parked; they count as awaiting approval.
  */
-export function overview(workers: readonly { name: string; id: string; status: WorkerSubmission["status"]; joined?: number }[], messages: readonly BoardMessage[], approval: ReadonlySet<string> = new Set()): string[] {
+export function overview(workers: readonly OverviewWorker[], messages: readonly BoardMessage[], approval: ReadonlySet<string> = new Set()): string[] {
   if (!workers.length) return [];
   const state = (worker: (typeof workers)[number]) => worker.status === "working" && approval.has(worker.id) ? "approval" : worker.status;
   const counts = ORDER.map((name) => [name, workers.filter((worker) => state(worker) === name).length] as const).filter(([, count]) => count);
-  // A post's author is the worker's name, as the board tool records it; a post from before the worker joined is by an
-  // earlier worker of that name.
-  const postOf = (worker: (typeof workers)[number]) => messages.findLast((message) => message.seq > (worker.joined ?? 0) && message.workerId.toLowerCase() === worker.name.toLowerCase());
-  const rows = [...workers].sort((a, b) => (postOf(b)?.seq ?? 0) - (postOf(a)?.seq ?? 0)).map((worker) => {
-    const post = postOf(worker);
+  const rows = [...workers].sort((a, b) => (postOf(b, messages)?.seq ?? 0) - (postOf(a, messages)?.seq ?? 0)).map((worker) => {
+    const post = postOf(worker, messages);
     const label = state(worker) === "approval" ? "awaiting approval" : state(worker);
     return `  ${worker.name} · ${label}${post ? ` · #${post.seq}: ${post.text.replace(/\s+/g, " ").slice(0, 80)}` : ""}`;
   });

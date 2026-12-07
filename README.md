@@ -23,7 +23,7 @@ Workers get every server of the user-level `<agent dir>/mcp.json` that is not `e
 
 ## Watching the swarm
 
-In the terminal UI, `/swarm` or `/swarm board` opens a pane: the workers on top and, below them, the board (`f` the selected worker's posts, `m` all of them) or, with `t`, the worker's transcript. `a` shows a call pi-guards parked in full and `y` allows it once its end was on screen, `d` denies it, `x` then `y` stops the worker. While workers run, the status bar shows `swarm N working · /swarm` and a short list sits above the editor. `/swarm status` prints the same as text outside the TUI.
+In the terminal UI, `/swarm` or `/swarm board` (or `alt+s`) opens a pane: the workers on top and, below them, the board (`f` the selected worker's posts, `m` all of them) or, with `t`, the worker's transcript. `a` shows a call pi-guards parked in full and `y` allows it once its end was on screen, `d` denies it, `x` then `y` stops the worker. While workers run, the status bar shows `swarm N working · /swarm` and a short list sits above the editor, where a working worker also shows how long its current turn has run (`working · 3m12s`); `alt+x` hides the list until the next board post. `/swarm status` prints the same as text outside the TUI.
 
 A worker whose run ended without an answer keeps why in `lastError`: `quota or rate limit`, `auth` or `failed` with the reason, one line, shown in `swarm_read status`, `/swarm status` and the pane. It clears when the worker gets new work. On quota or rate limit, switch its model; on auth, a person has to sign in.
 
