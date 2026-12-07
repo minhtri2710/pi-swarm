@@ -51,13 +51,13 @@ test("a worker's board wait parks across a restart until a post wakes it", async
     let harness = await open();
     const model = faux.getModel();
     const worker = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [swarm] } }, BACKGROUND_CONTEXT);
-    // A registered worker, so its wait is a named one: a post on its channel wakes it without naming it.
+    // A registered worker, so its wait is a named one.
     await harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting" }); }, BACKGROUND_CONTEXT);
     const submissionId = (await worker.submit({ type: "input", content: "wait for the board" }, BACKGROUND_CONTEXT)).id;
     while (!(await harness.inspect(BACKGROUND_CONTEXT)).tasks.some((task) => task.record.state.status === "sleeping")) await new Promise((resolve) => setTimeout(resolve, 10));
     await harness.close(BACKGROUND_CONTEXT);
     harness = await open();
-    await appendMessage(ref.value, "coordinator", "main", "go ahead");
+    await appendMessage(ref.value, "coordinator", "go ahead");
     const submission = await harness.submission(submissionId, BACKGROUND_CONTEXT);
     assert.equal((await submission!.wait(BACKGROUND_CONTEXT)).status, "done");
     const resumed = (await harness.conversation(worker.id, BACKGROUND_CONTEXT))!;
@@ -65,7 +65,7 @@ test("a worker's board wait parks across a restart until a post wakes it", async
     // A wait whose message is already on the board returns at once, without parking.
     faux.appendResponses([fauxAssistantMessage(fauxToolCall("swarm", { action: "wait", since: 0 }), { stopReason: "toolUse" }), fauxAssistantMessage("seen")]);
     assert.equal((await (await resumed.submit({ type: "input", content: "read" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT)).status, "done");
-    assert.equal(JSON.stringify((await resumed.context(BACKGROUND_CONTEXT)).messages).match(/#1 @main coordinator: go ahead/g)?.length, 2);
+    assert.equal(JSON.stringify((await resumed.context(BACKGROUND_CONTEXT)).messages).match(/#1 coordinator: go ahead/g)?.length, 2);
     assert.equal((await snapshot(ref.value)).sequence, 1);
     await harness.close(BACKGROUND_CONTEXT);
   } finally {
@@ -166,7 +166,7 @@ test("a post landing while a worker's wait expires reaches the worker", async ()
   let reads = 0, posted: Promise<unknown> | undefined;
   (harness as any).snapshot = async (...args: any[]) => {
     const value = await read(...(args as [any, any]));
-    if (args[0] === Swarm && ++reads === 2) { posted = appendMessage(ref.value, "coordinator", "main", "@scout here it is"); await posted; }
+    if (args[0] === Swarm && ++reads === 2) { posted = appendMessage(ref.value, "coordinator", "@scout here it is"); await posted; }
     return value;
   };
   await (await worker.submit({ type: "input", content: "wait" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
@@ -514,7 +514,7 @@ test("on session start a stopped worker that still runs is aborted, and a wait c
   await runtime.harness.commit(async (tx) => {
     const state = await tx.doc(Swarm);
     state.workers.find((item) => item.name === "gone")!.status = "stopped";
-    state.messages.push({ seq: 1, id: "m1", workerId: "coordinator", channel: "main", text: "@early here it is", mentions: ["early"], timestamp: "" });
+    state.messages.push({ seq: 1, id: "m1", workerId: "coordinator", text: "@early here it is", mentions: ["early"], timestamp: "" });
     state.sequence = 1;
     (await tx.doc(Waiters)).waiters.push({ taskId: 999999, cursor: 0, name: "early", conversationId: earlyId, held: [1] });
   }, BACKGROUND_CONTEXT);
@@ -653,7 +653,7 @@ test("a worker's post answering the coordinator's wait is not also sent as a fol
   // Longer than the cap: the wait is shortened, not refused.
   const waited = tools.swarm.execute("id", { action: "wait", timeoutMs: 600000 }, undefined, undefined, ctx);
   await post("found it");
-  assert.match((await waited).content[0].text, /#1 @main Scout: found it/);
+  assert.match((await waited).content[0].text, /#1 Scout: found it/);
   // With no wait open, the post still wakes the coordinator, once.
   await post("second");
   const deadline = Date.now() + 5000;
@@ -669,7 +669,7 @@ test("a worker's post answering the coordinator's wait is not also sent as a fol
   assert.deepEqual(sent, []);
   await on.agent_settled({}, ctx);
   assert.equal(sent.length, 1);
-  assert.match(sent[0], /#4 from Scout on @main:\nfourth\n\nSwarm board #5 from Scout on @main:\nfifth/);
+  assert.match(sent[0], /#4 from Scout:\nfourth\n\nSwarm board #5 from Scout:\nfifth/);
   assert.doesNotMatch(sent[0], /third/);
   await on.agent_settled({}, ctx);
   assert.equal(sent.length, 1);
@@ -677,7 +677,7 @@ test("a worker's post answering the coordinator's wait is not also sent as a fol
   // A post landing between two of the coordinator's waits comes back from the next wait, so none is left for a later turn.
   on.agent_start({}, ctx);
   await post("between waits");
-  assert.match((await tools.swarm.execute("id", { action: "wait", timeoutMs: 1000 }, undefined, undefined, ctx)).content[0].text, /^#6 @main Scout: between waits$/);
+  assert.match((await tools.swarm.execute("id", { action: "wait", timeoutMs: 1000 }, undefined, undefined, ctx)).content[0].text, /^#6 Scout: between waits$/);
   assert.match((await tools.swarm.execute("id", { action: "wait", timeoutMs: 100 }, undefined, undefined, ctx)).content[0].text, /timed out/);
   await on.agent_settled({}, ctx);
   assert.equal(sent.length, 1);
@@ -705,14 +705,14 @@ test("a worker post held while the coordinator ran reaches it after a quit and r
     const first = instance();
     await first.tools.swarm.execute("id", { action: "wake", wake: "all" }, undefined, undefined, ctx);
     first.on.agent_start({}, ctx);
-    await appendMessage(await getDurableRuntime(ctx, "pi-swarm"), "Scout", "main", "held over");
+    await appendMessage(await getDurableRuntime(ctx, "pi-swarm"), "Scout", "held over");
     await first.on.session_shutdown({ reason: "quit" }, ctx);
     assert.deepEqual(first.sent, []);
     const second = instance();
     second.on.session_start({}, ctx);
     await until(() => second.sent.length > 0);
     assert.equal(second.sent.length, 1);
-    assert.match(second.sent[0], /#1 from Scout on @main:\nheld over/);
+    assert.match(second.sent[0], /#1 from Scout:\nheld over/);
     await second.on.session_shutdown({ reason: "quit" }, ctx);
     const third = instance();
     third.on.session_start({}, ctx);
@@ -743,7 +743,7 @@ test("add posts the brief on the board once, hands the worker that post, and giv
   assert.deepEqual((await board()).messages.map((message) => [message.seq, message.workerId, message.text, message.mentions, message.requestId]), [[1, "coordinator", "@builder build the parser", ["builder"], `brief:${worker.id}`]]);
   const conversation = (await runtime.harness.conversation(worker.conversationId as never, BACKGROUND_CONTEXT))!;
   const seen = async () => JSON.stringify((await conversation.context(BACKGROUND_CONTEXT)).messages);
-  assert.match(await seen(), /\[swarm #1 @main from coordinator\]\\n  @builder build the parser/);
+  assert.match(await seen(), /\[swarm #1 from coordinator\]\\n  @builder build the parser/);
   // A restart before the worker settled: the brief is neither posted nor sent again.
   const before = (await seen()).match(/@builder build the parser/g)?.length;
   assert.equal(before, 1);
@@ -774,7 +774,7 @@ test("a post whose follow-up fails to send stays unread and goes out on the next
     const state = async () => (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!;
     await on.agent_settled({}, ctx);
     failures = 1; sent.length = 0;
-    const { message } = await appendMessage(runtime, "w", "main", "@coordinator result is ready");
+    const { message } = await appendMessage(runtime, "w", "@coordinator result is ready");
     await on.agent_settled({}, ctx);
     assert.deepEqual(sent, [], "the send threw");
     assert.deepEqual([(await state()).coordinatorSeen.includes(message.seq), (await state()).coordinatorLastReadSeq < message.seq], [false, true], "so the post is still unread");
@@ -805,15 +805,19 @@ test("a batch add starts every worker or none, the default wake passes only ment
   await assert.rejects(add({ name: "api", tasks: ["one", "two"] }), /already exists/);
   assert.deepEqual(created, []);
   assert.deepEqual((await state()).workers.map((worker) => worker.name), ["api-2"]);
-  const batch = await add({ name: "ui", n: 2, brief: "same brief", channels: ["frontend"] });
-  assert.deepEqual((await state()).workers.slice(1).map((worker) => [worker.name, worker.channels]), [["ui-1", ["frontend"]], ["ui-2", ["frontend"]]]);
+  const batch = await add({ name: "ui", n: 2, brief: "same brief" });
+  assert.deepEqual((await state()).workers.slice(1).map((worker) => worker.name), ["ui-1", "ui-2"]);
+  // @ui names the batch and @api-2 a lone worker, so no name may be both a group base and a worker.
+  await assert.rejects(add({ name: "ui", brief: "x" }), /collides with worker ui-1/);
+  await assert.rejects(add({ name: "api", brief: "x" }), /collides with worker api-2/);
+  await assert.rejects(add({ name: "api-2-1", brief: "x" }), /collides with worker api-2/);
   assert.equal(batch.details.ids.length, 2);
   // Default wake: a post that names no one is left for a read; one naming @coordinator is sent.
   assert.equal((await state()).coordinatorWake, "mentions");
   await on.agent_settled({}, ctx);
   sent.length = 0;
   const worker = (await state()).workers[0];
-  const post = async (text: string) => (await appendMessage(runtime, worker.name, "main", text)).message;
+  const post = async (text: string) => (await appendMessage(runtime, worker.name, text)).message;
   await post("routine progress");
   await on.agent_settled({}, ctx);
   assert.deepEqual(sent, [], "routine posts do not wake the coordinator");
@@ -893,7 +897,7 @@ test("the stall monitor posts once for unread worker posts, wakes the coordinato
   // The worker posts through its own tool; its status call then reports the cursors.
   faux.setResponses([fauxAssistantMessage(fauxToolCall("swarm", { action: "post", text: "progress, no mention" }), { stopReason: "toolUse" }), fauxAssistantMessage(fauxToolCall("swarm", { action: "status" }), { stopReason: "toolUse" }), fauxAssistantMessage("done")]);
   await (await worker.submit({ type: "input", content: "go" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
-  assert.match(JSON.stringify((await worker.context(BACKGROUND_CONTEXT)).messages), /You: Scout · .* last post #1 · board at #1\\nChannels: main and all others\\nCoordinator: woken by @coordinator and @all\\nNo peers\./);
+  assert.match(JSON.stringify((await worker.context(BACKGROUND_CONTEXT)).messages), /You: Scout · .* last post #1 · board at #1\\nCoordinator: woken by @coordinator and @all\\nNo peers\./);
   assert.deepEqual(sent, [], "a routine post does not wake the coordinator");
   // The first tick names the unread post; the second, with nothing new, does not repeat it.
   await stallTick(ref);
@@ -950,7 +954,7 @@ test("a flush that began while the coordinator was idle sends nothing once its t
     const runtime = await getDurableRuntime(ctx, "pi-swarm");
     await on.agent_settled({}, ctx);
     sent.length = 0;
-    await appendMessage(runtime, "w", "main", "@coordinator result is ready");
+    await appendMessage(runtime, "w", "@coordinator result is ready");
     // The flush starts idle; the next turn begins while it reads the board.
     const flushing = on.agent_settled({}, ctx);
     on.agent_start({}, ctx);
@@ -985,8 +989,8 @@ test("/swarm status and /swarm board open no runtime when the session has none",
   assert.equal(await hasDurableRuntime(ctx, "pi-swarm"), false, "looking started nothing");
 });
 
-test("a channel name must be non-empty text, and the status shows the title and notes without control characters", async () => {
-  const { default: swarm, appendMessage } = await import("./index.ts");
+test("the status shows the title and notes without control characters", async () => {
+  const { default: swarm } = await import("./index.ts");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
@@ -994,9 +998,6 @@ test("a channel name must be non-empty text, and the status shows the title and 
   try {
     const titled = await tools.swarm.execute("id", { action: "title", title: "goal\u001b[2Jdone" }, undefined, undefined, ctx);
     assert.doesNotMatch(titled.content[0].text, /\u001b/);
-    const runtime = await getDurableRuntime(ctx, "pi-swarm");
-    await assert.rejects(appendMessage(runtime, "coordinator", "", "x"), /channel/);
-    await assert.rejects(appendMessage(runtime, "coordinator", "a\u001bb", "x"), /channel/);
     const status = await tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
     assert.doesNotMatch(status.content[0].text, /\u001b/);
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
@@ -1033,10 +1034,10 @@ test("a post that finds a parked wait already ended keeps the entry that holds e
       // Its task does not exist any more, as one aborted before its cancel committed: not live, and holding #1.
       (await tx.doc(Waiters)).waiters.push({ taskId: 424242, cursor: 0, name: "early", conversationId: 1, held: [1] });
       const state = await tx.doc(Swarm);
-      state.messages.push({ seq: 1, id: "m1", workerId: "coordinator", channel: "main", text: "@early first", mentions: ["early"], timestamp: "" });
+      state.messages.push({ seq: 1, id: "m1", workerId: "coordinator", text: "@early first", mentions: ["early"], timestamp: "" });
       state.sequence = 1;
     }, BACKGROUND_CONTEXT);
-    await appendMessage(runtime, "coordinator", "main", "@early second");
+    await appendMessage(runtime, "coordinator", "@early second");
     assert.deepEqual((await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT))!.waiters.map((waiter) => [waiter.name, waiter.held]), [["early", [1]]]);
   } finally { await closeDurableRuntime(ctx, "pi-swarm"); }
 });
@@ -1099,7 +1100,7 @@ test("/swarm <goal> sends the goal without opening a runtime", async () => {
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });
 
-test("review fixes: stopped model rejection, invalid channels, uncleaned stopped name reuse, and transcript toolCalls", async () => {
+test("review fixes: stopped model rejection, uncleaned stopped name reuse, and transcript toolCalls", async () => {
   const { fauxProvider, fauxToolCall, fauxAssistantMessage } = await import("@earendil-works/pi-ai");
   const faux = fauxProvider(), model = faux.getModel();
   const modelSpec = `${model.provider}/${model.id}`;
@@ -1109,9 +1110,6 @@ test("review fixes: stopped model rejection, invalid channels, uncleaned stopped
   const { default: swarm, Swarm } = await import("./index.ts");
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {}, setModel: async () => true, setThinkingLevel: () => {} } as any);
   try {
-    await assert.rejects(tools.swarm.execute("id", { action: "add", name: "badch", brief: "work", channels: ["  "] }, undefined, undefined, fullCtx), /channel name/i);
-    await assert.rejects(tools.swarm.execute("id", { action: "add", name: "badch2", brief: "work", channels: ["ops\u0007"] }, undefined, undefined, fullCtx), /channel name/i);
-
     await tools.swarm.execute("id", { action: "read" }, undefined, undefined, fullCtx);
     const runtime = await getDurableRuntime(fullCtx, "pi-swarm");
     const conv = await runtime.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [] } }, BACKGROUND_CONTEXT);
