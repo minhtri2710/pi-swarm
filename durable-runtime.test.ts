@@ -1002,6 +1002,27 @@ test("a channel name must be non-empty text, and the status shows the title and 
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });
 
+test("overview replaces the swarm's overview, is stored in the board doc, and a malformed one changes nothing", async () => {
+  const { default: swarm, snapshot } = await import("./index.ts");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), hasUI: false, ui: { setStatus: () => {} }, modelRegistry: { getAll: () => [], getProvider: () => undefined } };
+  try {
+    const first = await tools.swarm.execute("id", { action: "overview", goal: "ship\u001b[2J it", subtitle: "phase 1", groups: [{ id: "build", title: "Build", done: 1, total: 4, assignees: ["lead", "lead"] }] }, undefined, undefined, ctx);
+    assert.doesNotMatch(first.content[0].text, /\u001b/);
+    assert.match(first.content[0].text, /1 of 4 tasks done/);
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    const stored = (await snapshot(runtime)).overview!;
+    assert.doesNotMatch(stored.goal, /\u001b/);
+    assert.deepEqual({ ...stored, goal: "" }, { goal: "", subtitle: "phase 1", groups: [{ id: "build", title: "Build", done: 1, total: 4, assignees: ["lead"] }] });
+    await assert.rejects(tools.swarm.execute("id", { action: "overview", goal: "x", groups: [{ id: "a", title: "A", done: 5, total: 2 }] }, undefined, undefined, ctx), /done/);
+    assert.equal((await snapshot(runtime)).overview?.goal, stored.goal);
+    await tools.swarm.execute("id", { action: "overview", goal: "next", groups: [] }, undefined, undefined, ctx);
+    assert.deepEqual((await snapshot(runtime)).overview, { goal: "next", groups: [] });
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
 test("a post that finds a parked wait already ended keeps the entry that holds earlier posts, so its cancel still hands them over", async () => {
   const { appendMessage, Swarm, Waiters } = await import("./index.ts");
   const ctx = context(`memory-${crypto.randomUUID()}`);

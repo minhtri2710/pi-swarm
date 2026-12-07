@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type StallHistory } from "./swarm-utils.ts";
+import { checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type StallHistory, formatClock, formatRelativeAge, normalizeOverview } from "./swarm-utils.ts";
 
 const rows = [
   { seq: 1, id: "a", workerId: "lead", channel: "main", text: "hello", mentions: ["worker"], timestamp: "now" },
@@ -221,4 +221,39 @@ test("a worker is told what it owns, may not touch and when it is done, to cite 
   assert.match(text, /DONE MEANS/);
   assert.match(text, /line numbers/);
   assert.match(text, /Never weaken, skip, comment out or delete a test/);
+});
+
+test("an overview is trimmed, stripped of control characters and has its assignees deduplicated", () => {
+  const next = normalizeOverview({ goal: "  ship\u001b[2J it ", subtitle: "  ", groups: [{ id: "a", title: "Build\u0007", done: 1, total: 3, assignees: [" lead ", "lead", "", "coder"] }, { id: "b", title: "Docs", done: 0, total: 0 }] });
+  assert.equal(next.goal.includes("\u001b"), false);
+  assert.equal(next.subtitle, undefined);
+  assert.equal(next.groups[0].title.includes("\u0007"), false);
+  assert.deepEqual(next.groups[0].assignees, ["lead", "coder"]);
+  assert.equal("assignees" in next.groups[1], false);
+});
+
+test("an overview is refused for an empty goal, too many or duplicate groups, and counts out of range", () => {
+  const group = { id: "a", title: "T", done: 0, total: 1 };
+  assert.throws(() => normalizeOverview({ goal: "  " }), /goal/);
+  assert.throws(() => normalizeOverview({ goal: "g", groups: Array.from({ length: 13 }, (_, index) => ({ ...group, id: String(index) })) }), /0 to 12/);
+  assert.equal(normalizeOverview({ goal: "g", groups: Array.from({ length: 12 }, (_, index) => ({ ...group, id: String(index) })) }).groups.length, 12);
+  assert.throws(() => normalizeOverview({ goal: "g", groups: [group, group] }), /Duplicate/);
+  assert.throws(() => normalizeOverview({ goal: "g", groups: [{ ...group, done: 2 }] }), /done/);
+  assert.throws(() => normalizeOverview({ goal: "g", groups: [{ ...group, done: -1 }] }), /done/);
+  assert.throws(() => normalizeOverview({ goal: "g", groups: [{ ...group, total: 1.5 }] }), /total/);
+  assert.throws(() => normalizeOverview({ goal: "g", groups: [{ ...group, title: " " }] }), /title/);
+});
+
+test("a relative age reads just now, minutes, hours and days", () => {
+  const now = Date.parse("2026-01-10T12:00:00Z");
+  const ago = (seconds: number) => formatRelativeAge(new Date(now - seconds * 1000).toISOString(), now);
+  assert.deepEqual([ago(5), ago(120), ago(3600), ago(2 * 86400), ago(-30)], ["just now", "2m ago", "1h ago", "2d ago", "just now"]);
+  assert.equal(formatRelativeAge("not a time", now), "just now");
+});
+
+test("a clock reads local HH:MM, with seconds on request", () => {
+  const date = new Date(2026, 0, 10, 9, 5, 7);
+  assert.equal(formatClock(date.toISOString()), "09:05");
+  assert.equal(formatClock(date.toISOString(), true), "09:05:07");
+  assert.equal(formatClock("nope"), "--:--");
 });
