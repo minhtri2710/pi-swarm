@@ -1,12 +1,13 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { matchesKey, replaceControlCharacters, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { openApprovalPane } from "@minhtri2710/pi-durable-shared/approval-pane";
+import { getTerminalColorMode, matchesKey, replaceControlCharacters, truncateToWidth, wrapTextWithAnsi, type KeybindingsManager } from "@earendil-works/pi-tui";
+import { renderHeaderBee, renderMemberBee, type MemberBeeState } from "./sprites.ts";
+import { formatClock, formatRelativeAge, type SwarmOverview } from "./swarm-utils.ts";
 
 type PaneCall = { taskId: number; command: string; reason: string };
 /** `status` is what the worker is doing as the coordinator reads it ("working", "waiting", "failed", "stopped"); `active`: it can still be stopped. */
-type PaneWorker = { id: string; name: string; status: string; active: boolean; model: string; branch?: string; lastError?: string; parked: readonly PaneCall[] };
-type PaneMessage = { seq: number; channel: string; workerId: string; text: string; mentions: readonly string[] };
-export type PaneView = { title?: string; workers: PaneWorker[]; messages: PaneMessage[] };
+type PaneWorker = { id: string; name: string; status: string; active: boolean; model: string; branch?: string; lastError?: string; parked: readonly PaneCall[]; joined?: number; lastPostSeq?: number };
+type PaneMessage = { seq: number; workerId: string; text: string; mentions: readonly string[]; timestamp?: string };
+export type PaneView = { title?: string; overview?: SwarmOverview; coordinatorModel?: string; coordinatorStatus?: "working" | "waiting"; workers: PaneWorker[]; messages: PaneMessage[] };
 export type PaneSource = {
   load(): Promise<PaneView>;
   /** Calls `listener` when workers, the board or their parked calls change; returns the unsubscribe. */
@@ -25,50 +26,374 @@ export function boardRows(messages: readonly PaneMessage[], worker?: Pick<PaneWo
   return messages.filter((message) => message.workerId.toLowerCase() === name || message.mentions.includes(name));
 }
 
-/** One board row as lines of the pane's width, with every control character a space: workers write the board. */
-const boardLines = (message: PaneMessage, width: number) => `#${message.seq} @${message.channel} ${message.workerId}: ${message.text}`.split("\n").flatMap((line) => wrapTextWithAnsi(replaceControlCharacters(line), width));
+const COORDINATOR = "coordinator";
+const CARD_WIDTH = 24, CARD_GAP = 1, BAR_WIDTH = 10, TRANSCRIPT_REFRESH_MS = 5_000;
+/** Lines the posts and the message need to be of any use; the overview and the roster give way before them. */
+const FLEX_MIN = 8;
+/** Stands for a divider rule in a list of body lines. */
+const DIVIDER = "\u0000divider";
+type Focus = "roster" | "posts" | "message";
+type Member = { key: string; name: string; coordinator: boolean; state: MemberBeeState; model?: string; hue: number; worker?: PaneWorker };
+
+/** Text from the board or a worker for one terminal line: control characters and runs of whitespace flattened. */
+const flat = (text: string) => replaceControlCharacters(text).replace(/\s+/g, " ").trim();
+/** Untrusted text as lines with no control character: newlines split first, since replacing them would join the lines. */
+const linesOf = (text: string) => text.split("\n").map((line) => replaceControlCharacters(line));
+const wrap = (text: string, width: number) => wrapTextWithAnsi(text, Math.max(1, width));
+const clip = (text: string, width: number) => truncateToWidth(text, Math.max(0, width), "…", true);
+const workerState = (worker: PaneWorker): MemberBeeState => worker.parked.length ? "approval" : worker.status === "working" || worker.status === "failed" || worker.status === "stopped" ? worker.status : "waiting";
+const STATE_LABEL: Record<MemberBeeState, [string, string, string]> = {
+  working: ["●", "working", "success"], waiting: ["○", "waiting", "muted"], approval: ["!", "approval", "warning"], failed: ["✗", "failed", "error"], stopped: ["○", "stopped", "dim"],
+};
+
+/** The virtual coordinator first, then the workers. */
+function membersOf(view: PaneView): Member[] {
+  return [
+    { key: COORDINATOR, name: COORDINATOR, coordinator: true, state: view.coordinatorStatus === "working" ? "working" : "waiting", model: view.coordinatorModel, hue: 0 },
+    ...view.workers.map((worker, index): Member => ({ key: worker.id, name: worker.name, coordinator: false, state: workerState(worker), model: worker.model, hue: index, worker })),
+  ];
+}
+
+/** The newest post of `member`: for a worker, since it joined, as an earlier post under its name is a predecessor's. */
+const lastPostOf = (view: PaneView, member: Member) => view.messages.findLast((message) => message.seq > (member.worker?.joined ?? 0) && message.workerId.toLowerCase() === member.name.toLowerCase());
+
+type Fg = (color: string, text: string) => string;
+/** Lightweight highlighting of an already sanitized line: `code` spans and @mentions. */
+const highlight = (line: string, fg: Fg) => line.replace(/(`[^`]+`)|(?<!\w)(@[a-z0-9_-]+)/gi, (match, code) => code ? fg("success", match) : fg("accent", match));
+
+/** The user's configured keys for `id`, as a hint, from the keybindings Pi injects into the pane. */
+const keys = (keybindings: KeybindingsManager, id: Parameters<KeybindingsManager["getKeys"]>[0]) => keybindings.getKeys(id).join("/");
 
 /**
- * An overlay listing swarm workers beside the board, on the shared approval pane. f shows the board of the selected
- * worker (what it wrote and what names it), m the whole board; t switches to the selected worker's transcript and back.
+ * The swarm board: an overlay with the header, the overview of task groups, the roster of members, the posts and the
+ * selected post or transcript, and the approval and stop controls over the selected (or first parked) worker.
+ * Tab moves between the roster, posts and message; a/d allow or deny a parked call (a shows the whole command and
+ * allows it only once its end was on screen), x then y stops the worker.
  */
 export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
-  // What the body shows: the board (of one worker or all) or the selected worker's transcript.
-  let showing: "board" | "transcript" = "board", onlySelected = false;
-  const name = (worker?: { name: string }) => replaceControlCharacters(worker?.name ?? "");
-  await openApprovalPane<PaneView, PaneWorker & { label: string }>(ctx, {
-    host: "swarm",
-    noun: "worker",
-    listRows: 6,
-    followTail: true,
-    nonInteractive: "The swarm pane requires interactive mode; use /swarm status or /swarm board.",
-    emptyNotice: "No swarm workers.",
-    load: () => source.load(),
-    rows: (view) => view.workers.map((worker) => ({ ...worker, label: `${worker.parked.length ? "!" : worker.active ? "●" : "○"} ${name(worker)} · ${worker.parked.length ? "awaiting approval" : replaceControlCharacters(worker.status)}` })),
-    subscribe: source.subscribe,
-    ...(source.decide ? { decide: source.decide } : {}),
-    detail: { name: "transcript", intervalMs: 5_000, wanted: () => showing === "transcript", load: (id) => source.transcript(id) },
-    stop: { label: "stop", confirm: (row) => `Stop worker ${name(row)}? y/n`, acting: (row) => `Stopping ${row.name}`, run: (id) => source.stop(id) },
-    title: (view, rows, waiting) => `Swarm${view.title ? ` · ${replaceControlCharacters(view.title)}` : ""} · ${rows.filter((worker) => worker.active).length} active · ${rows.length} total${waiting ? ` · ${waiting} awaiting approval` : ""}`,
-    rule: (current) => showing === "transcript" ? `transcript of ${name(current)}` : onlySelected ? `board of ${name(current)}` : "board",
-    hints: () => ["f/m worker/all board", showing === "board" ? "t transcript" : "t board"],
-    key: (data, _current, pane) => {
-      if (matchesKey(data, "f")) { onlySelected = true; showing = "board"; pane.follow(); }
-      else if (matchesKey(data, "m")) { onlySelected = false; showing = "board"; pane.follow(); }
-      else if (matchesKey(data, "t")) { showing = showing === "board" ? "transcript" : "board"; pane.follow(); pane.top(); pane.reloadDetail(); }
-      else return false;
-      return true;
-    },
-    body: ({ view, current, detail, width, theme }) => {
-      if (!current) return [theme.fg("dim", "No swarm workers.")];
-      if (showing === "transcript") return detail ? detail.flatMap((line) => wrapTextWithAnsi(replaceControlCharacters(line), width)) : [theme.fg("dim", "Loading...")];
-      const rows = boardRows(view.messages, onlySelected ? current : undefined);
+  if (ctx.mode !== "tui") {
+    ctx.ui.notify("The swarm pane requires interactive mode; use /swarm status or /swarm board.", "error");
+    return;
+  }
+  let view = await source.load();
+  if (!view.workers.length && !view.messages.length && !view.overview) {
+    ctx.ui.notify("No swarm workers.", "info");
+    return;
+  }
+  await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
+    const fg: Fg = (color, text) => theme.fg(color as never, text);
+    const mode = getTerminalColorMode();
+    let focus: Focus = "posts", selectedKey = COORDINATOR, filter: string | undefined, follow = true, zoom = false, hidden = false, expanded = false, transcriptOn = false;
+    let selectedSeq: number | undefined, postsScroll = 0, messageScroll = 0, messageTail = false, rosterScroll = 0, note = "", closed = false;
+    let transcript: string[] | undefined, transcriptOf: string | undefined, loading = false, again = false, confirming: string | undefined;
+    // The parked call whose whole command is shown for a y/n, its worker, its own scroll, and whether its last line has been on screen.
+    let approving: number | undefined, approvingKey: string | undefined, seenEnd = false, commandScroll = 0;
+    let postsRoom = 1, messageRoom = 1, commandRoom = 1, cardsPerRow = 1;
+
+    const members = () => membersOf(view);
+    const selected = () => members().find((member) => member.key === selectedKey) ?? members()[0]!;
+    const posts = () => filter ? boardRows(view.messages, { name: filter }) : view.messages;
+    /** The index of the shown post: the newest while following, else the one chosen, or the newest if it left the list. */
+    const postIndex = (list: readonly PaneMessage[]) => {
+      if (!list.length) return -1;
+      if (follow || selectedSeq === undefined) return list.length - 1;
+      const found = list.findIndex((message) => message.seq === selectedSeq);
+      return found >= 0 ? found : list.length - 1;
+    };
+    const selectPost = (index: number) => {
+      const list = posts();
+      if (!list.length) return;
+      const next = Math.max(0, Math.min(list.length - 1, index));
+      follow = next === list.length - 1 ? follow : false;
+      selectedSeq = list[next]!.seq;
+      messageScroll = 0;
+    };
+    /** The worker whose parked call a and d answer: the selected one if it has a call, else the first with one. */
+    const approvalTarget = () => {
+      const member = selected();
+      return member.worker?.parked.length ? member.worker : view.workers.find((worker) => worker.parked.length);
+    };
+    const transcriptWanted = () => transcriptOn && !selected().coordinator;
+
+    // One load at a time; one asked for meanwhile runs after it. A result is kept only for the member still selected.
+    const loadTranscript = () => {
+      if (!transcriptWanted()) return;
+      if (loading) { again = true; return; }
+      const id = selectedKey;
+      loading = true;
+      void source.transcript(id).then((lines) => {
+        if (closed || id !== selectedKey) return;
+        transcript = lines.flatMap((line) => line.split("\n"));
+        transcriptOf = id;
+        tui.requestRender();
+      }).catch((error) => {
+        if (closed || id !== selectedKey) return;
+        transcript = [`Could not load the transcript: ${error instanceof Error ? error.message : String(error)}`];
+        transcriptOf = id;
+        tui.requestRender();
+      }).finally(() => {
+        loading = false;
+        const rerun = again || id !== selectedKey;
+        again = false;
+        if (!closed && rerun) loadTranscript();
+      });
+    };
+    // One load at a time, like the transcript: a slow older load cannot land after a newer one.
+    let reloading = false, reloadAgain = false;
+    const reload = () => {
+      if (reloading) { reloadAgain = true; return; }
+      reloading = true;
+      void source.load().then((next) => {
+        if (closed) return;
+        view = next;
+        if (!members().some((member) => member.key === selectedKey)) selectedKey = COORDINATOR;
+        const target = view.workers.find((worker) => worker.id === approvingKey);
+        if (approving !== undefined && target?.parked[0]?.taskId !== approving) { approving = undefined; approvingKey = undefined; commandScroll = 0; }
+        if (confirming && !view.workers.find((worker) => worker.id === confirming)?.active) confirming = undefined;
+        loadTranscript();
+        tui.requestRender();
+      }).catch((error) => {
+        if (closed) return;
+        note = `Reload failed: ${error instanceof Error ? error.message : String(error)}`;
+        tui.requestRender();
+      }).finally(() => {
+        reloading = false;
+        if (reloadAgain && !closed) { reloadAgain = false; reload(); }
+      });
+    };
+    const unsubscribe = source.subscribe(reload);
+    // A transcript changes without a commit, so it also refreshes on this timer.
+    const timer = setInterval(() => { if (!closed && transcriptWanted() && selected().worker?.active && approving === undefined) loadTranscript(); }, TRANSCRIPT_REFRESH_MS);
+    const act = (label: string, run: () => Promise<string | void>) => {
+      note = `${label}...`;
+      void run().then((result) => { note = result ? `${label}: ${result}` : label; }, (error) => { note = `${label} failed: ${error instanceof Error ? error.message : String(error)}`; }).finally(() => { reload(); tui.requestRender(); });
+    };
+
+    const section = (title: string, active: boolean) => fg(active ? "accent" : "muted", `${active ? "▸" : " "} ${title}`);
+
+    const overviewBlock = (groupCap: number, inner: number): string[] => {
+      const overview = view.overview;
+      if (!overview) return [];
+      const done = overview.groups.reduce((sum, group) => sum + group.done, 0), total = overview.groups.reduce((sum, group) => sum + group.total, 0);
+      const out = [fg("accent", `  Overview · ${done} of ${total} tasks done`), "  " + flat(overview.goal)];
+      if (overview.subtitle) out.push("  " + fg("dim", flat(overview.subtitle)));
+      const titleWidth = Math.max(8, Math.min(28, Math.floor(inner / 3)));
+      for (const group of overview.groups.slice(0, groupCap)) {
+        const complete = group.total > 0 && group.done === group.total;
+        const filled = group.total ? Math.round((group.done / group.total) * BAR_WIDTH) : 0;
+        const bar = fg(complete ? "success" : "accent", "█".repeat(filled)) + fg("dim", "░".repeat(BAR_WIDTH - filled));
+        const who = (group.assignees ?? []).map((name) => {
+          const worker = view.workers.find((item) => item.name.toLowerCase() === name.toLowerCase());
+          return worker ? `${flat(name)} ${workerState(worker) === "approval" ? "awaiting approval" : workerState(worker)}` : flat(name);
+        }).join(", ");
+        out.push(`  ${fg(complete ? "success" : "warning", complete ? "✓" : "●")} ${clip(flat(group.title), titleWidth)} ${bar} ${group.done}/${group.total}${who ? ` ${fg("dim", who)}` : ""}`);
+      }
+      if (overview.groups.length > groupCap) out.push(fg("dim", `    +${overview.groups.length - groupCap} more groups`));
+      return out;
+    };
+    /** Lines `overviewBlock` gives for `groupCap` groups. */
+    const overviewSize = (groupCap: number) => view.overview ? 2 + (view.overview.subtitle ? 1 : 0) + Math.min(groupCap, view.overview.groups.length) + (view.overview.groups.length > groupCap ? 1 : 0) : 0;
+
+    /** A card is three lines: the bee's two rows beside the name and status, then what the member last did. */
+    const cardOf = (member: Member, active: boolean): string[] => {
+      const sprite = renderMemberBee({ hueIndex: member.hue, state: member.state, isCoordinator: member.coordinator }, mode);
+      const [mark, label, color] = STATE_LABEL[member.state];
+      const chosen = member.key === selectedKey;
+      const name = `${chosen ? "▸" : " "}${member.coordinator ? "♛ " : ""}${flat(member.name)}`;
+      const post = lastPostOf(view, member);
+      const detail = member.worker?.lastError && member.state === "failed" ? fg("error", flat(member.worker.lastError)) : fg("dim", post?.timestamp ? `posted ${formatRelativeAge(post.timestamp)}` : post ? `posted #${post.seq}` : "no posts yet");
+      const textWidth = CARD_WIDTH - 7;
       return [
-        `${name(current)} · ${replaceControlCharacters(current.status)} · ${replaceControlCharacters(current.model)}${current.branch ? ` · ${replaceControlCharacters(current.branch)}` : ""}`,
-        ...(current.lastError ? [theme.fg("warning", `last error: ${replaceControlCharacters(current.lastError)}`)] : []),
-        "",
-        ...(rows.length ? rows.flatMap((message) => boardLines(message, width)) : [theme.fg("dim", onlySelected ? "No board posts by or for this worker." : "The board is empty.")]),
-      ].flatMap((line) => wrapTextWithAnsi(line, width));
-    },
-  });
+        `${sprite[0]} ${active && chosen ? fg("accent", clip(name, textWidth)) : clip(name, textWidth)}`,
+        `${sprite[1]} ${fg(color, clip(`${mark} ${label}`, textWidth))}`,
+        detail,
+      ];
+    };
+    const cardRows = (inner: number) => {
+      cardsPerRow = Math.max(1, Math.floor((inner + CARD_GAP) / (CARD_WIDTH + CARD_GAP)));
+      return Math.ceil(members().length / cardsPerRow);
+    };
+    const rosterBlock = (rows: number, inner: number): string[] => {
+      const all = members();
+      const total = cardRows(inner);
+      const selectedRow = Math.floor(Math.max(0, all.findIndex((member) => member.key === selectedKey)) / cardsPerRow);
+      const visible = Math.max(1, Math.min(rows, total));
+      rosterScroll = Math.max(0, Math.min(rosterScroll, total - visible));
+      if (selectedRow < rosterScroll) rosterScroll = selectedRow;
+      if (selectedRow >= rosterScroll + visible) rosterScroll = selectedRow - visible + 1;
+      const waiting = all.filter((member) => member.state === "waiting").length;
+      const models = [...new Set(all.flatMap((member) => member.model ? [flat(member.model)] : []))];
+      const out = [section(`Roster · ${all.length} members, ${waiting} waiting${models.length ? ` · ${models.join(", ")}` : ""}`, focus === "roster")];
+      for (let row = rosterScroll; row < rosterScroll + visible; row++) {
+        const cards = all.slice(row * cardsPerRow, (row + 1) * cardsPerRow).map((member) => cardOf(member, focus === "roster"));
+        for (let line = 0; line < 3; line++) out.push(cards.map((card) => clip(card[line]!, CARD_WIDTH)).join(" ".repeat(CARD_GAP)));
+      }
+      return out;
+    };
+
+    const postsBlock = (height: number): string[] => {
+      const list = posts(), at = postIndex(list);
+      postsRoom = Math.max(1, height - 1);
+      if (at >= 0) {
+        if (at < postsScroll) postsScroll = at;
+        if (at >= postsScroll + postsRoom) postsScroll = at - postsRoom + 1;
+      }
+      postsScroll = Math.max(0, Math.min(postsScroll, Math.max(0, list.length - postsRoom)));
+      const label = filter ? `Posts · ${list.length} of ${view.messages.length} · by or for ${flat(filter)}` : `Posts · ${list.length} total`;
+      const out = [section(label, focus === "posts")];
+      for (let index = postsScroll; index < Math.min(list.length, postsScroll + postsRoom); index++) {
+        const message = list[index]!;
+        const line = `${index === at ? ">" : " "} #${message.seq} ${message.timestamp ? formatClock(message.timestamp) : "--:--"} ${flat(message.workerId)} ${flat(message.text)}`;
+        out.push(index === at && focus === "posts" ? fg("accent", line) : line);
+      }
+      if (!list.length) out.push(fg("dim", "  No posts."));
+      return out;
+    };
+
+    const messageBlock = (height: number, inner: number): string[] => {
+      messageRoom = Math.max(1, height - 1);
+      let title: string, content: string[];
+      if (transcriptOn) {
+        const member = selected();
+        title = `Transcript · ${flat(member.name)}`;
+        content = member.coordinator ? [fg("dim", "The coordinator is this session; its transcript is the conversation itself.")]
+          : transcript && transcriptOf === member.key ? transcript.flatMap((line) => linesOf(line).flatMap((part) => wrap(highlight(part, fg), inner - 2))) : [fg("dim", "Loading...")];
+      } else {
+        const list = posts(), message = list[postIndex(list)];
+        title = message ? `Message · #${message.seq} ${flat(message.workerId)} · ${message.timestamp ? formatClock(message.timestamp, true) : "--:--:--"}` : "Message";
+        content = message ? linesOf(message.text).flatMap((part) => wrap(highlight(part, fg), inner - 2)) : [fg("dim", "No post selected.")];
+      }
+      const last = Math.max(0, content.length - messageRoom);
+      if (transcriptOn && messageTail) messageScroll = last;
+      messageScroll = Math.max(0, Math.min(messageScroll, last));
+      if (transcriptOn && messageScroll >= last) messageTail = true;
+      return [section(title, focus === "message"), ...Array.from({ length: messageRoom }, (_, index) => content[messageScroll + index] === undefined ? "" : "  " + content[messageScroll + index])];
+    };
+
+    /** The whole command of a parked call, wrapped and never cut: what y allows is every line of it. */
+    const commandBlock = (height: number, inner: number, worker: PaneWorker): string[] => {
+      const call = worker.parked[0]!;
+      const shown = linesOf(call.command).flatMap((line) => wrap(line, inner - 2));
+      commandRoom = Math.max(1, height - 1);
+      commandScroll = Math.max(0, Math.min(commandScroll, shown.length - commandRoom));
+      seenEnd ||= commandScroll + commandRoom >= shown.length;
+      return [fg("warning", `▸ Command swarm:${call.taskId} · ${flat(worker.name)} · lines ${commandScroll + 1}-${Math.min(shown.length, commandScroll + commandRoom)} of ${shown.length}`), ...Array.from({ length: commandRoom }, (_, index) => shown[commandScroll + index] === undefined ? "" : "  " + shown[commandScroll + index])];
+    };
+
+    const pad = (lines: string[], height: number) => [...lines.slice(0, height), ...Array.from({ length: Math.max(0, height - lines.length) }, () => "")];
+
+    return {
+      render(width: number): string[] {
+        const inner = Math.max(1, width - 4);
+        const border = (text: string) => fg("borderAccent", text);
+        const row = (text: string) => `${border("│")} ${clip(text, inner)} ${border("│")}`;
+        const rule = () => border(`├${"─".repeat(inner + 2)}┤`);
+        const height = Math.max(16, Math.floor(tui.terminal.rows * 0.96) - 2);
+        const all = members(), current = selected(), target = approvalTarget(), next = target?.parked[0];
+        const asking = next !== undefined && target !== undefined && approving === next.taskId && approvingKey === target.id;
+        const waiting = view.workers.reduce((count, worker) => count + worker.parked.length, 0);
+
+        const list = posts(), at = postIndex(list), post = list[at];
+        const bee = renderHeaderBee(mode, all.every((member) => member.state === "waiting" || member.state === "stopped"));
+        const heading = `Swarm board${view.title ? ` "${flat(view.title)}"` : ""} · ${view.messages.length} posts · follow: ${follow ? "on" : "off"}`;
+        const text = [fg("accent", heading), waiting ? fg("warning", `${waiting} awaiting approval`) : fg("dim", `coordinator ${all[0]!.state}${view.coordinatorModel ? ` · ${flat(view.coordinatorModel)}` : ""}`), "", ""];
+        const top = [border(`╭${"─".repeat(inner + 2)}╮`), ...bee.map((line, index) => row(`${line}  ${text[index] ?? ""}`)), rule()];
+
+        const hint = asking ? fg("warning", `Allow swarm:${next.taskId}? The whole command is above: ${keys(keybindings, "tui.select.pageDown")} to its end, then y allows · any other key goes back`)
+          : confirming && confirming === current.key ? fg("warning", `Stop worker ${flat(current.name)}? y/n`)
+          : fg("dim", ["tab switch pane", focus === "roster" ? "enter filter posts" : hidden ? "enter show message" : "enter hide message", "space expand", "p filter", "f follow", "z zoom", transcriptOn ? "t message" : "t transcript", next && source.decide ? "a/d allow/deny" : "", current.worker?.active ? "x stop" : "", `${keys(keybindings, "tui.select.cancel")} ${zoom ? "back" : "close"}`].filter(Boolean).join(" · "));
+        const bottom = [rule()];
+        if (note) bottom.push(row(fg("dim", flat(note))));
+        if (next && source.decide) bottom.push(row(fg("warning", `swarm:${next.taskId} waits: ${flat(next.command)}`)));
+        bottom.push(row(fg("dim", post ? `Post ${at + 1}/${list.length} (seq #${post.seq} by ${flat(post.workerId)}${post.timestamp ? ` at ${formatClock(post.timestamp, true)}, ${formatRelativeAge(post.timestamp)}` : ""})` : "No posts")));
+        bottom.push(...wrapTextWithAnsi(hint, inner).map(row), border(`╰${"─".repeat(inner + 2)}╯`));
+
+        const room = Math.max(4, height - top.length - bottom.length);
+        let middle: string[];
+        if (asking) middle = commandBlock(room, inner, target);
+        else if (zoom) {
+          middle = focus === "roster" ? pad(rosterBlock(Math.max(1, Math.floor((room - 1) / 3)), inner), room)
+            : focus === "posts" || hidden ? postsBlock(room) : messageBlock(room, inner);
+        } else {
+          // The overview and the roster take what the posts and the message can spare.
+          const budget = room - FLEX_MIN;
+          let groups = view.overview?.groups.length ?? 0, cards = Math.min(cardRows(inner), 3);
+          const used = () => overviewSize(groups) + (view.overview ? 1 : 0) + 1 + cards * 3 + 1;
+          while (used() > budget) { if (groups > 2) groups--; else if (cards > 1) cards--; else if (groups > 0) groups--; else break; }
+          const upper = [...overviewBlock(groups, inner), ...(view.overview ? [DIVIDER] : []), ...rosterBlock(cards, inner), DIVIDER];
+          const rest = Math.max(4, room - upper.length);
+          const postsHeight = expanded ? 3 : Math.max(3, Math.min(rest - 4, Math.floor(rest * 0.4)));
+          const lower = hidden ? postsBlock(rest) : [...postsBlock(postsHeight), DIVIDER, ...messageBlock(rest - postsHeight - 1, inner)];
+          middle = pad([...upper, ...lower], room);
+        }
+        return [...top, ...middle.map((line) => line === DIVIDER ? rule() : row(line)), ...bottom];
+      },
+      handleInput(data: string): void {
+        const current = selected(), target = approvalTarget();
+        if (approving !== undefined) {
+          const taskId = approving, live = target?.id === approvingKey && target?.parked[0]?.taskId === taskId && !!source.decide, yes = matchesKey(data, "y") && live;
+          if (keybindings.matches(data, "tui.select.pageUp")) commandScroll = Math.max(0, commandScroll - commandRoom);
+          else if (keybindings.matches(data, "tui.select.pageDown")) commandScroll += commandRoom;
+          else if (yes && !seenEnd) note = "Read the command to its end before allowing it.";
+          else {
+            approving = undefined; approvingKey = undefined; commandScroll = 0;
+            if (yes) act(`Allowed swarm:${taskId}`, () => source.decide!(taskId, true));
+          }
+          tui.requestRender();
+          return;
+        }
+        if (confirming) {
+          const id = confirming;
+          confirming = undefined;
+          if (matchesKey(data, "y") && id === current.key && current.worker?.active) act(`Stopping ${flat(current.name)}`, () => source.stop(id));
+          tui.requestRender();
+          return;
+        }
+        const all = members(), at = all.findIndex((member) => member.key === selectedKey);
+        const moveMember = (index: number) => {
+          const member = all[Math.max(0, Math.min(all.length - 1, index))]!;
+          if (member.key === selectedKey) return;
+          selectedKey = member.key;
+          if (transcriptOn) { transcript = undefined; transcriptOf = undefined; messageTail = true; messageScroll = 0; loadTranscript(); }
+        };
+        const sideways = matchesKey(data, "left") || matchesKey(data, "right");
+        const up = keybindings.matches(data, "tui.select.up"), down = keybindings.matches(data, "tui.select.down");
+        const pageUp = keybindings.matches(data, "tui.select.pageUp"), pageDown = keybindings.matches(data, "tui.select.pageDown");
+        if (keybindings.matches(data, "tui.select.cancel")) {
+          if (zoom) zoom = false; else { done(); return; }
+        } else if (matchesKey(data, "tab")) {
+          const order: Focus[] = hidden ? ["roster", "posts"] : ["roster", "posts", "message"];
+          focus = order[(order.indexOf(focus) + 1) % order.length]!;
+        } else if (up || down || pageUp || pageDown || sideways) {
+          const sign = up || pageUp || matchesKey(data, "left") ? -1 : 1, paged = pageUp || pageDown;
+          if (focus === "roster") moveMember(at + sign * (sideways ? 1 : paged ? cardsPerRow * 2 : cardsPerRow));
+          else if (sideways) return;
+          else if (focus === "posts") selectPost(postIndex(posts()) + sign * (paged ? Math.max(1, postsRoom - 1) : 1));
+          else { messageTail = false; messageScroll = Math.max(0, messageScroll + sign * (paged ? Math.max(1, messageRoom - 1) : 1)); }
+        } else if (matchesKey(data, "enter")) {
+          if (focus === "roster") { const name = current.name.toLowerCase(); filter = filter === name ? undefined : name; follow = true; selectedSeq = undefined; messageScroll = 0; postsScroll = 0; }
+          else { hidden = !hidden; if (hidden && focus === "message") focus = "posts"; }
+        } else if (matchesKey(data, "space")) { hidden = false; expanded = !expanded; }
+        else if (matchesKey(data, "p")) {
+          const authors = [...new Set(view.messages.map((message) => message.workerId.toLowerCase()))];
+          const index = filter === undefined ? -1 : authors.indexOf(filter);
+          filter = index + 1 < authors.length ? authors[index + 1] : undefined;
+          follow = true; selectedSeq = undefined; messageScroll = 0; postsScroll = 0;
+        } else if (matchesKey(data, "f")) { follow = !follow; selectedSeq = follow ? undefined : posts()[postIndex(posts())]?.seq; }
+        else if (matchesKey(data, "z")) zoom = !zoom;
+        else if (matchesKey(data, "t")) {
+          transcriptOn = !transcriptOn;
+          if (transcriptOn) { hidden = false; focus = "message"; transcript = undefined; transcriptOf = undefined; messageTail = true; loadTranscript(); } else { messageScroll = 0; messageTail = false; }
+        } else if ((matchesKey(data, "a") || matchesKey(data, "d")) && target?.parked.length && source.decide) {
+          const taskId = target.parked[0]!.taskId;
+          if (matchesKey(data, "a")) { approving = taskId; approvingKey = target.id; seenEnd = false; commandScroll = 0; }
+          else act(`Denied swarm:${taskId}`, () => source.decide!(taskId, false));
+        } else if (matchesKey(data, "x") && current.worker?.active) confirming = current.key;
+        else return;
+        tui.requestRender();
+      },
+      invalidate() {},
+      dispose() { closed = true; clearInterval(timer); unsubscribe(); },
+    };
+  }, { overlay: true, overlayOptions: { anchor: "center", width: "96%", minWidth: 60, maxHeight: "96%", margin: 1 } });
 }

@@ -195,3 +195,53 @@ export function overview(workers: readonly { name: string; id: string; status: W
   });
   return [`Overview · ${workers.length} workers · ${counts.map(([name, count]) => `${count} ${name === "approval" ? "awaiting approval" : name}`).join(" · ")}`, ...rows];
 }
+
+/** One line of the overview: `done` of `total` tasks in a group, and the workers on it. */
+export type SwarmTaskGroup = { id: string; title: string; done: number; total: number; assignees?: string[] };
+/** The coordinator's plan as the board shows it: the goal, and the task groups with their progress. */
+export type SwarmOverview = { goal: string; subtitle?: string; groups: SwarmTaskGroup[] };
+const MAX_GROUPS = 12;
+const clean = (value: unknown, name: string) => {
+  if (typeof value !== "string") throw new Error(`${name} must be text`);
+  const text = replaceControlCharacters(value).trim();
+  if (!text) throw new Error(`${name} must not be empty`);
+  return text;
+};
+/** The overview a coordinator gave, validated and with control characters removed; throws on anything malformed. */
+export function normalizeOverview(input: { goal?: unknown; subtitle?: unknown; groups?: unknown }): SwarmOverview {
+  const goal = clean(input.goal, "goal");
+  const subtitle = input.subtitle === undefined || input.subtitle === null ? undefined : replaceControlCharacters(String(input.subtitle)).trim() || undefined;
+  const raw = input.groups ?? [];
+  if (!Array.isArray(raw) || raw.length > MAX_GROUPS) throw new Error(`groups holds 0 to ${MAX_GROUPS} entries`);
+  const ids = new Set<string>();
+  const groups = raw.map((item: Record<string, unknown>, index): SwarmTaskGroup => {
+    const id = clean(item?.id, `groups[${index}].id`), title = clean(item?.title, `groups[${index}].title`);
+    if (ids.has(id)) throw new Error(`Duplicate group id ${id}`);
+    ids.add(id);
+    const { done, total } = item;
+    if (!Number.isInteger(total) || (total as number) < 0) throw new Error(`groups[${index}].total must be an integer of 0 or more`);
+    if (!Number.isInteger(done) || (done as number) < 0 || (done as number) > (total as number)) throw new Error(`groups[${index}].done must be an integer from 0 to total`);
+    const assignees = item.assignees === undefined ? [] : item.assignees;
+    if (!Array.isArray(assignees)) throw new Error(`groups[${index}].assignees must be a list`);
+    const names = [...new Set(assignees.map((name) => replaceControlCharacters(String(name)).trim()).filter(Boolean))];
+    return { id, title, done: done as number, total: total as number, ...(names.length ? { assignees: names } : {}) };
+  });
+  return { goal, ...(subtitle ? { subtitle } : {}), groups };
+}
+
+/** `just now`, `2m ago`, `1h ago`, `2d ago`; an unreadable time or one in the future reads `just now`. */
+export function formatRelativeAge(iso: string, nowMs = Date.now()): string {
+  const then = Date.parse(iso);
+  const seconds = Number.isFinite(then) ? Math.max(0, Math.floor((nowMs - then) / 1000)) : 0;
+  if (seconds < 60) return "just now";
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ago`;
+  return `${Math.floor(seconds / 86400)}d ago`;
+}
+/** `HH:MM` or `HH:MM:SS` in local time; `--:--` for an unreadable time. */
+export function formatClock(iso: string, withSeconds = false): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return withSeconds ? "--:--:--" : "--:--";
+  const two = (value: number) => String(value).padStart(2, "0");
+  return `${two(date.getHours())}:${two(date.getMinutes())}${withSeconds ? `:${two(date.getSeconds())}` : ""}`;
+}
