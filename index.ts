@@ -853,7 +853,11 @@ export default function (pi: ExtensionAPI) {
     ref.dismissedSeq = ref.state?.sequence ?? 0;
     if (ctx.hasUI) syncWidget(ref, ctx.ui);
   } });
-  pi.registerCommand("swarm", { description: "/swarm <goal> runs the goal as a swarm; /swarm status or /swarm board inspects workers", handler: async (args, ctx) => {
+  pi.registerCommand("swarm", { description: "/swarm <goal> runs the goal as a swarm; /swarm status or /swarm board inspects workers", getArgumentCompletions: (prefix) => {
+    const values = ["status", "board"];
+    const hits = values.filter((value) => value.startsWith(prefix));
+    return hits.length ? [...hits, ...values.filter((value) => !value.startsWith(prefix))].map((value) => ({ value, label: value })) : null;
+  }, handler: async (args, ctx) => {
     const input = args.trim();
     // Looking opens nothing: with no runtime there is no swarm to show.
     if ((!input || input === "status" || input === "board") && !(await hasDurableRuntime(ctx, "pi-swarm"))) { ctx.ui.notify(input === "board" ? "Board is empty." : "No swarm workers.", "info"); return; }
