@@ -1,7 +1,7 @@
 import { replaceControlCharacters } from "@earendil-works/pi-tui";
 import { JUDGMENT, NO_WEAKENING } from "@minhtri2710/pi-durable-shared/worker-prompts";
 /** `requestId`: set by a post that must land once, such as a worker's brief; a retry finds the first instead of posting again. */
-export type BoardMessage = { seq: number; id: string; workerId: string; channel: string; text: string; mentions: string[]; timestamp: string; requestId?: string };
+export type BoardMessage = { seq: number; id: string; workerId: string; text: string; mentions: string[]; timestamp: string; requestId?: string };
 /** `lastError`: why the worker's last run failed, concise; it stays until the worker is given new work. */
 type WorkerSubmission = { submissionId: number; status: "working" | "waiting" | "stopped" | "failed"; lastError?: string };
 export function setWorkerSubmission(worker: WorkerSubmission, submissionId: number) {
@@ -36,14 +36,18 @@ export function describeFailure(reason: string, detail?: unknown): string {
   const label = QUOTA.test(text) ? "quota or rate limit" : AUTH.test(text) ? "auth" : "failed";
   return oneLine(`${label}: ${text}`);
 }
-/** `channels`: what a member sees besides `main`, which everyone sees; absent: every channel. `mentionsOf`: only posts naming that member or @all. */
-type BoardView = { channels?: readonly string[]; mentionsOf?: string };
-const CHANNEL_MAIN = "main";
-export const canSee = (channels: readonly string[] | undefined, channel: string) => !channels || channel === CHANNEL_MAIN || channels.includes(channel);
-export const mentions = (message: Pick<BoardMessage, "mentions">, name: string) => message.mentions.includes("all") || message.mentions.includes(name.toLowerCase());
-/** Rows after `since` on `channel` (any when omitted), leaving out those `author` posted, as `view` allows. */
-export function selectMessages(messages: readonly BoardMessage[], channel?: string, since = 0, author?: string, view: BoardView = {}): BoardMessage[] {
-  return messages.filter((row) => row.seq > since && (!channel || row.channel === channel) && (!author || row.workerId.toLowerCase() !== author.toLowerCase()) && canSee(view.channels, row.channel) && (!view.mentionsOf || mentions(row, view.mentionsOf)));
+/** `mentionsOf`: only posts naming that member, its @group or @all. */
+type BoardView = { mentionsOf?: string };
+/** The group of a batch worker `<base>-<k>`: `<base>`, which `@<base>` wakes for every `<base>-k`; undefined for any other name. */
+export const groupOf = (name: string): string | undefined => /^(.+)-\d+$/.exec(name.toLowerCase())?.[1];
+/** Whether a post wakes `name`: it names the member, the member's @group or @all. */
+export const mentions = (message: Pick<BoardMessage, "mentions">, name: string) => {
+  const group = groupOf(name);
+  return message.mentions.includes("all") || message.mentions.includes(name.toLowerCase()) || (group !== undefined && message.mentions.includes(group));
+};
+/** Rows after `since`, leaving out those `author` posted, as `view` allows. */
+export function selectMessages(messages: readonly BoardMessage[], since = 0, author?: string, view: BoardView = {}): BoardMessage[] {
+  return messages.filter((row) => row.seq > since && (!author || row.workerId.toLowerCase() !== author.toLowerCase()) && (!view.mentionsOf || mentions(row, view.mentionsOf)));
 }
 export function mentionsIn(text: string): string[] {
   // Only an @ that starts a word, so `foo@scout.com` names no one.
@@ -81,7 +85,7 @@ export function coordinatorDigest(entries: readonly { type?: string; message?: {
   return kept.join("\n\n");
 }
 
-type StallInput = { workers: readonly { name: string; status: WorkerSubmission["status"]; joined?: number; lastPostSeq?: number; channels?: readonly string[] }[]; messages: readonly BoardMessage[]; sequence: number; coordinatorLastReadSeq: number; coordinatorSeen: readonly number[]; coordinatorBusy: boolean; waiting: ReadonlySet<string> };
+type StallInput = { workers: readonly { name: string; status: WorkerSubmission["status"]; joined?: number; lastPostSeq?: number }[]; messages: readonly BoardMessage[]; sequence: number; coordinatorLastReadSeq: number; coordinatorSeen: readonly number[]; coordinatorBusy: boolean; waiting: ReadonlySet<string> };
 /** `escalate`: the coordinator's note for when the member a ping names was reminded once and still has not answered. */
 export type Stall = { target: string; sig: string; text: string; escalate?: string };
 /**
@@ -102,7 +106,7 @@ export function evaluateStall(input: StallInput): Stall | "dormant" | undefined 
   const unread = input.messages.filter((message) => message.seq > input.coordinatorLastReadSeq && !seen.has(message.seq) && message.workerId !== "coordinator" && message.workerId !== "monitor");
   if (unread.length) return { target: "coordinator", sig: `unread:${unread.at(-1)!.seq}`, text: `@coordinator [stall] unread board posts: ${unread.length > MAX_STALL_SEQS ? `${unread.length} posts, the newest #${unread.slice(-MAX_STALL_SEQS).map((message) => message.seq).join(", #")}` : `#${unread.map((message) => message.seq).join(", #")}`}.` };
   const pings = live.flatMap((worker) => {
-    const ping = input.messages.findLast((message) => message.seq > (worker.lastPostSeq ?? worker.joined ?? 0) && message.workerId !== "monitor" && message.workerId.toLowerCase() !== worker.name.toLowerCase() && canSee(worker.channels, message.channel) && mentions(message, worker.name));
+    const ping = input.messages.findLast((message) => message.seq > (worker.lastPostSeq ?? worker.joined ?? 0) && message.workerId !== "monitor" && message.workerId.toLowerCase() !== worker.name.toLowerCase() && mentions(message, worker.name));
     return ping ? [{ worker, ping }] : [];
   });
   // A failed worker (out of quota, say) cannot answer, and a steer to it would only repeat the failure: the coordinator
@@ -148,14 +152,10 @@ export const PEER_PREFIX = `${HEADER}peer `;
  */
 // Every body line is indented, so no post can start a line with a header of its own and pass as another author's post.
 /** One board row as the pane and /swarm board show it. */
-export const boardRow = (message: Pick<BoardMessage, "seq" | "channel" | "workerId" | "text">) => `#${message.seq} @${message.channel} ${message.workerId}: ${message.text}`;
-/** A channel name is not empty and has no control characters. */
-export function checkChannel(channel: string) {
-  if (!channel.trim() || channel !== replaceControlCharacters(channel)) throw new Error("A channel name is not empty and has no control characters");
-}
-export const boardLine = (message: Pick<BoardMessage, "seq" | "channel" | "workerId" | "text">) => `${message.workerId === "coordinator" ? HEADER : PEER_PREFIX}#${message.seq} @${message.channel} from ${message.workerId}]\n${message.text.split("\n").map((line) => `  ${line}`).join("\n")}`;
+export const boardRow = (message: Pick<BoardMessage, "seq" | "workerId" | "text">) => `#${message.seq} ${message.workerId}: ${message.text}`;
+export const boardLine = (message: Pick<BoardMessage, "seq" | "workerId" | "text">) => `${message.workerId === "coordinator" ? HEADER : PEER_PREFIX}#${message.seq} from ${message.workerId}]\n${message.text.split("\n").map((line) => `  ${line}`).join("\n")}`;
 /** One input of several posts: peer posts first (each side in board order), so the input starts with PEER_PREFIX whenever it holds a peer post and peer text never rides under a coordinator header. */
-export const boardBatch = (messages: readonly Pick<BoardMessage, "seq" | "channel" | "workerId" | "text">[]) => [...messages.filter((m) => m.workerId !== "coordinator"), ...messages.filter((m) => m.workerId === "coordinator")].map(boardLine).join("\n\n");
+export const boardBatch = (messages: readonly Pick<BoardMessage, "seq" | "workerId" | "text">[]) => [...messages.filter((m) => m.workerId !== "coordinator"), ...messages.filter((m) => m.workerId === "coordinator")].map(boardLine).join("\n\n");
 
 /** The instructions of a worker: its brief once, and the rules that keep peers from answering each other without end. */
 export function workerInstructions(name: string, brief: string, branch?: string, context?: string, rules?: string) {

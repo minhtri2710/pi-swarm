@@ -261,7 +261,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
       } else {
         const list = posts(), message = list[postIndex(list)];
         title = message ? `Message · #${message.seq} ${flat(message.workerId)} · ${message.timestamp ? formatClock(message.timestamp, true) : "--:--:--"}` : "Message";
-        content = message ? linesOf(message.text).flatMap((part) => wrap(highlight(part, fg), inner - 2)) : [fg("dim", "No post selected.")];
+        content = message ? [...(message.mentions.length ? [fg("dim", `→ ${message.mentions.map((name) => `@${flat(name)}`).join(" ")}`)] : []), ...linesOf(message.text).flatMap((part) => wrap(highlight(part, fg), inner - 2))] : [fg("dim", "No post selected.")];
       }
       const last = Math.max(0, content.length - messageRoom);
       if (transcriptOn && messageTail) messageScroll = last;
