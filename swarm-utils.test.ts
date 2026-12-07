@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type StallHistory, formatClock, formatRelativeAge, normalizeOverview } from "./swarm-utils.ts";
+import { checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type StallHistory, formatClock, formatElapsed, formatRelativeAge, normalizeOverview, widgetLines } from "./swarm-utils.ts";
 
 const rows = [
   { seq: 1, id: "a", workerId: "lead", text: "hello", mentions: ["worker"], timestamp: "now" },
@@ -24,8 +24,10 @@ test("coordinator and all cannot name a worker, in any case", () => {
 test("a late submission watcher cannot mark a newer worker task as waiting", () => {
   const worker = { submissionId: 1, status: "working" as const };
   setWorkerSubmission(worker, 2);
+  const startedAt = (worker as { startedAt?: string }).startedAt;
+  assert.ok(startedAt && !Number.isNaN(Date.parse(startedAt)), "a new turn records when it began");
   settleWorkerSubmission(worker, 1);
-  assert.deepEqual(worker, { submissionId: 2, status: "working" });
+  assert.deepEqual(worker, { submissionId: 2, status: "working", startedAt });
   settleWorkerSubmission(worker, 2);
   assert.equal(worker.status, "waiting");
   setWorkerSubmission(worker, 3);
@@ -255,4 +257,41 @@ test("a clock reads local HH:MM, with seconds on request", () => {
   assert.equal(formatClock(date.toISOString()), "09:05");
   assert.equal(formatClock(date.toISOString(), true), "09:05:07");
   assert.equal(formatClock("nope"), "--:--");
+});
+
+test("formatElapsed gives seconds, minutes with seconds, then hours with minutes", () => {
+  assert.deepEqual([0, 45_999, 192_000, 3_900_000, -5].map(formatElapsed), ["0s", "45s", "3m12s", "1h05m", "0s"]);
+});
+
+test("the widget shows the swarm with its latest post, then live workers by state with their latest post", () => {
+  const post = (seq: number, workerId: string, text: string) => ({ seq, id: String(seq), workerId, text, mentions: [], timestamp: "now" });
+  const messages = [post(1, "api", "starting"), post(2, "ui", "done:\n  forms"), post(3, "verifier", "@api fix tests")];
+  const workers = [
+    { name: "ui", id: "u", status: "waiting" as const },
+    { name: "api", id: "a", status: "working" as const },
+    { name: "db", id: "d", status: "working" as const },
+    { name: "verifier", id: "v", status: "failed" as const, lastError: "quota" },
+    { name: "old", id: "o", status: "stopped" as const },
+  ];
+  assert.deepEqual(widgetLines({ title: "Perf", workers, messages }, new Set(["d"])), [
+    "● Swarm(Perf) · verifier: @api fix tests · 3 posts · alt+s board · alt+x dismiss",
+    "  ● api · working · #1: starting",
+    "  ! db · awaiting approval",
+    "  ○ ui · waiting · #2: done: forms",
+    "  ✗ verifier · failed · quota",
+  ]);
+  assert.deepEqual(widgetLines({ workers: [workers[4]], messages }), [], "no live worker, no widget");
+  const now = Date.parse("2026-01-01T01:00:00.000Z");
+  const timed = widgetLines({ workers: [{ ...workers[1], startedAt: "2026-01-01T00:56:48.000Z" }, { ...workers[2], startedAt: "2026-01-01T00:00:00.000Z" }, { ...workers[0], startedAt: "2026-01-01T00:56:48.000Z" }], messages }, new Set(["d"]), now);
+  assert.equal(timed[1], "  ● api · working · 3m12s · #1: starting", "a working row shows its turn time");
+  assert.equal(timed[2], "  ! db · awaiting approval", "an approval row shows no time");
+  assert.ok(!timed.some((line) => line.includes("ui · waiting") && /\d+m\d+s/.test(line)), "only a working row shows time");
+  const seen: [string, string][] = [];
+  widgetLines({ workers: [...workers.slice(0, 4), ...Array.from({ length: 4 }, (_, i) => ({ name: `x${i}`, id: `x${i}`, status: "waiting" as const }))], messages }, new Set(["d"]), now, (kind, text) => { seen.push([kind, text]); return text; });
+  assert.deepEqual([...new Set(seen.map(([kind]) => kind))].sort(), ["approval", "detail", "failed", "header", "more", "waiting", "working"]);
+  assert.ok(seen.every(([kind, text]) => kind === "detail" ? text.startsWith(" · ") : true), "detail is its own segment");
+  const many = Array.from({ length: 8 }, (_, i) => ({ name: `w${i}`, id: `w${i}`, status: "waiting" as const }));
+  const lines = widgetLines({ workers: many, messages: [] });
+  assert.equal(lines.length, 7);
+  assert.equal(lines.at(-1), "  … 3 more");
 });

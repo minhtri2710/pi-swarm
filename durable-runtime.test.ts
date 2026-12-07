@@ -78,7 +78,7 @@ test("add installs pi-guards' extensions in the worker's harness, also when pi-g
   const { PEER_PREFIX } = await import("./swarm-utils.ts");
   const key = Symbol.for("pi-guards.host");
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "medium", modelRegistry: { getAll: () => [], getProvider: () => undefined, find: () => undefined, hasConfiguredAuth: () => false } };
   const add = (params: object) => tools.swarm.execute("id", { action: "add", name: "w", brief: "b", ...params }, undefined, undefined, ctx);
   delete (globalThis as any)[key];
@@ -101,7 +101,7 @@ test("a reload that loads index.ts again keeps the session's board: the new copy
   const [older, newer] = await loadTwice<typeof import("./index.ts")>(new URL("./index.ts", import.meta.url).href);
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} } };
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-  older.default({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  older.default({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   try {
     await tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
     assert.equal(newer.refFor(ctx), older.refFor(ctx), "one ref per session across module copies");
@@ -116,7 +116,7 @@ test("after a reload a worker's post reaches the live coordinator, not the reloa
   // An instance whose pi Pi has invalidated throws on every call, as after /reload.
   const instance = () => {
     const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
-    const pi = { stale: false, registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}),
+    const pi = { stale: false, registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}),
       sendMessage: (message: { content: string }) => { if (pi.stale) throw new Error("This extension ctx is stale after session replacement or reload."); sent.push(message.content); } };
     swarm(pi as any);
     return { pi, tools, on, sent };
@@ -184,7 +184,7 @@ test("a worker added before pi-guards arrives gets its guards once they are inst
   delete (globalThis as any)[key];
   const faux = fauxProvider(), model = faux.getModel();
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
   faux.setResponses(Array.from({ length: 4 }, () => abortableHang) as never);
@@ -206,7 +206,7 @@ test("a worker is recorded with its conversation: a refused add creates none, an
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
   faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("ok")));
@@ -239,7 +239,7 @@ test("a worker whose run fails with a peer's message queued answers that message
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel();
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
   let fail!: () => void;
@@ -383,7 +383,7 @@ test("a shutdown while an open is pending closes that runtime and does not reope
   // A tool call racing the shutdown of an open runtime does not hand the closed one back to the board.
   const { default: swarm, refFor } = await import("./index.ts");
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   await tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
   const ref = refFor(ctx);
   const racing = tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
@@ -398,7 +398,7 @@ test("a session claims the shared MCP connections before connecting, so another 
   const { holdWorkerMcp, releaseWorkerMcp } = await import("@minhtri2710/pi-durable-shared/mcp-tools");
   const { default: swarm } = await import("./index.ts");
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const ctx = context(`memory-${crypto.randomUUID()}`), shared = (globalThis as any)[Symbol.for("pi-worker-mcp")];
   holdWorkerMcp("pi-teamwork:other");
   const opening = tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
@@ -416,7 +416,7 @@ test("reading models, status or a transcript creates no swarm database; only the
   const { default: swarm } = await import("./index.ts");
   const dir = await mkdtemp(join(tmpdir(), "pi-swarm-read-"));
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const ctx = { ...context(`disk-${crypto.randomUUID()}`), modelRegistry: { getAll: () => [], getProvider: () => undefined, getAvailable: async () => [{ provider: "p", id: "m", name: "M" }] } };
   ctx.sessionManager.getSessionDir = () => dir;
   const read = (params: object) => tools.swarm_read.execute("id", params, undefined, undefined, ctx);
@@ -452,7 +452,7 @@ test("stopping a worker drops its returned waits", async () => {
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel();
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
   faux.setResponses(Array.from({ length: 4 }, () => abortableHang) as never);
@@ -471,7 +471,7 @@ test("a worker's board read in one session does not show another session's board
   const { default: swarm, Swarm } = await import("./index.ts");
   const instance = () => {
     const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-    swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+    swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
     return { tools, on };
   };
   const base = { model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} } };
@@ -496,7 +496,7 @@ test("on session start a stopped worker that still runs is aborted, and a wait c
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel();
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
   // The stopped worker's run lasts until aborted.
@@ -540,7 +540,7 @@ test("add with worktree gives the worker its own branch and checkout, and refuse
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
   const switched: string[] = [];
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {}, setModel: async (next: any) => { switched.push(`${next.provider}/${next.id}`); return true; }, setThinkingLevel: () => {} } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {}, setModel: async (next: any) => { switched.push(`${next.provider}/${next.id}`); return true; }, setThinkingLevel: () => {} } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const { mkdir } = await import("node:fs/promises");
   const repo = await realpath(await mkdtemp(join(tmpdir(), "pi-swarm-git-"))), plain = await realpath(await mkdtemp(join(tmpdir(), "pi-swarm-plain-")));
@@ -641,7 +641,7 @@ test("a worker's post answering the coordinator's wait is not also sent as a fol
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
   const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
   await tools.swarm.execute("id", { action: "wake", wake: "all" }, undefined, undefined, ctx);
   const runtime = await getDurableRuntime(ctx, "pi-swarm");
   const worker = await runtime.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [runtime.registry.snapshot().extension("swarm")!] } }, BACKGROUND_CONTEXT);
@@ -697,7 +697,7 @@ test("a worker post held while the coordinator ran reaches it after a quit and r
   ctx.sessionManager.getSessionId = () => id;
   const instance = () => {
     const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
-    swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
+    swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
     return { tools, on, sent };
   };
   const until = async (check: () => boolean) => { const deadline = Date.now() + 5000; while (!check() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10)); };
@@ -732,7 +732,7 @@ test("add posts the brief on the board once, hands the worker that post, and giv
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
   faux.setResponses(Array.from({ length: 3 }, () => fauxAssistantMessage("ok")));
@@ -764,7 +764,7 @@ test("a post whose follow-up fails to send stays unread and goes out on the next
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
   const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
   let failures = 1;
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { if (failures-- > 0) throw new Error("send failed"); sent.push(message.content); } } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { if (failures-- > 0) throw new Error("send failed"); sent.push(message.content); } } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry, sessionManager: { getSessionId: () => "send-fails", getSessionDir: () => "", getBranch: () => [] } };
   faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("ok")));
@@ -791,7 +791,7 @@ test("a batch add starts every worker or none, the default wake passes only ment
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
   const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry, sessionManager: { getSessionId: () => "fork-session", getSessionDir: () => "", getBranch: () => [{ type: "message", message: { role: "user", content: "the coordinator's earlier request" } }] } };
   faux.setResponses(Array.from({ length: 12 }, () => fauxAssistantMessage("ok")));
@@ -861,7 +861,7 @@ test("a reload stops the stall timer of the old module and the new instance star
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry, sessionManager: { getSessionId: () => "reload-timer", getSessionDir: () => "", getBranch: () => [] } };
   faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("ok")));
@@ -885,7 +885,7 @@ test("the stall monitor posts once for unread worker posts, wakes the coordinato
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel();
   const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} } };
   await tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
   const runtime = await getDurableRuntime(ctx, "pi-swarm"), ref = refFor(ctx);
@@ -921,7 +921,7 @@ test("telling a worker to resume changes only the stored record, not the shared 
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry, sessionManager: { ...context("x").sessionManager, getBranch: () => [] } };
   faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("ok")));
@@ -945,7 +945,7 @@ test("a flush that began while the coordinator was idle sends nothing once its t
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
   const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry, sessionManager: { ...context("x").sessionManager, getBranch: () => [] } };
   faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("ok")));
@@ -969,7 +969,7 @@ test("a reload's shutdown leaves no coordinator notifier of the closed instance 
   const { default: swarm, refFor } = await import("./index.ts");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const on: Record<string, Function> = {};
-  swarm({ registerTool: () => {}, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  swarm({ registerTool: () => {}, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), hasUI: false, ui: { setStatus: () => {} } };
   await on.agent_start({}, ctx);
   assert.equal(typeof refFor(ctx).notifyCoordinator, "function");
@@ -980,12 +980,14 @@ test("a reload's shutdown leaves no coordinator notifier of the closed instance 
 test("/swarm status and /swarm board open no runtime when the session has none", async () => {
   const { default: swarm } = await import("./index.ts");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
-  const commands: Record<string, any> = {}, on: Record<string, Function> = {}, notes: string[] = [];
-  swarm({ registerTool: () => {}, registerCommand: (name: string, command: any) => { commands[name] = command; }, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {}, sendUserMessage: () => {} } as any);
+  const commands: Record<string, any> = {}, shortcuts: Record<string, any> = {}, on: Record<string, Function> = {}, notes: string[] = [];
+  swarm({ registerTool: () => {}, registerCommand: (name: string, command: any) => { commands[name] = command; }, registerShortcut: (key: string, shortcut: any) => { shortcuts[key] = shortcut; }, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {}, sendUserMessage: () => {} } as any);
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), hasUI: false, ui: { setStatus: () => {}, notify: (text: string) => notes.push(text) } };
   await commands.swarm.handler("status", ctx);
   await commands.swarm.handler("board", ctx);
-  assert.deepEqual(notes, ["No swarm workers.", "Board is empty."]);
+  await shortcuts["alt+s"].handler(ctx);
+  assert.deepEqual(notes, ["No swarm workers.", "Board is empty.", "No swarm workers."]);
+  assert.deepEqual(Object.keys(shortcuts).sort(), ["alt+s", "alt+x"]);
   assert.equal(await hasDurableRuntime(ctx, "pi-swarm"), false, "looking started nothing");
 });
 
@@ -993,7 +995,7 @@ test("the status shows the title and notes without control characters", async ()
   const { default: swarm } = await import("./index.ts");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), hasUI: false, ui: { setStatus: () => {} }, modelRegistry: { getAll: () => [], getProvider: () => undefined } };
   try {
     const titled = await tools.swarm.execute("id", { action: "title", title: "goal\u001b[2Jdone" }, undefined, undefined, ctx);
@@ -1007,7 +1009,7 @@ test("overview replaces the swarm's overview, is stored in the board doc, and a 
   const { default: swarm, snapshot } = await import("./index.ts");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), hasUI: false, ui: { setStatus: () => {} }, modelRegistry: { getAll: () => [], getProvider: () => undefined } };
   try {
     const first = await tools.swarm.execute("id", { action: "overview", goal: "ship\u001b[2J it", subtitle: "phase 1", groups: [{ id: "build", title: "Build", done: 1, total: 4, assignees: ["lead", "lead"] }] }, undefined, undefined, ctx);
@@ -1049,7 +1051,7 @@ test("a session that ends while its workers are being recovered starts no stall 
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel();
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} } };
   await tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
   const runtime = await getDurableRuntime(ctx, "pi-swarm"), ref = refFor(ctx);
@@ -1071,7 +1073,7 @@ test("a transcript page whose newest entries have no text still offers the curso
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel();
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} } };
   try {
     await tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
@@ -1091,7 +1093,7 @@ test("/swarm <goal> sends the goal without opening a runtime", async () => {
   const ctx = context(`memory-${crypto.randomUUID()}`);
   const { default: swarm } = await import("./index.ts");
   const commands: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
-  swarm({ registerTool: () => {}, registerCommand: (name: string, command: any) => { commands[name] = command; }, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {}, sendUserMessage: (text: string) => { sent.push(text); } } as any);
+  swarm({ registerTool: () => {}, registerCommand: (name: string, command: any) => { commands[name] = command; }, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {}, sendUserMessage: (text: string) => { sent.push(text); } } as any);
   try {
     await commands.swarm.handler("write a haiku", ctx);
     assert.equal(sent.length, 1);
@@ -1108,7 +1110,7 @@ test("review fixes: stopped model rejection, uncleaned stopped name reuse, and t
   const fullCtx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
   const { default: swarm, Swarm } = await import("./index.ts");
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {}, setModel: async () => true, setThinkingLevel: () => {} } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {}, setModel: async () => true, setThinkingLevel: () => {} } as any);
   try {
     await tools.swarm.execute("id", { action: "read" }, undefined, undefined, fullCtx);
     const runtime = await getDurableRuntime(fullCtx, "pi-swarm");
@@ -1143,7 +1145,7 @@ test("add with tools gives the worker those tools plus the swarm board, and an u
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
   faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("ok")));
