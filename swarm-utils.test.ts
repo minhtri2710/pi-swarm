@@ -295,3 +295,19 @@ test("the widget shows the swarm with its latest post, then live workers by stat
   assert.equal(lines.length, 7);
   assert.equal(lines.at(-1), "  … 3 more");
 });
+
+test("@coordinator and @monitor wake only that author, never a batch worker named after it", () => {
+  for (const name of ["coordinator", "monitor"]) {
+    assert.ok(!mentions({ mentions: [name] }, `${name}-1`));
+    assert.ok(mentions({ mentions: ["all"] }, `${name}-1`));
+    assert.ok(mentions({ mentions: [`${name}-1`] }, `${name}-1`));
+  }
+  assert.ok(mentions({ mentions: ["coordinator"] }, "coordinator"));
+  assert.ok(mentions({ mentions: ["scout"] }, "scout-1"));
+});
+
+test("a post naming @coordinator does not stall-ping a worker named coordinator-1", () => {
+  const verdict = evaluateStall({ workers: [{ name: "coordinator-1", status: "waiting", joined: 0 }], messages: board([1, "lead", "@coordinator look"]), sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set() }) as Stall;
+  assert.equal(verdict.target, "coordinator");
+  assert.doesNotMatch(verdict.sig, /^mention:/);
+});

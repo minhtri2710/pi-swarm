@@ -41,10 +41,15 @@ export function describeFailure(reason: string, detail?: unknown): string {
 type BoardView = { mentionsOf?: string };
 /** The group of a batch worker `<base>-<k>`: `<base>`, which `@<base>` wakes for every `<base>-k`; undefined for any other name. */
 export const groupOf = (name: string): string | undefined => /^(.+)-\d+$/.exec(name.toLowerCase())?.[1];
-/** Whether a post wakes `name`: it names the member, the member's @group or @all. */
+/** The board's own author, its monitor and the broadcast: names no worker may take, and no @group wakes a worker through. */
+const RESERVED = /^(?:coordinator|monitor|all)$/i;
+/**
+ * Whether a post wakes `name`: it names the member, the member's @group or @all. A reserved name is no group: a worker
+ * `coordinator-1` is not woken by @coordinator, which is the coordinator alone.
+ */
 export const mentions = (message: Pick<BoardMessage, "mentions">, name: string) => {
   const group = groupOf(name);
-  return message.mentions.includes("all") || message.mentions.includes(name.toLowerCase()) || (group !== undefined && message.mentions.includes(group));
+  return message.mentions.includes("all") || message.mentions.includes(name.toLowerCase()) || (group !== undefined && !RESERVED.test(group) && message.mentions.includes(group));
 };
 /** Rows after `since`, leaving out those `author` posted, as `view` allows. */
 export function selectMessages(messages: readonly BoardMessage[], since = 0, author?: string, view: BoardView = {}): BoardMessage[] {
@@ -57,7 +62,7 @@ export function mentionsIn(text: string): string[] {
 /** Throws unless `name` can name a worker: `coordinator` and `all` are the board's own author and broadcast. */
 export function checkWorkerName(name: string) {
   if (!/^[a-z0-9][a-z0-9_-]{0,47}$/i.test(name)) throw new Error("Worker names must use letters, digits, _ or -");
-  if (/^(coordinator|monitor|all)$/i.test(name)) throw new Error(`Worker name ${name} is reserved`);
+  if (RESERVED.test(name)) throw new Error(`Worker name ${name} is reserved`);
 }
 
 /**
