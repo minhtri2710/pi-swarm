@@ -206,6 +206,22 @@ test("the mention graph takes the whole body, so every edge shows at the default
   });
 });
 
+test("a short pane drops the overview before the posts and keeps one roster row", async () => {
+  await harness(board()).run(async (pane, tui) => {
+    tui.terminal.rows = 24;
+    let screen = plain(pane.render(100));
+    assert.doesNotMatch(screen, /Overview/);
+    assert.match(screen, /Roster · 3 members/);
+    assert.match(screen, /Posts · 3 total/);
+    assert.match(screen, /> #3 \d\d:\d\d Coder run/);
+    tui.terminal.rows = 30;
+    screen = plain(pane.render(100));
+    assert.doesNotMatch(screen, /Overview/);
+    assert.match(screen, /> #3 \d\d:\d\d Coder run/);
+    assert.match(screen, /Message · #3 Coder/);
+  });
+});
+
 test("the overview is left out without one, and a roster of many members wraps into rows on a narrow board", async () => {
   const many = { ...board(), overview: undefined, workers: Array.from({ length: 6 }, (_, index) => worker(`w${index}`, `Bee${index}`, { status: "waiting" })) };
   const h = harness(many);

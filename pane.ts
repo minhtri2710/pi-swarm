@@ -376,12 +376,12 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
           middle = focus === "roster" ? pad(rosterBlock(Math.max(1, Math.floor((room - 1) / 3)), inner), room)
             : focus === "posts" || hidden ? postsBlock(room) : messageBlock(room, inner);
         } else {
-          // The overview and the roster take what the posts and the message can spare.
+          // The overview and the roster take what the posts and the message can spare; the overview goes whole before the last card row.
           const budget = room - FLEX_MIN;
-          let groups = view.overview?.groups.length ?? 0, cards = Math.min(cardRows(inner), 3);
-          const used = () => overviewSize(groups) + (view.overview ? 1 : 0) + 1 + cards * 3 + 1;
-          while (used() > budget) { if (groups > 2) groups--; else if (cards > 1) cards--; else if (groups > 0) groups--; else break; }
-          const upper = [...overviewBlock(groups, inner), ...(view.overview ? [DIVIDER] : []), ...rosterBlock(cards, inner), DIVIDER];
+          let groups = view.overview?.groups.length ?? 0, cards = Math.min(cardRows(inner), 3), overviewOn = !!view.overview;
+          const used = () => (overviewOn ? overviewSize(groups) + 1 : 0) + 1 + cards * 3 + 1;
+          while (used() > budget) { if (groups > 2) groups--; else if (cards > 1) cards--; else if (groups > 0) groups--; else if (overviewOn) overviewOn = false; else break; }
+          const upper = [...(overviewOn ? [...overviewBlock(groups, inner), DIVIDER] : []), ...rosterBlock(cards, inner), DIVIDER];
           const rest = Math.max(4, room - upper.length);
           const postsHeight = expanded ? 3 : Math.max(3, Math.min(rest - 4, Math.floor(rest * 0.4)));
           const lower = hidden ? postsBlock(rest) : [...postsBlock(postsHeight), DIVIDER, ...messageBlock(rest - postsHeight - 1, inner)];
