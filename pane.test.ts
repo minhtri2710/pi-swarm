@@ -84,6 +84,16 @@ test("the board shows the header, overview, roster, posts, message and footer, e
   });
 });
 
+test("a quota-paused worker's card says paused with its reason", async () => {
+  const paused = { ...board(), workers: [worker("w1", "Scout", { status: "paused", lastError: "quota or rate limit: 429" })] };
+  await harness(paused).run(async (pane) => {
+    const screen = plain(pane.render(120));
+    assert.match(screen, /‖ paused/);
+    assert.match(screen, /quota or rate limit: 429/);
+    assert.match(screen, /Build\s+██████████ 3\/3 Scout paused/);
+  });
+});
+
 test("the overview is left out without one, and a roster of many members wraps into rows on a narrow board", async () => {
   const many = { ...board(), overview: undefined, workers: Array.from({ length: 6 }, (_, index) => worker(`w${index}`, `Bee${index}`, { status: "waiting" })) };
   const h = harness(many);

@@ -30,8 +30,9 @@ const detailText = (detail: unknown) => {
   if (detail === undefined) return "";
   return typeof detail === "string" ? detail : JSON.stringify(detail) ?? "";
 };
+const QUOTA_LABEL = "quota or rate limit";
 const failureLabel = (text: string) => {
-  if (QUOTA.test(text)) return "quota or rate limit";
+  if (QUOTA.test(text)) return QUOTA_LABEL;
   return AUTH.test(text) ? "auth" : "failed";
 };
 /**
@@ -46,6 +47,13 @@ export function describeFailure(reason: string, detail?: unknown): string {
   if (reason === "aborted") return "aborted";
   return oneLine(`${failureLabel(text)}: ${text}`);
 }
+/**
+ * A failed worker whose last run hit a quota or rate limit is paused, not broken: it keeps the failed record, and a
+ * mention, its @group, @all, a coordinator post naming it or a model switch starts it again. Every view shows it as paused.
+ */
+export const isPaused = (worker: Pick<WorkerSubmission, "status" | "lastError">) => worker.status === "failed" && worker.lastError?.startsWith(`${QUOTA_LABEL}:`) === true;
+/** The status a view shows: `paused` for a quota-paused worker, else its stored status. */
+export const displayStatus = (worker: Pick<WorkerSubmission, "status" | "lastError">) => isPaused(worker) ? "paused" : worker.status;
 /** `mentionsOf`: only posts naming that member, its @group or @all. */
 type BoardView = { mentionsOf?: string };
 /** The group of a batch worker `<base>-<k>`: `<base>`, which `@<base>` wakes for every `<base>-k`; undefined for any other name. */
@@ -105,7 +113,7 @@ export function coordinatorDigest(entries: readonly { type?: string; message?: {
   return kept.join("\n\n");
 }
 
-type StallInput = { workers: readonly { name: string; status: WorkerSubmission["status"]; joined?: number; lastPostSeq?: number }[]; messages: readonly BoardMessage[]; sequence: number; coordinatorLastReadSeq: number; coordinatorSeen: readonly number[]; coordinatorBusy: boolean; waiting: ReadonlySet<string> };
+type StallInput = { workers: readonly { name: string; status: WorkerSubmission["status"]; lastError?: string; joined?: number; lastPostSeq?: number }[]; messages: readonly BoardMessage[]; sequence: number; coordinatorLastReadSeq: number; coordinatorSeen: readonly number[]; coordinatorBusy: boolean; waiting: ReadonlySet<string> };
 /** `escalate`: the coordinator's note for when the member a ping names was reminded once and still has not answered. */
 export type Stall = { target: string; sig: string; text: string; escalate?: string };
 /**
@@ -129,15 +137,18 @@ export function evaluateStall(input: StallInput): Stall | "dormant" | undefined 
     const ping = input.messages.findLast((message) => message.seq > (worker.lastPostSeq ?? worker.joined ?? 0) && message.workerId !== "monitor" && message.workerId.toLowerCase() !== worker.name.toLowerCase() && mentions(message, worker.name));
     return ping ? [{ worker, ping }] : [];
   });
-  // A failed worker (out of quota, say) cannot answer, and a steer to it would only repeat the failure: the coordinator
-  // must act. Looked for first, so a live member's unanswered ping does not hide it.
+  // A failed or paused worker cannot answer, and a steer to it would only repeat the failure: the coordinator must act,
+  // so the monitor never pings the worker itself. Looked for first, so a live member's unanswered ping does not hide it.
   const failed = pings.find(({ worker }) => worker.status === "failed");
-  if (failed) return { target: "coordinator", sig: `failed:${failed.worker.name.toLowerCase()}:${failed.ping.seq}`, text: `@coordinator [stall] ${failed.worker.name} failed and never answered #${failed.ping.seq}; switch its model (swarm model) or stop it.` };
+  if (failed) {
+    const paused = isPaused(failed.worker), name = failed.worker.name;
+    return { target: "coordinator", sig: `${paused ? "paused" : "failed"}:${name.toLowerCase()}:${failed.ping.seq}`, text: `@coordinator [stall] ${name} ${paused ? `is paused (${QUOTA_LABEL})` : "failed"} and never answered #${failed.ping.seq}; switch its model (swarm model) or stop it.` };
+  }
   if (pings.length) {
     const { worker, ping } = pings[0];
     return { target: worker.name, sig: `mention:${worker.name.toLowerCase()}:${ping.seq}`, text: `@${worker.name} [stall] #${ping.seq} names you and has no answer.`, escalate: `@coordinator [stall] ${worker.name} was reminded of #${ping.seq} and still has not answered; steer it (swarm post) or stop it.` };
   }
-  return { target: "coordinator", sig: `idle:${input.sequence}`, text: `@coordinator [stall] no one is working at #${input.sequence}: ${live.map((worker) => `${worker.name} ${worker.status}${input.waiting.has(worker.name.toLowerCase()) ? " (waiting)" : ""}`).join(", ")}.` };
+  return { target: "coordinator", sig: `idle:${input.sequence}`, text: `@coordinator [stall] no one is working at #${input.sequence}: ${live.map((worker) => `${worker.name} ${displayStatus(worker)}${input.waiting.has(worker.name.toLowerCase()) ? " (waiting)" : ""}`).join(", ")}.` };
 }
 
 export const STALL_REPEAT_TICKS = 3, STALL_MAX_ALERTS = 3, STALL_DORMANT_TICKS = 5;
@@ -198,12 +209,12 @@ export function workerInstructions(name: string, brief: string, branch?: string,
   ].join("\n");
 }
 
-const ORDER = ["working", "approval", "waiting", "failed", "stopped"] as const;
-type OverviewWorker = { name: string; id: string; status: WorkerSubmission["status"]; joined?: number };
+const ORDER = ["working", "approval", "waiting", "paused", "failed", "stopped"] as const;
+type OverviewWorker = { name: string; id: string; status: WorkerSubmission["status"]; lastError?: string; joined?: number };
 // A post's author is the worker's name, as the board tool records it; a post from before the worker joined is by an
 // earlier worker of that name.
 const postOf = (worker: OverviewWorker, messages: readonly BoardMessage[]) => messages.findLast((message) => message.seq > (worker.joined ?? 0) && message.workerId.toLowerCase() === worker.name.toLowerCase());
-const GLYPH = { working: "●", approval: "!", waiting: "○", failed: "✗", stopped: "·" } as const;
+const GLYPH = { working: "●", approval: "!", waiting: "○", paused: "‖", failed: "✗", stopped: "·" } as const;
 const MAX_WIDGET_WORKERS = 6;
 /** A duration for a status line: `45s`, `3m12s`, `1h05m`. */
 export function formatElapsed(ms: number): string {
@@ -212,7 +223,7 @@ export function formatElapsed(ms: number): string {
   return m ? `${m}m${String(s).padStart(2, "0")}s` : `${s}s`;
 }
 /** The parts of the widget that take their own colour; `paint` wraps one whole segment, never text inside a post. */
-export type WidgetKind = "header" | "working" | "approval" | "waiting" | "failed" | "detail" | "more";
+export type WidgetKind = "header" | "working" | "approval" | "waiting" | "paused" | "failed" | "detail" | "more";
 /**
  * The compact widget above the editor: the swarm with its post count and latest post, then each live worker with its
  * state and latest post, working ones first. `approval` names the workers whose call pi-guards parked.
@@ -222,17 +233,25 @@ export function widgetLines(state: { title?: string; workers: readonly (Overview
   if (!live.length) return [];
   const latest = state.messages.at(-1);
   const head = [`● Swarm(${oneLine(state.title ?? "swarm", 60)})`, ...(latest ? [`${latest.workerId}: ${oneLine(latest.text, 80)}`] : []), `${state.messages.length} posts`, "alt+s board · alt+x dismiss"].join(" · ");
-  const stateOf = (worker: OverviewWorker) => worker.status === "working" && approval.has(worker.id) ? "approval" : worker.status;
+  const stateOf = (worker: OverviewWorker) => worker.status === "working" && approval.has(worker.id) ? "approval" : displayStatus(worker);
   const rows = [...live].sort((a, b) => ORDER.indexOf(stateOf(a)) - ORDER.indexOf(stateOf(b))).map((worker) => {
     const label = stateOf(worker) as Exclude<ReturnType<typeof stateOf>, "stopped">, post = postOf(worker, state.messages);
     const started = worker.startedAt ? Date.parse(worker.startedAt) : NaN;
     const elapsed = label === "working" && !Number.isNaN(started) ? ` · ${formatElapsed(nowMs - started)}` : "";
     let detail = "";
-    if (label === "failed" && worker.lastError) detail = worker.lastError; else if (post) detail = `#${post.seq}: ${post.text}`;
+    if ((label === "failed" || label === "paused") && worker.lastError) detail = worker.lastError; else if (post) detail = `#${post.seq}: ${post.text}`;
     return paint(label, `  ${GLYPH[label]} ${worker.name} · ${label === "approval" ? "awaiting approval" : label}${elapsed}`) + (detail ? paint("detail", ` · ${oneLine(detail, 100)}`) : "");
   });
   const hidden = rows.length - MAX_WIDGET_WORKERS;
   return [paint("header", head), ...(hidden > 0 ? [...rows.slice(0, MAX_WIDGET_WORKERS - 1), paint("more", `  … ${hidden + 1} more`)] : rows)];
+}
+/** The status bar text for live workers and `approvals` parked calls; a quota pause counts apart from a failure. */
+export function statusBar(workers: readonly Pick<WorkerSubmission, "status" | "lastError">[], approvals = 0): string | undefined {
+  const live = workers.filter((worker) => worker.status !== "stopped");
+  if (!live.length) return undefined;
+  const count = (status: string) => live.filter((worker) => displayStatus(worker) === status).length;
+  const paused = count("paused"), failed = count("failed");
+  return `swarm ${[approvals ? `${approvals} approval` : "", `${count("working")} working`, paused ? `${paused} paused` : "", failed ? `${failed} failed` : ""].filter(Boolean).join(" · ")} · /swarm`;
 }
 /**
  * The board's overview: how many workers are in each state, then each worker with its state and latest board post,
@@ -240,7 +259,7 @@ export function widgetLines(state: { title?: string; workers: readonly (Overview
  */
 export function overview(workers: readonly OverviewWorker[], messages: readonly BoardMessage[], approval: ReadonlySet<string> = new Set()): string[] {
   if (!workers.length) return [];
-  const state = (worker: (typeof workers)[number]) => worker.status === "working" && approval.has(worker.id) ? "approval" : worker.status;
+  const state = (worker: (typeof workers)[number]) => worker.status === "working" && approval.has(worker.id) ? "approval" : displayStatus(worker);
   const counts = ORDER.map((name) => [name, workers.filter((worker) => state(worker) === name).length] as const).filter(([, count]) => count);
   const rows = [...workers].sort((a, b) => (postOf(b, messages)?.seq ?? 0) - (postOf(a, messages)?.seq ?? 0)).map((worker) => {
     const post = postOf(worker, messages);

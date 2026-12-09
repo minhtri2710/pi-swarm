@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type StallHistory, formatClock, formatElapsed, formatRelativeAge, normalizeOverview, widgetLines } from "./swarm-utils.ts";
+import { isPaused, displayStatus, statusBar, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type StallHistory, formatClock, formatElapsed, formatRelativeAge, normalizeOverview, widgetLines } from "./swarm-utils.ts";
 
 const rows = [
   { seq: 1, id: "a", workerId: "lead", text: "hello", mentions: ["worker"], timestamp: "now" },
@@ -118,6 +118,10 @@ test("a stall names unread posts, then an unanswered mention judged by the membe
   // A failed worker cannot answer a mention: the coordinator is told, not the worker.
   const failedWorkers = [{ name: "builder", status: "waiting" as const }, { name: "verifier", status: "failed" as const }];
   assert.deepEqual(stall({ workers: failedWorkers, messages: asked, sequence: 2, coordinatorLastReadSeq: 2 }), { target: "coordinator", sig: "failed:verifier:1", text: "@coordinator [stall] verifier failed and never answered #1; switch its model (swarm model) or stop it." });
+  // A quota-paused worker is not pinged either: the coordinator hears it is paused.
+  const pausedWorkers = [{ name: "builder", status: "waiting" as const }, { name: "verifier", status: "failed" as const, lastError: "quota or rate limit: 429" }];
+  assert.deepEqual(stall({ workers: pausedWorkers, messages: asked, sequence: 2, coordinatorLastReadSeq: 2 }), { target: "coordinator", sig: "paused:verifier:1", text: "@coordinator [stall] verifier is paused (quota or rate limit) and never answered #1; switch its model (swarm model) or stop it." });
+  assert.match((stall({ workers: pausedWorkers, sequence: 2 }) as Stall).text, /verifier paused\.$/);
   // A live member's unanswered ping earlier in the list does not hide the failed one.
   const both = board([1, "coordinator", "@builder build"], [2, "coordinator", "@verifier check"]);
   assert.equal((stall({ workers: [{ name: "builder", status: "waiting", joined: 0 }, { name: "verifier", status: "failed", joined: 0 }], messages: both, sequence: 2 }) as Stall).sig, "failed:verifier:2");
@@ -201,6 +205,18 @@ test("a failed run records why, a new submission and an answer clear it, and a s
   assert.deepEqual([worker.status, worker.lastError], ["working", undefined]);
   settleWorkerSubmission(worker, 2, "waiting", "ignored on success");
   assert.deepEqual([worker.status, worker.lastError], ["waiting", undefined]);
+});
+
+test("only a failed worker whose last run hit a quota or rate limit is paused, and every view says so", () => {
+  const quota = describeFailure("provider_error", "429 Too Many Requests");
+  assert.equal(isPaused({ status: "failed", lastError: quota }), true);
+  assert.deepEqual([{ status: "failed" as const, lastError: describeFailure("provider_error", "401 unauthorized") }, { status: "failed" as const }, { status: "waiting" as const, lastError: quota }].map(isPaused), [false, false, false]);
+  assert.deepEqual([displayStatus({ status: "failed", lastError: quota }), displayStatus({ status: "failed", lastError: "failed: crashed" })], ["paused", "failed"]);
+  const workers = [{ name: "api", id: "a", status: "failed" as const, lastError: quota }, { name: "ui", id: "u", status: "failed" as const, lastError: "auth: 401" }];
+  assert.deepEqual(overview(workers, []), ["Overview · 2 workers · 1 paused · 1 failed", "  api · paused", "  ui · failed"]);
+  assert.deepEqual(widgetLines({ workers, messages: [] }).slice(1), [`  ‖ api · paused · ${quota}`, "  ✗ ui · failed · auth: 401"]);
+  assert.equal(statusBar([...workers, { status: "working" }, { status: "stopped" }], 2), "swarm 2 approval · 1 working · 1 paused · 1 failed · /swarm");
+  assert.equal(statusBar([{ status: "stopped" }]), undefined);
 });
 
 test("describeFailure tells quota, auth and other failures apart, flattens control characters and bounds the line", () => {

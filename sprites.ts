@@ -49,7 +49,7 @@ export function renderHeaderBee(mode: TerminalColorMode, sleeping = false): stri
 }
 
 /** What a member is doing, as its sprite shows it. */
-export type MemberBeeState = "working" | "waiting" | "approval" | "failed" | "stopped";
+export type MemberBeeState = "working" | "waiting" | "approval" | "paused" | "failed" | "stopped";
 const WORKER_BODIES: readonly Color[] = [rgb(64, 200, 230), rgb(255, 140, 50), rgb(80, 130, 255), rgb(170, 100, 230), rgb(90, 200, 110), rgb(240, 120, 180)];
 const MEMBER_BEE = [
   ".WWW.",
@@ -60,11 +60,12 @@ const MEMBER_BEE = [
 
 const stripeOf = (state: MemberBeeState) => {
   if (state === "approval") return rgb(255, 150, 0);
+  if (state === "paused") return rgb(110, 130, 220);
   return state === "failed" ? rgb(225, 45, 45) : DARK;
 };
 /**
  * A member's bee, 6 columns by 2 rows: gold for the coordinator, one tint per worker by `hueIndex`. The last column stays
- * free for the `z` of a member that waits. An approval request turns the stripes amber, a failure red, a stop gray.
+ * free for the `z` of a member that waits. An approval request turns the stripes amber, a quota pause blue, a failure red, a stop gray.
  */
 export function renderMemberBee(member: { hueIndex: number; state: MemberBeeState; isCoordinator: boolean }, mode: TerminalColorMode): string[] {
   const { state } = member;

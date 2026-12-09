@@ -22,7 +22,7 @@ import { codemodeSection as codemodeSectionFor, entryText, projectRulesBlock, wo
 import { MODEL_THINKING_LEVELS } from "@earendil-works/pi-ai/providers/model-schema";
 import { parseJsonStringArguments } from "@minhtri2710/pi-durable-shared/tool-arguments";
 import { closeDurableRuntime, flushDurableUsage, getDurableRuntime, hasDurableRuntime, isOpen, workerCodingTools, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
-import { BRIEF_DISCIPLINE, PEER_PREFIX, boardBatch, boardLine, boardRow, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, isStoppable, mentions, mentionsIn, normalizeOverview, overview, selectMessages, widgetLines, settleWorkerSubmission, setWorkerSubmission, stallStep, workerInstructions, type BoardMessage, type StallHistory, type SwarmOverview, type WidgetKind } from "./swarm-utils.ts";
+import { BRIEF_DISCIPLINE, PEER_PREFIX, boardBatch, boardLine, boardRow, checkWorkerName, coordinatorDigest, describeFailure, displayStatus, evaluateStall, expandBatch, groupOf, isStoppable, mentions, mentionsIn, normalizeOverview, overview, selectMessages, statusBar, widgetLines, settleWorkerSubmission, setWorkerSubmission, stallStep, workerInstructions, type BoardMessage, type StallHistory, type SwarmOverview, type WidgetKind } from "./swarm-utils.ts";
 import { openSwarmPane, type PaneSource, type PaneView } from "./pane.ts";
 
 /**
@@ -403,7 +403,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
   };
   if (args.action === "status") {
     if (!worker) throw new Error("Only swarm workers can read their status");
-    const peers = state.workers.filter((item) => item.id !== worker.id && item.status !== "stopped").map((item) => `${item.name} · ${item.status} · last post #${item.lastPostSeq ?? "-"}`);
+    const peers = state.workers.filter((item) => item.id !== worker.id && item.status !== "stopped").map((item) => `${item.name} · ${displayStatus(item)} · last post #${item.lastPostSeq ?? "-"}`);
     return { output: [`You: ${worker.name} · ${worker.status} · read up to #${worker.lastReadSeq ?? 0} · last post #${worker.lastPostSeq ?? "-"} · board at #${state.sequence}`, `Coordinator: ${state.coordinatorWake === "all" ? "woken by every post" : "woken by @coordinator and @all"}`, ...(peers.length ? ["Peers:", ...peers.map((line) => `  ${line}`)] : ["No peers."])].join("\n") };
   }
   // Without `since`, a read returns what this worker has not read; since: 0 is the whole board.
@@ -551,10 +551,10 @@ async function openRuntime(ctx: ExtensionContext, ref: RuntimeRef) {
 }
 /** A worker's parked calls, oldest first: a worker running parallel tool calls can park several at once. */
 const parkedOf = (worker: Pick<WorkerRecord, "conversationId" | "status">): ParkedCall[] => worker.status === "working" ? [...guards()?.pending("swarm") ?? []].filter((item) => item.conversationId === worker.conversationId).sort((a, b) => a.taskId - b.taskId) : [];
-/** A worker's status, with the command it waits on when pi-guards parked one, and why its last run failed. */
+/** A worker's status, with the command it waits on when pi-guards parked one, and why its last run failed; a quota failure reads as paused. */
 function workerStatus(worker: WorkerRecord) {
   const calls = parkedOf(worker);
-  const status = calls.length ? `awaiting approval: ${calls.map((call) => `swarm:${call.taskId} (${call.reason}): ${call.command.replace(/\s+/g, " ").slice(0, 100)}`).join("; ")}` : worker.status;
+  const status = calls.length ? `awaiting approval: ${calls.map((call) => `swarm:${call.taskId} (${call.reason}): ${call.command.replace(/\s+/g, " ").slice(0, 100)}`).join("; ")}` : displayStatus(worker);
   return worker.lastError ? `${status} (${worker.lastError})` : status;
 }
 const STATUS = { status: "pi-swarm", widget: "pi-swarm-workers" };
@@ -570,7 +570,7 @@ export function syncWidget(ref: RuntimeRef, ui: Ui) {
   ui.setWidget(WIDGET_KEY, (tui, theme) => {
     const paints: Record<WidgetKind, (text: string) => string> = {
       header: (text) => theme.bold(theme.fg("accent", text)), working: (text) => theme.fg("accent", text), approval: (text) => theme.fg("warning", text),
-      waiting: (text) => theme.fg("muted", text), failed: (text) => theme.fg("error", text), detail: (text) => theme.fg("dim", text), more: (text) => theme.fg("dim", text),
+      waiting: (text) => theme.fg("muted", text), paused: (text) => theme.fg("warning", text), failed: (text) => theme.fg("error", text), detail: (text) => theme.fg("dim", text), more: (text) => theme.fg("dim", text),
     };
     let timer: ReturnType<typeof setInterval> | undefined;
     // The turn time ticks only while a worker works.
@@ -609,13 +609,9 @@ function statusView(ref: RuntimeRef, ui: Ui) {
   render(state: Readonly<SwarmState>) {
     ref.state = state;
     syncWidget(ref, ui);
-    const workers = state.workers.filter((worker) => worker.status !== "stopped");
-    const working = workers.filter((worker) => worker.status === "working");
-    const parked = new Set(working.filter((worker) => parkedOf(worker).length).map((worker) => worker.id));
-    const waiting = working.reduce((count, worker) => count + parkedOf(worker).length, 0);
-    const failed = workers.filter((worker) => worker.status === "failed");
+    const approvals = state.workers.reduce((count, worker) => count + parkedOf(worker).length, 0);
     return {
-      status: workers.length ? `swarm ${[waiting ? `${waiting} approval` : "", `${working.length} working`, failed.length ? `${failed.length} failed` : ""].filter(Boolean).join(" · ")} · /swarm` : undefined,
+      status: statusBar(state.workers, approvals),
       lines: [],
     };
   },
@@ -639,7 +635,7 @@ function paneSource(runtime: DurableRuntime, ctx: ExtensionContext): PaneSource 
         overview: state.overview,
         coordinatorModel: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
         coordinatorStatus: ref.busy ? "working" : "waiting",
-        workers: state.workers.map((worker) => ({ id: worker.id, name: worker.name, status: worker.status, active: isStoppable(worker.status), model: `${worker.model}/${worker.thinking}`, branch: worker.branch, lastError: worker.lastError, joined: worker.joined, lastPostSeq: worker.lastPostSeq, parked: parkedOf(worker) })),
+        workers: state.workers.map((worker) => ({ id: worker.id, name: worker.name, status: displayStatus(worker), active: isStoppable(worker.status), model: `${worker.model}/${worker.thinking}`, branch: worker.branch, lastError: worker.lastError, joined: worker.joined, lastPostSeq: worker.lastPostSeq, parked: parkedOf(worker) })),
         messages: state.messages.slice(-200).map((message) => ({ seq: message.seq, workerId: message.workerId, text: message.text, mentions: message.mentions, timestamp: message.timestamp })),
       };
     },

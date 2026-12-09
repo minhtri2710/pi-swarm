@@ -4,7 +4,7 @@ import { rgbColor, visibleWidth, type TerminalColorMode } from "@earendil-works/
 import { render, renderHeaderBee, renderMemberBee, type MemberBeeState } from "./sprites.ts";
 
 const MODES: TerminalColorMode[] = ["truecolor", "256color"];
-const STATES: MemberBeeState[] = ["working", "waiting", "approval", "failed", "stopped"];
+const STATES: MemberBeeState[] = ["working", "waiting", "approval", "paused", "failed", "stopped"];
 // Anything but a styling sequence (ESC [ ... m) is a control character.
 const stray = (row: string) => row.replace(/\u001b\[[0-9;:]*m/g, "").match(/[\u0000-\u001f\u007f-\u009f]/);
 

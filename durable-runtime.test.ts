@@ -265,6 +265,46 @@ test("a worker whose run fails with a peer's message queued answers that message
   await on.session_shutdown({ reason: "quit" }, ctx);
 });
 
+test("a worker whose run hits a quota pauses, shows as paused, and a mention of it starts it again", async () => {
+  const { default: swarm, Swarm } = await import("./index.ts");
+  const { fauxProvider, fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel();
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  // An exhausted quota, which the runtime does not retry, until it comes back.
+  let quota = true;
+  const reply = async () => quota ? fauxAssistantMessage("", { stopReason: "error", errorMessage: "insufficient_quota: You exceeded your current quota" }) : fauxAssistantMessage("back at it");
+  faux.setResponses([reply, reply] as never);
+  await tools.swarm.execute("id", { action: "add", name: "early", brief: "b", model: `${model.provider}/${model.id}` }, undefined, undefined, ctx);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  const settled = async (status: string) => {
+    const deadline = Date.now() + 5000;
+    let worker;
+    while (Date.now() < deadline) {
+      worker = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers[0];
+      if (worker.status === status) return worker;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return worker;
+  };
+  assert.match((await settled("failed"))?.lastError ?? "", /^quota or rate limit: /);
+  const calls = faux.state.callCount;
+  const status = await tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
+  assert.match(status.content[0].text, /early \(\w+\) · paused \(quota or rate limit: /);
+  // No timer restarts it; a post naming it does.
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(faux.state.callCount, calls, "a paused worker is not retried on its own");
+  quota = false;
+  const posted = await tools.swarm.execute("id", { action: "post", text: "@early carry on" }, undefined, undefined, ctx);
+  assert.match(posted.content[0].text, /notified early/);
+  const resumed = await settled("waiting");
+  assert.deepEqual([resumed?.status, resumed?.lastError, faux.state.callCount], ["waiting", undefined, calls + 1]);
+  await on.session_shutdown({ reason: "quit" }, ctx);
+});
+
 test("a post after a wait's deadline, before its wake reads the board, reaches the worker once", async () => {
   const { Harness, createRegistry, MemoryStorage } = await import("@earendil-works/pi-durable");
   const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");

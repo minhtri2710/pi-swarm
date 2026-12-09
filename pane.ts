@@ -4,7 +4,7 @@ import { renderHeaderBee, renderMemberBee, type MemberBeeState } from "./sprites
 import { formatClock, formatRelativeAge, type SwarmOverview } from "./swarm-utils.ts";
 
 type PaneCall = { taskId: number; command: string; reason: string };
-/** `status` is what the worker is doing as the coordinator reads it ("working", "waiting", "failed", "stopped"); `active`: it can still be stopped. */
+/** `status` is what the worker is doing as the coordinator reads it ("working", "waiting", "paused", "failed", "stopped"); `active`: it can still be stopped. */
 type PaneWorker = { id: string; name: string; status: string; active: boolean; model: string; branch?: string; lastError?: string; parked: readonly PaneCall[]; joined?: number; lastPostSeq?: number };
 type PaneMessage = { seq: number; workerId: string; text: string; mentions: readonly string[]; timestamp?: string };
 export type PaneView = { title?: string; overview?: SwarmOverview; coordinatorModel?: string; coordinatorStatus?: "working" | "waiting"; workers: PaneWorker[]; messages: PaneMessage[] };
@@ -43,7 +43,7 @@ const wrap = (text: string, width: number) => wrapTextWithAnsi(text, Math.max(1,
 const clip = (text: string, width: number) => truncateToWidth(text, Math.max(0, width), "…", true);
 const workerState = (worker: PaneWorker): MemberBeeState => {
   if (worker.parked.length) return "approval";
-  return worker.status === "working" || worker.status === "failed" || worker.status === "stopped" ? worker.status : "waiting";
+  return worker.status === "working" || worker.status === "paused" || worker.status === "failed" || worker.status === "stopped" ? worker.status : "waiting";
 };
 /** When a member last posted, as its card says. */
 const postedNote = (post: PaneMessage | undefined) => {
@@ -51,7 +51,7 @@ const postedNote = (post: PaneMessage | undefined) => {
   return post.timestamp ? `posted ${formatRelativeAge(post.timestamp)}` : `posted #${post.seq}`;
 };
 const STATE_LABEL: Record<MemberBeeState, [string, string, string]> = {
-  working: ["●", "working", "success"], waiting: ["○", "waiting", "muted"], approval: ["!", "approval", "warning"], failed: ["✗", "failed", "error"], stopped: ["○", "stopped", "dim"],
+  working: ["●", "working", "success"], waiting: ["○", "waiting", "muted"], approval: ["!", "approval", "warning"], paused: ["‖", "paused", "warning"], failed: ["✗", "failed", "error"], stopped: ["○", "stopped", "dim"],
 };
 
 /** The virtual coordinator first, then the workers. */
@@ -209,7 +209,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
       const chosen = member.key === selectedKey;
       const name = `${chosen ? "▸" : " "}${member.coordinator ? "♛ " : ""}${flat(member.name)}`;
       const post = lastPostOf(view, member);
-      const detail = member.worker?.lastError && member.state === "failed" ? fg("error", flat(member.worker.lastError)) : fg("dim", postedNote(post));
+      const detail = member.worker?.lastError && (member.state === "failed" || member.state === "paused") ? fg(member.state === "failed" ? "error" : "warning", flat(member.worker.lastError)) : fg("dim", postedNote(post));
       const textWidth = CARD_WIDTH - 7;
       return [
         `${sprite[0]} ${active && chosen ? fg("accent", clip(name, textWidth)) : clip(name, textWidth)}`,
