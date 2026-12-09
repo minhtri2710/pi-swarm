@@ -3,11 +3,11 @@ import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { dirname } from "node:path";
 import { promisify } from "node:util";
-import { Type } from "typebox";
+import { Type, type Static } from "typebox";
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
-import { defineDoc, defineExtension, defineSignal, defineTool, type CompactionSettings, type Conversation, type ConversationId, type EntryId, type SubmissionId, type TaskId, type ToolExecutionApi, type Extension, type ToolPark, type ToolRegistration } from "@earendil-works/pi-durable";
+import { defineDoc, defineExtension, defineSignal, defineTool, type CompactionSettings, type Conversation, type ConversationId, type EntryId, type EntryRecord, type SubmissionId, type TaskId, type Tx, type ToolExecutionApi, type Extension, type ToolPark, type ToolRegistration } from "@earendil-works/pi-durable";
 import { SearchTools } from "@minhtri2710/pi-durable-shared/search-tools";
 import { replaceControlCharacters, truncateToWidth } from "@earendil-works/pi-tui";
 import { holdWorkerMcp, invalidateWorkerMcp, releaseWorkerMcp, workerMcp } from "@minhtri2710/pi-durable-shared/mcp-tools";
@@ -217,7 +217,8 @@ export async function appendMessage(runtime: DurableRuntime, workerId: string, t
       const index = due.indexOf(waiter);
       if (index < 0) return [{ ...waiter }];
       // One whose task ended keeps its entry while it holds earlier posts: its cancel or reclaim still hands them to the worker.
-      return live(index) ? [{ ...waiter, held: [...waiter.held ?? [], message.seq] }] : waiter.held?.length ? [{ ...waiter }] : [];
+      if (live(index)) return [{ ...waiter, held: [...waiter.held ?? [], message.seq] }];
+      return waiter.held?.length ? [{ ...waiter }] : [];
     });
     due.forEach((waiter, index) => { if (waiter.name && live(index)) woken.add(waiter.name.toLowerCase()); });
     state.sequence = message.seq;
@@ -278,7 +279,7 @@ async function addWorker(runtime: DurableRuntime, ctx: ExtensionContext, compact
   if (tree) { record.cwd = tree.cwd; record.branch = tree.branch; }
   const cwd = tree?.cwd ?? ctx.cwd;
   const agent = await workerAgentOptions(runtime, { model, thinkingLevel: thinking, cwd, compaction, codemode, ...(params.tools ? { tools: params.tools, extraTools: refFor(ctx).board!.tools! } : {}), instructions: workerInstructions(name, brief, tree?.branch, params.fork?.toLowerCase() === "coordinator" ? coordinatorContext(ctx) : undefined, projectRulesBlock(cwd)) });
-  const options = { ownership: { kind: "ownerless" as const }, agent, init: async (tx: any, conversationId: number) => {
+  const options = { ownership: { kind: "ownerless" as const }, agent, init: async (tx: Tx, conversationId: number) => {
     const doc = await tx.doc(Swarm);
     if (doc.workers.some((item: WorkerRecord) => item.name.toLowerCase() === name.toLowerCase() && item.status !== "stopped")) throw new Error(`Worker ${name} already exists`);
     checkGroupClash(name, doc.workers.filter((item: WorkerRecord) => item.status !== "stopped").map((item: WorkerRecord) => item.name));
@@ -380,7 +381,7 @@ async function deliverHeld(runtime: DurableRuntime, held: readonly number[], own
     void settleWorker(runtime, await submitToWorker(conversation, worker, boardBatch(missed)));
   } catch { /* Worker may have stopped concurrently. */ }
 }
-async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: any, context: Context): Promise<BoardResult | ToolPark> {
+async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<typeof stateSchema>, context: Context): Promise<BoardResult | ToolPark> {
   const runtime = requireRuntime(ref), caller = api.conversationId;
   const state = await snapshot(runtime);
   const worker = state.workers.find((item) => item.conversationId === caller);
@@ -623,6 +624,11 @@ function statusView(ref: RuntimeRef, ui: Ui) {
 /** The board pane, as `/swarm board` and alt+s open it. */
 const openBoardPane = (ctx: ExtensionContext, runtime: DurableRuntime) => openSwarmPane(ctx, paneSource(runtime, ctx));
 /** What the pane reads and does, over one runtime. */
+/** What `codemodeOf` reads of Pi's settings; `getSettings` types them more widely. */
+type CodemodeSettings = Parameters<typeof codemodeOf>[0];
+/** A page of conversation entries, oldest first, without those that carry no text. */
+const transcriptEntries = (items: readonly EntryRecord[]) => [...items].reverse().map((entry) => ({ id: entry.id as number, kind: entry.kind, text: entryText(entry) })).filter((entry) => entry.text);
+const transcriptLine = (entry: { id: number; kind: string; text: string }) => `#${entry.id} [${entry.kind}] ${entry.text}`;
 function paneSource(runtime: DurableRuntime, ctx: ExtensionContext): PaneSource {
   const host = guards(), ref = refFor(ctx);
   return {
@@ -654,7 +660,7 @@ function paneSource(runtime: DurableRuntime, ctx: ExtensionContext): PaneSource 
       const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
       if (!conversation) return ["The worker's conversation is missing."];
       const page = await conversation.entries({ order: "descending" }, 40, undefined, BACKGROUND_CONTEXT);
-      const lines = [...page.items].reverse().map((entry) => ({ id: entry.id as number, kind: entry.kind, text: entryText(entry) })).filter((entry) => entry.text).map((entry) => `#${entry.id} [${entry.kind}] ${entry.text}`);
+      const lines = transcriptEntries(page.items).map(transcriptLine);
       return lines.length ? lines : ["No transcript entries."];
     },
     ...(host ? { decide: (taskId: number, allow: boolean) => host.decide("swarm", taskId, allow) } : {}),
@@ -719,12 +725,8 @@ export default function (pi: ExtensionAPI) {
           if (!conversation) throw new Error(`Worker ${worker.name} conversation is missing`);
           // The newest page, shown oldest first; `beforeEntryId` reads the page before it.
           const page = await conversation.entries({ order: "descending", ...(params.beforeEntryId ? { maxEntryId: (params.beforeEntryId - 1) as EntryId } : {}) }, params.limit ?? 40, undefined, BACKGROUND_CONTEXT);
-          const entries = [...page.items].reverse().map((entry) => ({
-            id: entry.id as number,
-            kind: entry.kind,
-            text: entryText(entry),
-          })).filter((entry) => entry.text);
-          return { content: [{ type: "text", text: `${entries.map((entry) => `#${entry.id} [${entry.kind}] ${entry.text}`.split("\n").map(replaceControlCharacters).join("\n")).join("\n") || "No transcript entries."}${page.next && page.items.length ? `\n(older entries: beforeEntryId=${page.items.at(-1)!.id})` : ""}` }], details: { worker: worker.id, entries } };
+          const entries = transcriptEntries(page.items);
+          return { content: [{ type: "text", text: `${entries.map((entry) => transcriptLine(entry).split("\n").map(replaceControlCharacters).join("\n")).join("\n") || "No transcript entries."}${page.next && page.items.length ? `\n(older entries: beforeEntryId=${page.items.at(-1)!.id})` : ""}` }], details: { worker: worker.id, entries } };
         }
       }
     },
@@ -752,7 +754,7 @@ export default function (pi: ExtensionAPI) {
           if (state.workers.filter((item) => item.status !== "stopped").length + batch.length > MAX_WORKERS) throw new Error(`At most ${MAX_WORKERS} workers are allowed`);
           const started: { record: WorkerRecord; tree?: Awaited<ReturnType<typeof createWorktree>> }[] = [];
           try {
-            for (const item of batch) started.push(await addWorker(runtime, ctx, pi.getSettings().compaction as CompactionSettings | undefined, codemodeOf(pi.getSettings() as any), { ...params, tools }, item.name, item.brief, state.workers));
+            for (const item of batch) started.push(await addWorker(runtime, ctx, pi.getSettings().compaction as CompactionSettings | undefined, codemodeOf(pi.getSettings() as CodemodeSettings), { ...params, tools }, item.name, item.brief, state.workers));
             for (const { record } of started) await admitBrief(runtime, record);
           } catch (error) {
             // A batch starts all or none: the workers already made are stopped and their worktrees removed.
@@ -782,7 +784,7 @@ export default function (pi: ExtensionAPI) {
           }
           const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
           if (!conversation) throw new Error(`Worker ${worker.name} conversation is missing`);
-          await conversation.configure({ model: { provider: model.provider, modelId: model.id }, ...(params.thinking ? { thinkingLevel: params.thinking as any } : {}) }, BACKGROUND_CONTEXT);
+          await conversation.configure({ model: { provider: model.provider, modelId: model.id }, ...(params.thinking ? { thinkingLevel: params.thinking } : {}) }, BACKGROUND_CONTEXT);
           let currentStatus: WorkerRecord["status"] = worker.status;
           await runtime.harness.commit(async (tx) => {
             const target = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id);
@@ -805,7 +807,9 @@ export default function (pi: ExtensionAPI) {
           if (!worker) throw new Error("stop requires an existing worker name");
           await stopWorker(runtime, worker);
           const cleaned = params.cleanup ? await removeWorktree(runtime, worker, params.force === true, ctx.cwd) : undefined;
-          return { content: [{ type: "text", text: `Stopped ${worker.name} (${worker.id}).${cleaned ? ` ${cleaned}` : worker.branch ? ` Its worktree and branch ${worker.branch} are kept.` : ""}` }], details: { worker: worker.id } };
+          let tail = "";
+          if (cleaned) tail = ` ${cleaned}`; else if (worker.branch) tail = ` Its worktree and branch ${worker.branch} are kept.`;
+          return { content: [{ type: "text", text: `Stopped ${worker.name} (${worker.id}).${tail}` }], details: { worker: worker.id } };
         }
         case "post": {
           ensureMonitor(live(ctx));
@@ -883,7 +887,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_settled", async (_event, ctx) => { const ref = live(ctx); ref.busy = false; await flushToCoordinator(ref); });
   pi.on("mcp_servers_change", () => { invalidateWorkerMcp(); });
   // Posts a quit cut off before their follow-up go out now: the durable cursor still stands before them.
-  pi.on("session_start", (_event, ctx) => { configureWorkerCodemode(codemodeOf(pi.getSettings() as any)); const ref = live(ctx); void recoverWorkers(ctx, ref).then(() => flushToCoordinator(ref)).catch((error) => { if (ctx.hasUI) ctx.ui.setStatus("pi-swarm", replaceControlCharacters(error instanceof Error ? error.message : String(error))); }); });
+  pi.on("session_start", (_event, ctx) => { configureWorkerCodemode(codemodeOf(pi.getSettings() as CodemodeSettings)); const ref = live(ctx); void recoverWorkers(ctx, ref).then(() => flushToCoordinator(ref)).catch((error) => { if (ctx.hasUI) ctx.ui.setStatus("pi-swarm", replaceControlCharacters(error instanceof Error ? error.message : String(error))); }); });
   // The reference is dropped before closing, so nothing reaches a runtime while it closes.
   // The stall timer closes over this module's code: a reload stops it too, and session_start's recoverWorkers starts the new instance's.
   pi.on("session_shutdown", async (event, ctx) => {

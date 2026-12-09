@@ -58,6 +58,10 @@ const MEMBER_BEE = [
   ".K.K.",
 ];
 
+const stripeOf = (state: MemberBeeState) => {
+  if (state === "approval") return rgb(255, 150, 0);
+  return state === "failed" ? rgb(225, 45, 45) : DARK;
+};
 /**
  * A member's bee, 6 columns by 2 rows: gold for the coordinator, one tint per worker by `hueIndex`. The last column stays
  * free for the `z` of a member that waits. An approval request turns the stripes amber, a failure red, a stop gray.
@@ -65,7 +69,7 @@ const MEMBER_BEE = [
 export function renderMemberBee(member: { hueIndex: number; state: MemberBeeState; isCoordinator: boolean }, mode: TerminalColorMode): string[] {
   const { state } = member;
   const body = member.isCoordinator ? GOLD : WORKER_BODIES[((member.hueIndex % WORKER_BODIES.length) + WORKER_BODIES.length) % WORKER_BODIES.length];
-  const stripe = state === "approval" ? rgb(255, 150, 0) : state === "failed" ? rgb(225, 45, 45) : DARK;
+  const stripe = stripeOf(state);
   const palette: Palette = state === "stopped" ? { Y: GRAY, K: DIM_GRAY, W: LIGHT_GRAY, E: LIGHT_GRAY } : { Y: body, K: stripe, W: WING, E: EYE };
   const pixels = MEMBER_BEE.map((row) => `${row} `);
   return render(pixels, palette, mode, state === "waiting" ? [{ row: 0, col: 5, char: "z", color: ZZZ }] : []);

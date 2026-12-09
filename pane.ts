@@ -41,7 +41,15 @@ const flat = (text: string) => replaceControlCharacters(text).replace(/\s+/g, " 
 const linesOf = (text: string) => text.split("\n").map((line) => replaceControlCharacters(line));
 const wrap = (text: string, width: number) => wrapTextWithAnsi(text, Math.max(1, width));
 const clip = (text: string, width: number) => truncateToWidth(text, Math.max(0, width), "…", true);
-const workerState = (worker: PaneWorker): MemberBeeState => worker.parked.length ? "approval" : worker.status === "working" || worker.status === "failed" || worker.status === "stopped" ? worker.status : "waiting";
+const workerState = (worker: PaneWorker): MemberBeeState => {
+  if (worker.parked.length) return "approval";
+  return worker.status === "working" || worker.status === "failed" || worker.status === "stopped" ? worker.status : "waiting";
+};
+/** When a member last posted, as its card says. */
+const postedNote = (post: PaneMessage | undefined) => {
+  if (!post) return "no posts yet";
+  return post.timestamp ? `posted ${formatRelativeAge(post.timestamp)}` : `posted #${post.seq}`;
+};
 const STATE_LABEL: Record<MemberBeeState, [string, string, string]> = {
   working: ["●", "working", "success"], waiting: ["○", "waiting", "muted"], approval: ["!", "approval", "warning"], failed: ["✗", "failed", "error"], stopped: ["○", "stopped", "dim"],
 };
@@ -201,7 +209,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
       const chosen = member.key === selectedKey;
       const name = `${chosen ? "▸" : " "}${member.coordinator ? "♛ " : ""}${flat(member.name)}`;
       const post = lastPostOf(view, member);
-      const detail = member.worker?.lastError && member.state === "failed" ? fg("error", flat(member.worker.lastError)) : fg("dim", post?.timestamp ? `posted ${formatRelativeAge(post.timestamp)}` : post ? `posted #${post.seq}` : "no posts yet");
+      const detail = member.worker?.lastError && member.state === "failed" ? fg("error", flat(member.worker.lastError)) : fg("dim", postedNote(post));
       const textWidth = CARD_WIDTH - 7;
       return [
         `${sprite[0]} ${active && chosen ? fg("accent", clip(name, textWidth)) : clip(name, textWidth)}`,
@@ -299,9 +307,10 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         const text = [fg("accent", heading), waiting ? fg("warning", `${waiting} awaiting approval`) : fg("dim", `coordinator ${all[0]!.state}${view.coordinatorModel ? ` · ${flat(view.coordinatorModel)}` : ""}`), "", ""];
         const top = [border(`╭${"─".repeat(inner + 2)}╮`), ...bee.map((line, index) => row(`${line}  ${text[index] ?? ""}`)), rule()];
 
-        const hint = asking ? fg("warning", `Allow swarm:${next.taskId}? The whole command is above: ${keys(keybindings, "tui.select.pageDown")} to its end, then y allows · any other key goes back`)
-          : confirming && confirming === current.key ? fg("warning", `Stop worker ${flat(current.name)}? y/n`)
-          : fg("dim", ["tab switch pane", focus === "roster" ? "enter filter posts" : hidden ? "enter show message" : "enter hide message", "space expand", "p filter", "f follow", "z zoom", transcriptOn ? "t message" : "t transcript", next && source.decide ? "a/d allow/deny" : "", current.worker?.active ? "x stop" : "", `${keys(keybindings, "tui.select.cancel")} ${zoom ? "back" : "close"}`].filter(Boolean).join(" · "));
+        const keyHints = ["tab switch pane", focus === "roster" ? "enter filter posts" : hidden ? "enter show message" : "enter hide message", "space expand", "p filter", "f follow", "z zoom", transcriptOn ? "t message" : "t transcript", next && source.decide ? "a/d allow/deny" : "", current.worker?.active ? "x stop" : "", `${keys(keybindings, "tui.select.cancel")} ${zoom ? "back" : "close"}`].filter(Boolean).join(" · ");
+        let hint = fg("dim", keyHints);
+        if (asking) hint = fg("warning", `Allow swarm:${next.taskId}? The whole command is above: ${keys(keybindings, "tui.select.pageDown")} to its end, then y allows · any other key goes back`);
+        else if (confirming && confirming === current.key) hint = fg("warning", `Stop worker ${flat(current.name)}? y/n`);
         const bottom = [rule()];
         if (note) bottom.push(row(fg("dim", flat(note))));
         if (next && source.decide) bottom.push(row(fg("warning", `swarm:${next.taskId} waits: ${flat(next.command)}`)));

@@ -21,11 +21,19 @@ export const isStoppable = (status: WorkerSubmission["status"]) => status !== "s
 const MAX_ERROR = 160;
 /** One line of untrusted text for a terminal: control characters and runs of whitespace flattened, cut with an ellipsis. */
 const oneLine = (text: string, max = MAX_ERROR) => {
-  const flat = text.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").replace(/\s+/g, " ").trim();
-  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+  const line = text.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").replace(/\s+/g, " ").trim();
+  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
 };
 const QUOTA = /quota|rate[ _-]?limit|too many requests|\b429\b|insufficient[ _](?:credit|balance|funds)|credit balance|billing|usage limit|overloaded|capacity/i;
 const AUTH = /\b40[13]\b|unauthori[sz]ed|forbidden|invalid[ _-]?(?:api[ _-]?)?key|api[ _-]?key|authentication|not (?:logged|signed) in|log ?in|credentials?|permission denied/i;
+const detailText = (detail: unknown) => {
+  if (detail === undefined) return "";
+  return typeof detail === "string" ? detail : JSON.stringify(detail) ?? "";
+};
+const failureLabel = (text: string) => {
+  if (QUOTA.test(text)) return "quota or rate limit";
+  return AUTH.test(text) ? "auth" : "failed";
+};
 /**
  * A concise `lastError` for a run that ended without an answer, from the reason and detail pi-durable settled it with (or
  * a thrown error's message): quota or rate limit, auth and anything else are told apart, so the coordinator knows
@@ -33,11 +41,10 @@ const AUTH = /\b40[13]\b|unauthori[sz]ed|forbidden|invalid[ _-]?(?:api[ _-]?)?ke
  * answer often also says `unauthorized` for an exhausted key.
  */
 export function describeFailure(reason: string, detail?: unknown): string {
-  const extra = detail === undefined ? "" : typeof detail === "string" ? detail : JSON.stringify(detail) ?? "";
+  const extra = detailText(detail);
   const text = oneLine(`${reason}${extra && extra !== reason ? `: ${extra}` : ""}`);
   if (reason === "aborted") return "aborted";
-  const label = QUOTA.test(text) ? "quota or rate limit" : AUTH.test(text) ? "auth" : "failed";
-  return oneLine(`${label}: ${text}`);
+  return oneLine(`${failureLabel(text)}: ${text}`);
 }
 /** `mentionsOf`: only posts naming that member, its @group or @all. */
 type BoardView = { mentionsOf?: string };
@@ -78,12 +85,17 @@ export function expandBatch(name: string, brief: string, n?: number, tasks?: rea
   return briefs.map((item, index) => ({ name: n === undefined && !tasks ? name : `${name}-${index + 1}`, brief: item }));
 }
 
+const contentText = (content: unknown) => {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.flatMap((part: { type?: string; text?: string }) => part?.type === "text" && part.text ? [part.text] : []).join("\n");
+};
 /** A bounded text of the latest messages of the coordinator's session, for a worker forked from it; oldest first. */
 export function coordinatorDigest(entries: readonly { type?: string; message?: { role?: string; content?: unknown } }[], max = 6000): string {
   const lines = entries.flatMap((entry) => {
     if (entry.type !== "message" || !entry.message) return [];
     const content = entry.message.content;
-    const text = typeof content === "string" ? content : Array.isArray(content) ? content.flatMap((part: { type?: string; text?: string }) => part?.type === "text" && part.text ? [part.text] : []).join("\n") : "";
+    const text = contentText(content);
     return text.trim() ? [`${entry.message.role ?? "?"}: ${text.trim()}`] : [];
   });
   // Newest first into the budget, so what is cut is the oldest.
@@ -137,7 +149,9 @@ export type StallHistory = { tick: number; posted: Record<string, { count: numbe
  * for `STALL_DORMANT_TICKS` ticks with no worker working (a long turn is not a standstill), or a `dormant` verdict, ends the watch.
  */
 export function stallStep(history: StallHistory, verdict: Stall | "dormant" | undefined, sequence: number, working = false): { history: StallHistory; post?: Stall; dormant?: true } {
-  const tick = history.tick + 1, unchanged = sequence !== history.sequence ? 0 : working ? history.unchanged : history.unchanged + 1;
+  const tick = history.tick + 1;
+  let unchanged = history.unchanged;
+  if (sequence !== history.sequence) unchanged = 0; else if (!working) unchanged += 1;
   const next: StallHistory = { tick, posted: history.posted, unchanged, sequence };
   if (verdict === "dormant" || unchanged >= STALL_DORMANT_TICKS) return { history: next, dormant: true };
   if (!verdict) return { history: next };
@@ -189,7 +203,6 @@ type OverviewWorker = { name: string; id: string; status: WorkerSubmission["stat
 // A post's author is the worker's name, as the board tool records it; a post from before the worker joined is by an
 // earlier worker of that name.
 const postOf = (worker: OverviewWorker, messages: readonly BoardMessage[]) => messages.findLast((message) => message.seq > (worker.joined ?? 0) && message.workerId.toLowerCase() === worker.name.toLowerCase());
-const flat = (text: string, max: number) => { const line = text.replace(/\s+/g, " ").trim(); return line.length > max ? `${line.slice(0, max - 1)}…` : line; };
 const GLYPH = { working: "●", approval: "!", waiting: "○", failed: "✗", stopped: "·" } as const;
 const MAX_WIDGET_WORKERS = 6;
 /** A duration for a status line: `45s`, `3m12s`, `1h05m`. */
@@ -208,14 +221,15 @@ export function widgetLines(state: { title?: string; workers: readonly (Overview
   const live = state.workers.filter((worker) => worker.status !== "stopped");
   if (!live.length) return [];
   const latest = state.messages.at(-1);
-  const head = [`● Swarm(${flat(state.title ?? "swarm", 60)})`, ...(latest ? [`${latest.workerId}: ${flat(latest.text, 80)}`] : []), `${state.messages.length} posts`, "alt+s board · alt+x dismiss"].join(" · ");
+  const head = [`● Swarm(${oneLine(state.title ?? "swarm", 60)})`, ...(latest ? [`${latest.workerId}: ${oneLine(latest.text, 80)}`] : []), `${state.messages.length} posts`, "alt+s board · alt+x dismiss"].join(" · ");
   const stateOf = (worker: OverviewWorker) => worker.status === "working" && approval.has(worker.id) ? "approval" : worker.status;
   const rows = [...live].sort((a, b) => ORDER.indexOf(stateOf(a)) - ORDER.indexOf(stateOf(b))).map((worker) => {
     const label = stateOf(worker) as Exclude<ReturnType<typeof stateOf>, "stopped">, post = postOf(worker, state.messages);
     const started = worker.startedAt ? Date.parse(worker.startedAt) : NaN;
     const elapsed = label === "working" && !Number.isNaN(started) ? ` · ${formatElapsed(nowMs - started)}` : "";
-    const detail = label === "failed" && worker.lastError ? worker.lastError : post ? `#${post.seq}: ${post.text}` : "";
-    return paint(label, `  ${GLYPH[label]} ${worker.name} · ${label === "approval" ? "awaiting approval" : label}${elapsed}`) + (detail ? paint("detail", ` · ${flat(detail, 100)}`) : "");
+    let detail = "";
+    if (label === "failed" && worker.lastError) detail = worker.lastError; else if (post) detail = `#${post.seq}: ${post.text}`;
+    return paint(label, `  ${GLYPH[label]} ${worker.name} · ${label === "approval" ? "awaiting approval" : label}${elapsed}`) + (detail ? paint("detail", ` · ${oneLine(detail, 100)}`) : "");
   });
   const hidden = rows.length - MAX_WIDGET_WORKERS;
   return [paint("header", head), ...(hidden > 0 ? [...rows.slice(0, MAX_WIDGET_WORKERS - 1), paint("more", `  … ${hidden + 1} more`)] : rows)];
