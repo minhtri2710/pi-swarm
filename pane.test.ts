@@ -63,14 +63,14 @@ function harness(initial: PaneView, extra: Record<string, unknown> = {}, theme: 
     stop: async (id: string) => { calls.stopped.push(id); },
     ...extra,
   };
-  const run = async (body: (pane: any) => Promise<void>) => {
+  const run = async (body: (pane: any, tui: { terminal: { rows: number } }) => Promise<void>) => {
     const ui = {
       notify: (message: string) => calls.notices.push(message),
       custom: async (factory: Function) => {
         const tui = { terminal: { rows: 40 }, requestRender: () => {} };
         const pane = factory(tui, theme, new KeybindingsManager(TUI_KEYBINDINGS), () => { calls.closed = true; });
         await tick();
-        try { await body(pane); } finally { pane.dispose(); }
+        try { await body(pane, tui); } finally { pane.dispose(); }
       },
     };
     await openSwarmPane({ mode: "tui", ui } as any, source);
@@ -170,7 +170,7 @@ test("/ searches the posts with the author filter, enter keeps the query and esc
   });
 });
 
-test("g shows who mentions whom in place of the message, and an empty board says so", async () => {
+test("g shows who mentions whom in place of the board, and an empty board says so", async () => {
   const h = harness({ ...board(), messages: [...board().messages, { seq: 4, workerId: "coordinator", text: "@scout @all again", mentions: ["scout", "all"], timestamp: at(4) }] });
   await h.run(async (pane) => {
     pane.handleInput("g");
@@ -178,7 +178,7 @@ test("g shows who mentions whom in place of the message, and an empty board says
     assert.match(screen, /Mentions · 2 pairs/);
     assert.match(screen, /coordinator → scout\s+██████████ 2/);
     assert.match(screen, /coordinator → all\s+█████░░░░░ 1/);
-    assert.match(hintOf(pane.render(120)), /g message/);
+    assert.match(hintOf(pane.render(120)), /g board/);
     for (const line of pane.render(60)) assert.ok(visibleWidth(line) <= 60);
     pane.handleInput("g");
     assert.match(plain(pane.render(120)), /Message · #4 coordinator/);
@@ -187,6 +187,22 @@ test("g shows who mentions whom in place of the message, and an empty board says
   await empty.run(async (pane) => {
     pane.handleInput("g");
     assert.match(plain(pane.render(120)), /No mentions yet\./);
+  });
+});
+
+test("the mention graph takes the whole body, so every edge shows at the default terminal heights", async () => {
+  const h = harness({ ...board(), messages: [...board().messages, { seq: 4, workerId: "Scout", text: "@coder @coordinator done", mentions: ["coder", "coordinator"], timestamp: at(4) }, { seq: 5, workerId: "Coder", text: "@scout ok", mentions: ["scout"], timestamp: at(5) }] });
+  await h.run(async (pane, tui) => {
+    pane.handleInput("g");
+    for (const rows of [24, 30]) {
+      tui.terminal.rows = rows;
+      const screen = plain(pane.render(100));
+      assert.match(screen, /Mentions · 4 pairs/, `${rows} rows`);
+      for (const edge of [/coordinator → scout/, /scout\s+→ coder/, /scout\s+→ coordinator/, /coder\s+→ scout/]) assert.match(screen, edge, `${rows} rows`);
+      assert.doesNotMatch(screen, /Overview|Roster ·|Posts ·/);
+    }
+    pane.handleInput("g");
+    assert.match(plain(pane.render(100)), /Posts · 5 total/);
   });
 });
 

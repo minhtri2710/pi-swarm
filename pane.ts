@@ -101,7 +101,7 @@ const keys = (keybindings: KeybindingsManager, id: Parameters<KeybindingsManager
  * selected post or transcript, and the approval and stop controls over the selected (or first parked) worker.
  * Tab moves between the roster, posts and message; a/d allow or deny a parked call (a shows the whole command and
  * allows it only once its end was on screen), x then y stops the worker. A "new" rule marks the first post the selected
- * member had not read when the pane opened; / searches the posts, g shows who mentions whom in place of the message.
+ * member had not read when the pane opened; / searches the posts, g shows who mentions whom in place of the whole body.
  */
 export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
   if (ctx.mode !== "tui") {
@@ -122,7 +122,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
     // The parked call whose whole command is shown for a y/n, its worker, its own scroll, and whether its last line has been on screen.
     let approving: number | undefined, approvingKey: string | undefined, seenEnd = false, commandScroll = 0;
     let postsRoom = 1, messageRoom = 1, commandRoom = 1, cardsPerRow = 1;
-    // The search query, whether keys go to it, and whether the mention graph replaces the message.
+    // The search query, whether keys go to it, and whether the mention graph replaces the body below the header.
     let query = "", typing = false, graphOn = false;
     // Each member's read cursor as the pane opened: the "new" rule stays where it was until the pane closes.
     const readAt = new Map<string, number>([...(view.coordinatorLastReadSeq === undefined ? [] : [[COORDINATOR, view.coordinatorLastReadSeq] as const]), ...view.workers.flatMap((worker) => worker.lastReadSeq === undefined ? [] : [[worker.id, worker.lastReadSeq] as const])]);
@@ -357,7 +357,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         const text = [fg("accent", heading), waiting ? fg("warning", `${waiting} awaiting approval`) : fg("dim", `coordinator ${all[0]!.state}${view.coordinatorModel ? ` · ${flat(view.coordinatorModel)}` : ""}`), "", ""];
         const top = [border(`╭${"─".repeat(inner + 2)}╮`), ...bee.map((line, index) => row(`${line}  ${text[index] ?? ""}`)), rule()];
 
-        const keyHints = ["tab switch pane", focus === "roster" ? "enter filter posts" : hidden ? "enter show message" : "enter hide message", "space expand", "p filter", "/ search", "f follow", "z zoom", transcriptOn ? "t message" : "t transcript", graphOn ? "g message" : "g graph", next && source.decide ? "a/d allow/deny" : "", current.worker?.active ? "x stop" : "", `${keys(keybindings, "tui.select.cancel")} ${zoom ? "back" : "close"}`].filter(Boolean).join(" · ");
+        const keyHints = ["tab switch pane", focus === "roster" ? "enter filter posts" : hidden ? "enter show message" : "enter hide message", "space expand", "p filter", "/ search", "f follow", "z zoom", transcriptOn ? "t message" : "t transcript", graphOn ? "g board" : "g graph", next && source.decide ? "a/d allow/deny" : "", current.worker?.active ? "x stop" : "", `${keys(keybindings, "tui.select.cancel")} ${zoom ? "back" : "close"}`].filter(Boolean).join(" · ");
         let hint = fg("dim", keyHints);
         if (asking) hint = fg("warning", `Allow swarm:${next.taskId}? The whole command is above: ${keys(keybindings, "tui.select.pageDown")} to its end, then y allows · any other key goes back`);
         else if (confirming && confirming === current.key) hint = fg("warning", `Stop worker ${flat(current.name)}? y/n`);
@@ -371,6 +371,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         const room = Math.max(4, height - top.length - bottom.length);
         let middle: string[];
         if (asking) middle = commandBlock(room, inner, target);
+        else if (graphOn) middle = messageBlock(room, inner);
         else if (zoom) {
           middle = focus === "roster" ? pad(rosterBlock(Math.max(1, Math.floor((room - 1) / 3)), inner), room)
             : focus === "posts" || hidden ? postsBlock(room) : messageBlock(room, inner);
