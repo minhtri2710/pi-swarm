@@ -469,19 +469,22 @@ async function submitToWorker(conversation: Conversation, worker: WorkerRecord, 
 }
 /**
  * Gives a worker its brief as a board post, so every peer sees who owns what, and sends it that post as its first input.
- * Each step runs once however often this is called, also after a restart between them: the post is found by its request
- * id, the input by its own; a worker that has stopped gets neither, and a board message that got in first does not
+ * Each step runs once however often this is called, also after a restart between them: the input is found by its request
+ * id, and the post is made only while there is no input; a worker that has stopped gets neither, and a board message that got in first does not
  * replace the brief.
  */
 async function admitBrief(runtime: DurableRuntime, worker: WorkerRecord) {
   const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
   if (!conversation || (await snapshot(runtime)).workers.find((item) => item.id === worker.id)?.status === "stopped") return;
-  const { message } = await appendMessage(runtime, "coordinator", `@${worker.name} ${worker.brief}`, `brief:${worker.id}`);
+  // A brief already sent is not posted again, whatever the board holds: its post may have left the board with the oldest ones.
+  const requestId = `swarm-${worker.id}`;
+  const alreadySent = await conversation.commit((tx) => tx.submissionByRequest(conversation.id, requestId).then(Boolean), BACKGROUND_CONTEXT);
+  const posted = alreadySent ? undefined : (await appendMessage(runtime, "coordinator", `@${worker.name} ${worker.brief}`, `brief:${worker.id}`)).message;
   await conversation.commit(async (tx) => {
-    const requestId = `swarm-${worker.id}`, sent = await tx.submissionByRequest(conversation.id, requestId);
+    const sent = await tx.submissionByRequest(conversation.id, requestId);
     const current = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id);
     if (!current || current.status === "stopped") return;
-    if (!sent) setWorkerSubmission(current, await conversation.admit(tx, { type: "input", content: boardLine(message), requestId }));
+    if (!sent && posted) setWorkerSubmission(current, await conversation.admit(tx, { type: "input", content: boardLine(posted), requestId }));
     worker.submissionId = current.submissionId;
   }, BACKGROUND_CONTEXT);
 }

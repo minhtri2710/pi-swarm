@@ -754,6 +754,12 @@ test("add posts the brief on the board once, hands the worker that post, and giv
   // Its instructions carry the rules against answering answers, and its tools include the read-only search tools.
   assert.match(JSON.stringify(await conversation.context(BACKGROUND_CONTEXT)), /Never reply only to acknowledge/);
   assert.ok(runtime.registry.snapshot().extension("teamwork.search"));
+  // The brief's post left the board with the oldest ones: a restart finds the input sent and posts nothing.
+  await runtime.harness.commit(async (tx) => { const doc = await tx.doc(Swarm); doc.messages.length = 0; doc.workers[0].status = "working"; }, BACKGROUND_CONTEXT);
+  await on.session_start({}, ctx);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal((await board()).messages.length, 0);
+  assert.equal((await seen()).match(/@builder build the parser/g)?.length, before);
   await on.session_shutdown({ reason: "quit" }, ctx);
 });
 
