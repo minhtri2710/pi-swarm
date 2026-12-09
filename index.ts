@@ -64,7 +64,7 @@ const managerSchema = Type.Object({ mentionsOnly, action: Type.Union([Type.Liter
  * `waits`: the coordinator's open board waits; `seen`: posts a read, wait or follow-up showed the coordinator in this
  * process, known before `noteRead` commits them as `coordinatorSeen`; `busy`: between its run's start and Pi settling; `flushing`: the follow-up hand-over running now.
  */
-export type RuntimeRef = { value?: DurableRuntime; notifyCoordinator?: (messages: BoardMessage[]) => void; flushUsage?: () => Promise<void>; board?: Extension; waits?: Set<{ cursor: number; unseen: boolean; mentionsOnly: boolean; take: (rows: BoardMessage[]) => void; recheck: () => Promise<void> }>; seen?: Set<number>; busy?: boolean; flushing?: Promise<void>; monitor?: ReturnType<typeof setInterval>; stall?: StallHistory; tracked?: Tracked; state?: Readonly<SwarmState>; dismissedSeq?: number; widget?: { sync(): void } };
+export type RuntimeRef = { value?: DurableRuntime; notifyCoordinator?: (messages: BoardMessage[]) => void; flushUsage?: () => Promise<void>; board?: Extension; waits?: Set<{ cursor: number; unseen: boolean; mentionsOnly: boolean; take: (rows: BoardMessage[]) => void }>; seen?: Set<number>; busy?: boolean; flushing?: Promise<void>; monitor?: ReturnType<typeof setInterval>; stall?: StallHistory; tracked?: Tracked; state?: Readonly<SwarmState>; dismissedSeq?: number; widget?: { sync(): void } };
 /**
  * One per session, process-wide: a runtime kept across /reload keeps the board the first instance installed, whose posts
  * must reach whichever instance is live now. Per session, as sessions sharing a process each have their own runtime, and a
@@ -167,7 +167,7 @@ async function nextBoardRows(ref: RuntimeRef, runtime: DurableRuntime, cursor: n
   if (!watch) throw new Error("Swarm board is missing");
   return await new Promise<BoardMessage[]>((resolve) => {
     let done = false;
-    const wait = { cursor, unseen, mentionsOnly, take: (rows: BoardMessage[]) => finish(rows), recheck: async () => check(watch.value) };
+    const wait = { cursor, unseen, mentionsOnly, take: (rows: BoardMessage[]) => finish(rows) };
     const finish = (rows: BoardMessage[]) => { if (done) return; done = true; ref.waits?.delete(wait); markSeen(ref, rows); clearTimeout(timer); signal?.removeEventListener("abort", stop); void watch.stop(); resolve(rows); };
     (ref.waits ??= new Set()).add(wait);
     const stop = () => finish([]);
