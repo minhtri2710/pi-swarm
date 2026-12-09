@@ -635,7 +635,8 @@ function paneSource(runtime: DurableRuntime, ctx: ExtensionContext): PaneSource 
         overview: state.overview,
         coordinatorModel: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
         coordinatorStatus: ref.busy ? "working" : "waiting",
-        workers: state.workers.map((worker) => ({ id: worker.id, name: worker.name, status: displayStatus(worker), active: isStoppable(worker.status), model: `${worker.model}/${worker.thinking}`, branch: worker.branch, lastError: worker.lastError, joined: worker.joined, lastPostSeq: worker.lastPostSeq, parked: parkedOf(worker) })),
+        coordinatorLastReadSeq: state.coordinatorLastReadSeq,
+        workers: state.workers.map((worker) => ({ id: worker.id, name: worker.name, status: displayStatus(worker), active: isStoppable(worker.status), model: `${worker.model}/${worker.thinking}`, branch: worker.branch, lastError: worker.lastError, joined: worker.joined, lastPostSeq: worker.lastPostSeq, lastReadSeq: worker.lastReadSeq ?? worker.joined ?? 0, parked: parkedOf(worker) })),
         messages: state.messages.slice(-200).map((message) => ({ seq: message.seq, workerId: message.workerId, text: message.text, mentions: message.mentions, timestamp: message.timestamp })),
       };
     },

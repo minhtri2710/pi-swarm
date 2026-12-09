@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
-import { boardRows, openSwarmPane, type PaneView } from "./pane.ts";
+import { boardRows, mentionGraph, openSwarmPane, searchPosts, unreadIndex, type PaneView } from "./pane.ts";
 import { formatClock } from "./swarm-utils.ts";
 
 const PAGE_DOWN = "\u001b[6~", PAGE_UP = "\u001b[5~", UP = "\u001b[A", DOWN = "\u001b[B", RIGHT = "\u001b[C", ESC = "\u001b", TAB = "\t", ENTER = "\r";
@@ -9,6 +9,8 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 const at = (minute: number, second = 0) => new Date(2026, 0, 10, 9, minute, second).toISOString();
 const SGR = /\u001b\[[0-9;:]*m/g;
 const plain = (lines: string[]) => lines.join("\n").replace(SGR, "");
+/** The screen's footer hint, its wrapped rows joined back into one line. */
+const hintOf = (lines: string[]) => plain(lines.slice(-3, -1)).split("\n").map((line) => line.replace(/│/g, "").trim()).join(" ");
 
 test("boardRows keeps what a worker wrote or was named in, and every row without a worker", () => {
   const messages = [
@@ -18,6 +20,35 @@ test("boardRows keeps what a worker wrote or was named in, and every row without
   ];
   assert.deepEqual(boardRows(messages, { name: "Scout" }).map((row) => row.seq), [1, 2]);
   assert.equal(boardRows(messages).length, 3);
+});
+
+test("unreadIndex finds the first post after the cursor that the reader did not write", () => {
+  const list = [{ seq: 1, workerId: "lead" }, { seq: 2, workerId: "Scout" }, { seq: 3, workerId: "lead" }];
+  assert.deepEqual([unreadIndex(list, 0, "scout"), unreadIndex(list, 1, "scout"), unreadIndex(list, 1, "lead"), unreadIndex(list, 3, "scout")], [0, 2, 1, -1]);
+});
+
+test("searchPosts matches text, author or a mention, ignoring case; an empty query keeps every post", () => {
+  const messages = [
+    { workerId: "Scout", text: "Parser done", mentions: [] },
+    { workerId: "lead", text: "ship it", mentions: ["coder"] },
+    { workerId: "coder", text: "tests pass", mentions: [] },
+  ];
+  assert.deepEqual(searchPosts(messages, "PARSER").map((message) => message.workerId), ["Scout"]);
+  assert.deepEqual(searchPosts(messages, "Coder").map((message) => message.text), ["ship it", "tests pass"]);
+  assert.deepEqual(searchPosts(messages, "scout").length, 1);
+  assert.equal(searchPosts(messages, "  ").length, 3);
+  assert.deepEqual(searchPosts(messages, "nothing"), []);
+});
+
+test("mentionGraph counts posts per author and recipient, @all as all, most first", () => {
+  const edges = mentionGraph([
+    { workerId: "Lead", mentions: ["scout", "coder"] },
+    { workerId: "lead", mentions: ["scout", "scout"] },
+    { workerId: "scout", mentions: ["all"] },
+    { workerId: "coder", mentions: [] },
+  ]);
+  assert.deepEqual(edges, [{ from: "lead", to: "scout", count: 2 }, { from: "lead", to: "coder", count: 1 }, { from: "scout", to: "all", count: 1 }]);
+  assert.deepEqual(mentionGraph([]), []);
 });
 
 function harness(initial: PaneView, extra: Record<string, unknown> = {}, theme: { fg: (color: string, text: string) => string } = { fg: (_color, text) => text }) {
@@ -80,7 +111,7 @@ test("the board shows the header, overview, roster, posts, message and footer, e
     assert.ok(screen.includes(`Message · #3 Coder · ${formatClock(at(3, 30), true)}`));
     assert.match(screen, /second line/);
     assert.ok(screen.includes(`Post 3/3 (seq #3 by Coder at ${formatClock(at(3, 30), true)}, `));
-    assert.match(screen, /tab switch pane · enter hide message · space expand · p filter · f follow · z zoom · t transcript/);
+    assert.match(hintOf(pane.render(120)), /tab switch pane · enter hide message · space expand · p filter · \/ search · f follow · z zoom · t transcript · g graph/);
   });
 });
 
@@ -91,6 +122,71 @@ test("a quota-paused worker's card says paused with its reason", async () => {
     assert.match(screen, /‖ paused/);
     assert.match(screen, /quota or rate limit: 429/);
     assert.match(screen, /Build\s+██████████ 3\/3 Scout paused/);
+  });
+});
+
+test("a new rule marks the first post the selected member had not read when the pane opened, and stays", async () => {
+  const h = harness({ ...board(), coordinatorLastReadSeq: 1, workers: [worker("w1", "Scout", { lastReadSeq: 3 }), worker("w2", "Coder", { lastReadSeq: 0 })] });
+  await h.run(async (pane) => {
+    const posts = () => plain(pane.render(120)).split("\n").filter((line) => /#\d \d\d:\d\d|── new ──/.test(line)).map((line) => line.replace(/│/g, "").trim());
+    assert.deepEqual(posts().slice(0, 3).map((line) => line.startsWith("── new ──") ? "new" : line.split(" ")[0]), ["#1", "new", "#2"]);
+    h.set({ ...board(), coordinatorLastReadSeq: 3, workers: [worker("w1", "Scout", { lastReadSeq: 3 }), worker("w2", "Coder", { lastReadSeq: 3 })] });
+    await tick();
+    assert.ok(posts().some((line) => line.startsWith("── new ──")), "a read since the pane opened leaves the rule");
+    // Each member has its own rule: Scout had read every post, Coder none.
+    pane.handleInput(TAB); pane.handleInput(TAB); pane.handleInput(RIGHT);
+    assert.ok(!posts().some((line) => line.startsWith("── new ──")), "Scout read every post");
+    pane.handleInput(RIGHT);
+    assert.equal(posts().findIndex((line) => line.startsWith("── new ──")), 0);
+  });
+});
+
+test("/ searches the posts with the author filter, enter keeps the query and escape clears it", async () => {
+  const h = harness(board());
+  await h.run(async (pane) => {
+    pane.handleInput("/");
+    for (const key of "BUILT") pane.handleInput(key);
+    let screen = plain(pane.render(120));
+    assert.match(screen, /\/BUILT▏ · enter keeps · \S*escape\S* clears/);
+    assert.match(screen, /Posts · 1 of 3 · matching "BUILT"/);
+    // Keys go to the query while typing: g and p are text, not commands.
+    pane.handleInput("\x7f"); pane.handleInput("\x7f"); pane.handleInput("\x7f"); pane.handleInput("\x7f"); pane.handleInput("\x7f");
+    for (const key of "scout") pane.handleInput(key);
+    assert.match(plain(pane.render(120)), /Posts · 2 of 3 · matching "scout"/);
+    pane.handleInput(ENTER);
+    screen = plain(pane.render(120));
+    assert.doesNotMatch(screen, /enter keeps/);
+    assert.match(screen, /Posts · 2 of 3 · matching "scout"/);
+    pane.handleInput("p");
+    assert.match(plain(pane.render(120)), /Posts · 1 of 3 · by or for coordinator · matching "scout"/);
+    pane.handleInput("p");
+    pane.handleInput("/");
+    for (const key of "zzz") pane.handleInput(key);
+    assert.match(plain(pane.render(120)), /No posts match\./);
+    pane.handleInput(ESC);
+    screen = plain(pane.render(120));
+    assert.match(screen, /Posts · 2 of 3 · by or for scout\s+│/);
+    assert.equal(h.calls.closed, false, "escape while typing clears the query, not the pane");
+  });
+});
+
+test("g shows who mentions whom in place of the message, and an empty board says so", async () => {
+  const h = harness({ ...board(), messages: [...board().messages, { seq: 4, workerId: "coordinator", text: "@scout @all again", mentions: ["scout", "all"], timestamp: at(4) }] });
+  await h.run(async (pane) => {
+    pane.handleInput("g");
+    const screen = plain(pane.render(120));
+    assert.match(screen, /Mentions · 2 pairs/);
+    assert.match(screen, /coordinator → scout\s+██████████ 2/);
+    assert.match(screen, /coordinator → all\s+█████░░░░░ 1/);
+    assert.match(hintOf(pane.render(120)), /g message/);
+    for (const line of pane.render(60)) assert.ok(visibleWidth(line) <= 60);
+    pane.handleInput("g");
+    assert.match(plain(pane.render(120)), /Message · #4 coordinator/);
+  });
+  const empty = harness({ ...board(), messages: [{ seq: 1, workerId: "Scout", text: "hi", mentions: [], timestamp: at(1) }] });
+  await empty.run(async (pane) => {
+    pane.handleInput("g");
+    assert.match(plain(pane.render(120)), /No mentions yet\./);
   });
 });
 

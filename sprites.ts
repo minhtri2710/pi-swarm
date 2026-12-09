@@ -63,13 +63,16 @@ const stripeOf = (state: MemberBeeState) => {
   if (state === "paused") return rgb(110, 130, 220);
   return state === "failed" ? rgb(225, 45, 45) : DARK;
 };
+const bodyOf = (hueIndex: number, isCoordinator: boolean) => isCoordinator ? GOLD : WORKER_BODIES[((hueIndex % WORKER_BODIES.length) + WORKER_BODIES.length) % WORKER_BODIES.length];
+/** `text` in a member's body colour, the same tint its bee has. */
+export const tintMember = (text: string, member: { hueIndex: number; isCoordinator: boolean }, mode: TerminalColorMode) => styleText(text, { fg: bodyOf(member.hueIndex, member.isCoordinator) }, mode);
 /**
  * A member's bee, 6 columns by 2 rows: gold for the coordinator, one tint per worker by `hueIndex`. The last column stays
  * free for the `z` of a member that waits. An approval request turns the stripes amber, a quota pause blue, a failure red, a stop gray.
  */
 export function renderMemberBee(member: { hueIndex: number; state: MemberBeeState; isCoordinator: boolean }, mode: TerminalColorMode): string[] {
   const { state } = member;
-  const body = member.isCoordinator ? GOLD : WORKER_BODIES[((member.hueIndex % WORKER_BODIES.length) + WORKER_BODIES.length) % WORKER_BODIES.length];
+  const body = bodyOf(member.hueIndex, member.isCoordinator);
   const stripe = stripeOf(state);
   const palette: Palette = state === "stopped" ? { Y: GRAY, K: DIM_GRAY, W: LIGHT_GRAY, E: LIGHT_GRAY } : { Y: body, K: stripe, W: WING, E: EYE };
   const pixels = MEMBER_BEE.map((row) => `${row} `);

@@ -1,13 +1,13 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { getTerminalColorMode, matchesKey, replaceControlCharacters, truncateToWidth, wrapTextWithAnsi, type KeybindingsManager } from "@earendil-works/pi-tui";
-import { renderHeaderBee, renderMemberBee, type MemberBeeState } from "./sprites.ts";
+import { decodePrintableKey, getTerminalColorMode, matchesKey, replaceControlCharacters, truncateToWidth, visibleWidth, wrapTextWithAnsi, type KeybindingsManager } from "@earendil-works/pi-tui";
+import { renderHeaderBee, renderMemberBee, tintMember, type MemberBeeState } from "./sprites.ts";
 import { formatClock, formatRelativeAge, type SwarmOverview } from "./swarm-utils.ts";
 
 type PaneCall = { taskId: number; command: string; reason: string };
-/** `status` is what the worker is doing as the coordinator reads it ("working", "waiting", "paused", "failed", "stopped"); `active`: it can still be stopped. */
-type PaneWorker = { id: string; name: string; status: string; active: boolean; model: string; branch?: string; lastError?: string; parked: readonly PaneCall[]; joined?: number; lastPostSeq?: number };
+/** `status` is what the worker is doing as the coordinator reads it ("working", "waiting", "paused", "failed", "stopped"); `active`: it can still be stopped; `lastReadSeq`: its board read cursor. */
+type PaneWorker = { id: string; name: string; status: string; active: boolean; model: string; branch?: string; lastError?: string; parked: readonly PaneCall[]; joined?: number; lastPostSeq?: number; lastReadSeq?: number };
 type PaneMessage = { seq: number; workerId: string; text: string; mentions: readonly string[]; timestamp?: string };
-export type PaneView = { title?: string; overview?: SwarmOverview; coordinatorModel?: string; coordinatorStatus?: "working" | "waiting"; workers: PaneWorker[]; messages: PaneMessage[] };
+export type PaneView = { title?: string; overview?: SwarmOverview; coordinatorModel?: string; coordinatorStatus?: "working" | "waiting"; coordinatorLastReadSeq?: number; workers: PaneWorker[]; messages: PaneMessage[] };
 export type PaneSource = {
   load(): Promise<PaneView>;
   /** Calls `listener` when workers, the board or their parked calls change; returns the unsubscribe. */
@@ -24,6 +24,30 @@ export function boardRows(messages: readonly PaneMessage[], worker?: Pick<PaneWo
   if (!worker) return [...messages];
   const name = worker.name.toLowerCase();
   return messages.filter((message) => message.workerId.toLowerCase() === name || message.mentions.includes(name));
+}
+
+/** Where the "new" divider goes in `list`: the first post after `readSeq` that `reader` did not write; -1 when it read them all. */
+export function unreadIndex(list: readonly Pick<PaneMessage, "seq" | "workerId">[], readSeq: number, reader: string): number {
+  const name = reader.toLowerCase();
+  return list.findIndex((message) => message.seq > readSeq && message.workerId.toLowerCase() !== name);
+}
+/** The posts whose text, author or a mention holds `query`, ignoring case; every post for an empty query. */
+export function searchPosts<T extends Pick<PaneMessage, "workerId" | "text" | "mentions">>(messages: readonly T[], query: string): T[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [...messages];
+  return messages.filter((message) => message.text.toLowerCase().includes(needle) || message.workerId.toLowerCase().includes(needle) || message.mentions.some((name) => name.includes(needle)));
+}
+/** One edge of the mention graph: how many posts by `from` named `to` (`all` for @all). */
+export type MentionEdge = { from: string; to: string; count: number };
+/** Who mentions whom on the board, by lowercased name, most posts first, then by name. */
+export function mentionGraph(messages: readonly Pick<PaneMessage, "workerId" | "mentions">[]): MentionEdge[] {
+  const counts = new Map<string, MentionEdge>();
+  for (const message of messages) for (const to of new Set(message.mentions)) {
+    const from = message.workerId.toLowerCase(), key = `${from}\u0000${to}`;
+    const edge = counts.get(key) ?? counts.set(key, { from, to, count: 0 }).get(key)!;
+    edge.count += 1;
+  }
+  return [...counts.values()].sort((a, b) => b.count - a.count || a.from.localeCompare(b.from) || a.to.localeCompare(b.to));
 }
 
 const COORDINATOR = "coordinator";
@@ -76,7 +100,8 @@ const keys = (keybindings: KeybindingsManager, id: Parameters<KeybindingsManager
  * The swarm board: an overlay with the header, the overview of task groups, the roster of members, the posts and the
  * selected post or transcript, and the approval and stop controls over the selected (or first parked) worker.
  * Tab moves between the roster, posts and message; a/d allow or deny a parked call (a shows the whole command and
- * allows it only once its end was on screen), x then y stops the worker.
+ * allows it only once its end was on screen), x then y stops the worker. A "new" rule marks the first post the selected
+ * member had not read when the pane opened; / searches the posts, g shows who mentions whom in place of the message.
  */
 export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
   if (ctx.mode !== "tui") {
@@ -97,10 +122,19 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
     // The parked call whose whole command is shown for a y/n, its worker, its own scroll, and whether its last line has been on screen.
     let approving: number | undefined, approvingKey: string | undefined, seenEnd = false, commandScroll = 0;
     let postsRoom = 1, messageRoom = 1, commandRoom = 1, cardsPerRow = 1;
+    // The search query, whether keys go to it, and whether the mention graph replaces the message.
+    let query = "", typing = false, graphOn = false;
+    // Each member's read cursor as the pane opened: the "new" rule stays where it was until the pane closes.
+    const readAt = new Map<string, number>([...(view.coordinatorLastReadSeq === undefined ? [] : [[COORDINATOR, view.coordinatorLastReadSeq] as const]), ...view.workers.flatMap((worker) => worker.lastReadSeq === undefined ? [] : [[worker.id, worker.lastReadSeq] as const])]);
 
     const members = () => membersOf(view);
     const selected = () => members().find((member) => member.key === selectedKey) ?? members()[0]!;
-    const posts = () => filter ? boardRows(view.messages, { name: filter }) : view.messages;
+    const posts = () => searchPosts(filter ? boardRows(view.messages, { name: filter }) : view.messages, query);
+    /** The index in `list` the "new" rule goes above, for the selected member; -1 for none. */
+    const unreadAt = (list: readonly PaneMessage[]) => {
+      const member = selected(), seq = readAt.get(member.key);
+      return seq === undefined ? -1 : unreadIndex(list, seq, member.name);
+    };
     /** The index of the shown post: the newest while following, else the one chosen, or the newest if it left the list. */
     const postIndex = (list: readonly PaneMessage[]) => {
       if (!list.length) return -1;
@@ -240,28 +274,44 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
     };
 
     const postsBlock = (height: number): string[] => {
-      const list = posts(), at = postIndex(list);
-      postsRoom = Math.max(1, height - 1);
+      const list = posts(), at = postIndex(list), unread = unreadAt(list);
+      // The rule takes a line of its own, kept free whenever there is one.
+      postsRoom = Math.max(1, height - 1 - (unread >= 0 ? 1 : 0));
       if (at >= 0) {
         if (at < postsScroll) postsScroll = at;
         if (at >= postsScroll + postsRoom) postsScroll = at - postsRoom + 1;
       }
       postsScroll = Math.max(0, Math.min(postsScroll, Math.max(0, list.length - postsRoom)));
-      const label = filter ? `Posts · ${list.length} of ${view.messages.length} · by or for ${flat(filter)}` : `Posts · ${list.length} total`;
+      const narrowed = [filter ? `by or for ${flat(filter)}` : "", query ? `matching "${flat(query)}"` : ""].filter(Boolean);
+      const label = narrowed.length ? `Posts · ${list.length} of ${view.messages.length} · ${narrowed.join(" · ")}` : `Posts · ${list.length} total`;
       const out = [section(label, focus === "posts")];
       for (let index = postsScroll; index < Math.min(list.length, postsScroll + postsRoom); index++) {
         const message = list[index]!;
+        if (index === unread) out.push(fg("dim", "  ── new ──"));
         const line = `${index === at ? ">" : " "} #${message.seq} ${message.timestamp ? formatClock(message.timestamp) : "--:--"} ${flat(message.workerId)} ${flat(message.text)}`;
         out.push(index === at && focus === "posts" ? fg("accent", line) : line);
       }
-      if (!list.length) out.push(fg("dim", "  No posts."));
+      if (!list.length) out.push(fg("dim", query ? "  No posts match." : "  No posts."));
       return out;
     };
 
     const messageBlock = (height: number, inner: number): string[] => {
       messageRoom = Math.max(1, height - 1);
       let title: string, content: string[];
-      if (transcriptOn) {
+      if (graphOn) {
+        const edges = mentionGraph(view.messages), most = Math.max(1, ...edges.map((edge) => edge.count));
+        const width = Math.min(16, Math.max(4, ...edges.flatMap((edge) => [visibleWidth(flat(edge.from)), visibleWidth(flat(edge.to))])));
+        // A name in its member's hue; @all and a name no member has stay dim.
+        const cell = (name: string) => {
+          const member = members().find((item) => item.name.toLowerCase() === name), shown = clip(flat(name), width);
+          return (member ? tintMember(shown, { hueIndex: member.hue, isCoordinator: member.coordinator }, mode) : fg("dim", shown)) + " ".repeat(Math.max(0, width - visibleWidth(shown)));
+        };
+        title = `Mentions · ${edges.length} pairs`;
+        content = edges.length ? edges.map((edge) => {
+          const filled = Math.max(1, Math.round((edge.count / most) * BAR_WIDTH));
+          return `${cell(edge.from)} → ${cell(edge.to)} ${fg("accent", "█".repeat(filled))}${fg("dim", "░".repeat(BAR_WIDTH - filled))} ${edge.count}`;
+        }) : [fg("dim", "No mentions yet.")];
+      } else if (transcriptOn) {
         const member = selected();
         title = `Transcript · ${flat(member.name)}`;
         content = member.coordinator ? [fg("dim", "The coordinator is this session; its transcript is the conversation itself.")]
@@ -307,10 +357,11 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         const text = [fg("accent", heading), waiting ? fg("warning", `${waiting} awaiting approval`) : fg("dim", `coordinator ${all[0]!.state}${view.coordinatorModel ? ` · ${flat(view.coordinatorModel)}` : ""}`), "", ""];
         const top = [border(`╭${"─".repeat(inner + 2)}╮`), ...bee.map((line, index) => row(`${line}  ${text[index] ?? ""}`)), rule()];
 
-        const keyHints = ["tab switch pane", focus === "roster" ? "enter filter posts" : hidden ? "enter show message" : "enter hide message", "space expand", "p filter", "f follow", "z zoom", transcriptOn ? "t message" : "t transcript", next && source.decide ? "a/d allow/deny" : "", current.worker?.active ? "x stop" : "", `${keys(keybindings, "tui.select.cancel")} ${zoom ? "back" : "close"}`].filter(Boolean).join(" · ");
+        const keyHints = ["tab switch pane", focus === "roster" ? "enter filter posts" : hidden ? "enter show message" : "enter hide message", "space expand", "p filter", "/ search", "f follow", "z zoom", transcriptOn ? "t message" : "t transcript", graphOn ? "g message" : "g graph", next && source.decide ? "a/d allow/deny" : "", current.worker?.active ? "x stop" : "", `${keys(keybindings, "tui.select.cancel")} ${zoom ? "back" : "close"}`].filter(Boolean).join(" · ");
         let hint = fg("dim", keyHints);
         if (asking) hint = fg("warning", `Allow swarm:${next.taskId}? The whole command is above: ${keys(keybindings, "tui.select.pageDown")} to its end, then y allows · any other key goes back`);
         else if (confirming && confirming === current.key) hint = fg("warning", `Stop worker ${flat(current.name)}? y/n`);
+        else if (typing) hint = fg("accent", `/${flat(query)}▏ · enter keeps · ${keys(keybindings, "tui.select.cancel")} clears`);
         const bottom = [rule()];
         if (note) bottom.push(row(fg("dim", flat(note))));
         if (next && source.decide) bottom.push(row(fg("warning", `swarm:${next.taskId} waits: ${flat(next.command)}`)));
@@ -348,6 +399,19 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
             approving = undefined; approvingKey = undefined; commandScroll = 0;
             if (yes) act(`Allowed swarm:${taskId}`, () => source.decide!(taskId, true));
           }
+          tui.requestRender();
+          return;
+        }
+        if (typing) {
+          if (keybindings.matches(data, "tui.select.cancel")) { query = ""; typing = false; }
+          else if (matchesKey(data, "enter")) typing = false;
+          else if (matchesKey(data, "backspace")) query = query.slice(0, -1);
+          else {
+            const text = decodePrintableKey(data) ?? data;
+            if (/[\u0000-\u001f\u007f-\u009f]/.test(text)) return;
+            query += text;
+          }
+          follow = true; selectedSeq = undefined; postsScroll = 0;
           tui.requestRender();
           return;
         }
@@ -390,7 +454,10 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
           follow = true; selectedSeq = undefined; messageScroll = 0; postsScroll = 0;
         } else if (matchesKey(data, "f")) { follow = !follow; selectedSeq = follow ? undefined : posts()[postIndex(posts())]?.seq; }
         else if (matchesKey(data, "z")) zoom = !zoom;
+        else if (matchesKey(data, "/")) typing = true;
+        else if (matchesKey(data, "g")) { graphOn = !graphOn; if (graphOn) { hidden = false; transcriptOn = false; } messageScroll = 0; }
         else if (matchesKey(data, "t")) {
+          graphOn = false;
           transcriptOn = !transcriptOn;
           if (transcriptOn) { hidden = false; focus = "message"; transcript = undefined; transcriptOf = undefined; messageTail = true; loadTranscript(); } else { messageScroll = 0; messageTail = false; }
         } else if ((matchesKey(data, "a") || matchesKey(data, "d")) && target?.parked.length && source.decide) {
