@@ -22,7 +22,7 @@ import { codemodeSection as codemodeSectionFor, entryText, projectRulesBlock, wo
 import { MODEL_THINKING_LEVELS } from "@earendil-works/pi-ai/providers/model-schema";
 import { parseJsonStringArguments } from "@minhtri2710/pi-durable-shared/tool-arguments";
 import { closeDurableRuntime, flushDurableUsage, getDurableRuntime, hasDurableRuntime, isOpen, workerCodingTools, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
-import { BRIEF_DISCIPLINE, PEER_PREFIX, boardBatch, boardLine, boardRow, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, normalizeOverview, overview, selectMessages, widgetLines, settleWorkerSubmission, setWorkerSubmission, stallStep, workerInstructions, type BoardMessage, type StallHistory, type SwarmOverview, type WidgetKind } from "./swarm-utils.ts";
+import { BRIEF_DISCIPLINE, PEER_PREFIX, boardBatch, boardLine, boardRow, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, isStoppable, mentions, mentionsIn, normalizeOverview, overview, selectMessages, widgetLines, settleWorkerSubmission, setWorkerSubmission, stallStep, workerInstructions, type BoardMessage, type StallHistory, type SwarmOverview, type WidgetKind } from "./swarm-utils.ts";
 import { openSwarmPane, type PaneSource, type PaneView } from "./pane.ts";
 
 /**
@@ -630,7 +630,7 @@ function paneSource(runtime: DurableRuntime, ctx: ExtensionContext): PaneSource 
         overview: state.overview,
         coordinatorModel: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
         coordinatorStatus: ref.busy ? "working" : "waiting",
-        workers: state.workers.map((worker) => ({ id: worker.id, name: worker.name, status: worker.status, active: worker.status === "working" || worker.status === "waiting", model: `${worker.model}/${worker.thinking}`, branch: worker.branch, lastError: worker.lastError, joined: worker.joined, lastPostSeq: worker.lastPostSeq, parked: parkedOf(worker) })),
+        workers: state.workers.map((worker) => ({ id: worker.id, name: worker.name, status: worker.status, active: isStoppable(worker.status), model: `${worker.model}/${worker.thinking}`, branch: worker.branch, lastError: worker.lastError, joined: worker.joined, lastPostSeq: worker.lastPostSeq, parked: parkedOf(worker) })),
         messages: state.messages.slice(-200).map((message) => ({ seq: message.seq, workerId: message.workerId, text: message.text, mentions: message.mentions, timestamp: message.timestamp })),
       };
     },
@@ -657,7 +657,7 @@ function paneSource(runtime: DurableRuntime, ctx: ExtensionContext): PaneSource 
     ...(host ? { decide: (taskId: number, allow: boolean) => host.decide("swarm", taskId, allow) } : {}),
     async stop(workerId: string) {
       const worker = (await snapshot(runtime)).workers.find((item) => item.id === workerId);
-      if (worker && (worker.status === "working" || worker.status === "waiting")) await stopWorker(runtime, worker);
+      if (worker && isStoppable(worker.status)) await stopWorker(runtime, worker);
     },
   };
 }

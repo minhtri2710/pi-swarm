@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type StallHistory, formatClock, formatElapsed, formatRelativeAge, normalizeOverview, widgetLines } from "./swarm-utils.ts";
+import { isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type StallHistory, formatClock, formatElapsed, formatRelativeAge, normalizeOverview, widgetLines } from "./swarm-utils.ts";
 
 const rows = [
   { seq: 1, id: "a", workerId: "lead", text: "hello", mentions: ["worker"], timestamp: "now" },
@@ -310,4 +310,8 @@ test("a post naming @coordinator does not stall-ping a worker named coordinator-
   const verdict = evaluateStall({ workers: [{ name: "coordinator-1", status: "waiting", joined: 0 }], messages: board([1, "lead", "@coordinator look"]), sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set() }) as Stall;
   assert.equal(verdict.target, "coordinator");
   assert.doesNotMatch(verdict.sig, /^mention:/);
+});
+
+test("every worker that has not been stopped can be stopped, a failed one included", () => {
+  assert.deepEqual((["working", "waiting", "failed", "stopped"] as const).filter(isStoppable), ["working", "waiting", "failed"]);
 });

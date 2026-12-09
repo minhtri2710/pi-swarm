@@ -16,6 +16,8 @@ export function settleWorkerSubmission(worker: WorkerSubmission, submissionId: n
   worker.status = status;
   if (status === "failed" && lastError) worker.lastError = lastError; else delete worker.lastError;
 }
+/** A worker that has not been stopped can be: one that failed is still there to stop, and its conversation to abort. */
+export const isStoppable = (status: WorkerSubmission["status"]) => status !== "stopped";
 const MAX_ERROR = 160;
 /** One line of untrusted text for a terminal: control characters and runs of whitespace flattened, cut with an ellipsis. */
 const oneLine = (text: string, max = MAX_ERROR) => {
