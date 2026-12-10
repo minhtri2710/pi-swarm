@@ -22,6 +22,7 @@ import { codemodeSection as codemodeSectionFor, entryText, projectRulesBlock, wo
 import { MODEL_THINKING_LEVELS } from "@earendil-works/pi-ai/providers/model-schema";
 import { parseJsonStringArguments } from "@minhtri2710/pi-durable-shared/tool-arguments";
 import { closeDurableRuntime, flushDurableUsage, getDurableRuntime, hasDurableRuntime, isOpen, workerCodingTools, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
+import { configureWorkerWarming, normalizeCacheWarmingSetting } from "@minhtri2710/pi-durable-shared/worker-warming";
 import { BRIEF_DISCIPLINE, PEER_PREFIX, boardBatch, boardLine, boardRow, checkWorkerName, coordinatorDigest, describeFailure, displayStatus, evaluateStall, expandBatch, groupOf, isStoppable, mentions, mentionsIn, normalizeOverview, overview, selectMessages, statusBar, widgetLines, settleWorkerSubmission, setWorkerSubmission, stallStep, workerInstructions, type BoardMessage, type StallHistory, type SwarmOverview, type WidgetKind } from "./swarm-utils.ts";
 import { openSwarmPane, type PaneSource, type PaneView } from "./pane.ts";
 
@@ -693,6 +694,8 @@ async function recoverWorkers(ctx: ExtensionContext, ref: RuntimeRef) {
 }
 
 export default function (pi: ExtensionAPI) {
+  // The session's cacheWarming setting decides how durable workers' prompt caches are kept warm; read at each use.
+  configureWorkerWarming(() => normalizeCacheWarmingSetting(pi.getSettings()?.cacheWarming));
   // Each instance takes its session's posts, set wherever it reaches the session, so a reloaded one takes them over.
   const live = (ctx: ExtensionContext) => {
     const ref = refFor(ctx);
