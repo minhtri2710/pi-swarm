@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { decodePrintableKey, getTerminalColorMode, matchesKey, replaceControlCharacters, truncateToWidth, visibleWidth, wrapTextWithAnsi, type KeybindingsManager } from "@earendil-works/pi-tui";
+import { DIAGRAM_FALLBACK, drawGraph } from "./graph.ts";
 import { renderHeaderBee, renderMemberBee, tintMember, type MemberBeeState } from "./sprites.ts";
 import { formatClock, formatRelativeAge, type SwarmOverview } from "./swarm-utils.ts";
 
@@ -307,10 +308,14 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
           return (member ? tintMember(shown, { hueIndex: member.hue, isCoordinator: member.coordinator }, mode) : fg("dim", shown)) + " ".repeat(Math.max(0, width - visibleWidth(shown)));
         };
         title = `Mentions · ${edges.length} pairs`;
-        content = edges.length ? edges.map((edge) => {
+        const rows = edges.map((edge) => {
           const filled = Math.max(1, Math.round((edge.count / most) * BAR_WIDTH));
           return `${cell(edge.from)} → ${cell(edge.to)} ${fg("accent", "█".repeat(filled))}${fg("dim", "░".repeat(BAR_WIDTH - filled))} ${edge.count}`;
-        }) : [fg("dim", "No mentions yet.")];
+        });
+        // The diagram sits above the rows in the room they leave; names in each member's hue, @all as the broadcast box.
+        const painted = members().map((member) => ({ name: flat(member.name), paint: (text: string) => tintMember(text, { hueIndex: member.hue, isCoordinator: member.coordinator }, mode) }));
+        const diagram = edges.length ? drawGraph(edges.map((edge) => ({ ...edge, from: flat(edge.from), to: flat(edge.to) })), painted, inner - 2, messageRoom - rows.length - 1) : [];
+        content = edges.length ? [...(diagram[0] === DIAGRAM_FALLBACK ? [fg("dim", DIAGRAM_FALLBACK)] : diagram), "", ...rows] : [fg("dim", "No mentions yet.")];
       } else if (transcriptOn) {
         const member = selected();
         title = `Transcript · ${flat(member.name)}`;

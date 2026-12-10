@@ -178,6 +178,10 @@ test("g shows who mentions whom in place of the board, and an empty board says s
     assert.match(screen, /Mentions · 2 pairs/);
     assert.match(screen, /coordinator → scout\s+██████████ 2/);
     assert.match(screen, /coordinator → all\s+█████░░░░░ 1/);
+    // The diagram above the rows: boxed members, @all as the broadcast box, the heavier lane for two posts.
+    assert.match(screen, /╭─+╮\s+╭─+╮\s+╔═+╗/);
+    assert.match(screen, /│ coordinator │\s+│ scout │\s+║ @all ║/);
+    assert.match(screen, /┝━+2▶┙/);
     assert.match(hintOf(pane.render(120)), /g board/);
     for (const line of pane.render(60)) assert.ok(visibleWidth(line) <= 60);
     pane.handleInput("g");
@@ -201,6 +205,8 @@ test("the mention graph takes the whole body, so every edge shows at the default
       for (const edge of [/coordinator → scout/, /scout\s+→ coder/, /scout\s+→ coordinator/, /coder\s+→ scout/]) assert.match(screen, edge, `${rows} rows`);
       assert.doesNotMatch(screen, /Overview|Roster ·|Posts ·/);
     }
+    tui.terminal.rows = 40;
+    assert.match(plain(pane.render(100)), /│ coordinator │/, "the diagram shows once there is room for it");
     pane.handleInput("g");
     assert.match(plain(pane.render(100)), /Posts · 5 total/);
   });
