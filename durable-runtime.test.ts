@@ -1135,6 +1135,30 @@ test("a transcript page whose newest entries have no text still offers the curso
 });
 
 
+test("a transcript shows a worker's prompt as a [system] line, and entryId shows that entry in full with the codemode description", async () => {
+  const { fauxProvider, fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  const faux = fauxProvider(), model = faux.getModel();
+  const registry = { getAll: () => [model], getAvailable: () => [model], getProvider: () => undefined, find: (p: string, id: string) => p === model.provider && id === model.id ? model : undefined, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  const { default: swarm } = await import("./index.ts");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({ defaultTools: ["codemode"] }), sendMessage: () => {}, setModel: async () => true, setThinkingLevel: () => {} } as any);
+  try {
+    faux.setResponses([fauxAssistantMessage("looked")]);
+    await tools.swarm.execute("id", { action: "add", name: "Scout", brief: "look", model: `${model.provider}/${model.id}` }, undefined, undefined, ctx);
+    const read = (args: object) => tools.swarm_read.execute("id", { action: "transcript", name: "Scout", ...args }, undefined, undefined, ctx);
+    let line: RegExpExecArray | null = null;
+    for (const deadline = Date.now() + 5000; !line && Date.now() < deadline; await new Promise((r) => setTimeout(r, 20))) line = /^#(\d+) \[pi\.system\] \[system\] sections: [^\n]*swarm_codemode[^\n]*; tools: [^\n]*\+codemode/m.exec((await read({})).content[0].text);
+    assert.ok(line, "the page shows the worker's system entry as one line");
+    const full = await read({ entryId: Number(line[1]) });
+    assert.equal(full.details.entries.length, 1);
+    assert.match(full.content[0].text, /## tool codemode\n[^\n]*[\s\S]*api\(/);
+    assert.match(full.content[0].text, /Promise\.allSettled/);
+    await assert.rejects(read({ entryId: 999999 }), /has no entry 999999/);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
 test("/swarm <goal> sends the goal without opening a runtime", async () => {
   const ctx = context(`memory-${crypto.randomUUID()}`);
   const { default: swarm } = await import("./index.ts");
