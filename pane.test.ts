@@ -4,7 +4,7 @@ import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from "@earendil-wor
 import { boardRows, mentionGraph, openSwarmPane, searchPosts, unreadIndex, type PaneView } from "./pane.ts";
 import { formatClock } from "./swarm-utils.ts";
 
-const PAGE_DOWN = "\u001b[6~", PAGE_UP = "\u001b[5~", UP = "\u001b[A", DOWN = "\u001b[B", RIGHT = "\u001b[C", ESC = "\u001b", TAB = "\t", ENTER = "\r";
+const PAGE_DOWN = "\u001b[6~", PAGE_UP = "\u001b[5~", UP = "\u001b[A", DOWN = "\u001b[B", RIGHT = "\u001b[C", LEFT = "\u001b[D", ESC = "\u001b", TAB = "\t", ENTER = "\r";
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 const at = (minute: number, second = 0) => new Date(2026, 0, 10, 9, minute, second).toISOString();
 const SGR = /\u001b\[[0-9;:]*m/g;
@@ -209,6 +209,40 @@ test("the mention graph takes the whole body, so every edge shows at the default
     assert.match(plain(pane.render(100)), /│ coordinator │/, "the diagram shows once there is room for it");
     pane.handleInput("g");
     assert.match(plain(pane.render(100)), /Posts · 5 total/);
+  });
+});
+
+test("in the graph ←/→ replay it one post at a time, space plays a post every 500 ms, l goes back to live", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const h = harness({ ...board(), messages: [...board().messages, { seq: 4, workerId: "Scout", text: "@coder go", mentions: ["coder"], timestamp: at(4) }] });
+  await h.run(async (pane) => {
+    const title = () => plain(pane.render(120)).match(/Mentions · [^│]*?(?=\s*│)/)?.[0];
+    pane.handleInput("g");
+    assert.equal(title(), "Mentions · 2 pairs · Live");
+    assert.match(hintOf(pane.render(120)), /←\/→ replay · space play · l live · g board/);
+    pane.handleInput(LEFT);
+    assert.equal(title(), "Mentions · 1 pairs · Replay 3/4 · #3");
+    assert.doesNotMatch(plain(pane.render(120)), /scout\s+→ coder/);
+    pane.handleInput(LEFT); pane.handleInput(LEFT); pane.handleInput(LEFT);
+    assert.equal(title(), "Mentions · 1 pairs · Replay 1/4 · #1", "the first post is as far back as it goes");
+    pane.handleInput(RIGHT);
+    assert.equal(title(), "Mentions · 1 pairs · Replay 2/4 · #2");
+    pane.handleInput(" ");
+    assert.equal(title(), "Mentions · 1 pairs · Replay 2/4 · #2 · playing");
+    t.mock.timers.tick(500);
+    assert.equal(title(), "Mentions · 1 pairs · Replay 3/4 · #3 · playing");
+    t.mock.timers.tick(500);
+    assert.equal(title(), "Mentions · 2 pairs · Replay 4/4 · #4", "play stops at the last post");
+    assert.match(plain(pane.render(120)), /scout\s+→ coder/);
+    pane.handleInput(" ");
+    assert.equal(title(), "Mentions · 0 pairs · Replay 0/4 · playing", "play from the end starts again before the first post");
+    pane.handleInput("l");
+    assert.equal(title(), "Mentions · 2 pairs · Live");
+    t.mock.timers.tick(2000);
+    assert.equal(title(), "Mentions · 2 pairs · Live", "live stops the player");
+    pane.handleInput(LEFT);
+    pane.handleInput("g"); pane.handleInput("g");
+    assert.equal(title(), "Mentions · 2 pairs · Live", "leaving the graph leaves the replay");
   });
 });
 

@@ -52,7 +52,7 @@ export function mentionGraph(messages: readonly Pick<PaneMessage, "workerId" | "
 }
 
 const COORDINATOR = "coordinator";
-const CARD_WIDTH = 24, CARD_GAP = 1, BAR_WIDTH = 10, TRANSCRIPT_REFRESH_MS = 5_000;
+const CARD_WIDTH = 24, CARD_GAP = 1, BAR_WIDTH = 10, TRANSCRIPT_REFRESH_MS = 5_000, REPLAY_STEP_MS = 500;
 /** Lines the posts and the message need to be of any use; the overview and the roster give way before them. */
 const FLEX_MIN = 8;
 /** Stands for a divider rule in a list of body lines. */
@@ -125,6 +125,28 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
     let postsRoom = 1, messageRoom = 1, commandRoom = 1, cardsPerRow = 1;
     // The search query, whether keys go to it, and whether the mention graph replaces the body below the header.
     let query = "", typing = false, graphOn = false;
+    // Replay of the mention graph: how many of the first posts it is drawn from (undefined: live, every post), and the play timer.
+    let replayAt: number | undefined, player: ReturnType<typeof setInterval> | undefined;
+    const pause = () => { if (player) clearInterval(player); player = undefined; };
+    const live = () => { pause(); replayAt = undefined; };
+    /** Steps the replay by `delta` posts from where it is (live counts as after the last), within the first and the last post. */
+    const step = (delta: number) => {
+      const total = view.messages.length;
+      if (!total) return false;
+      const next = Math.max(1, Math.min(total, (replayAt ?? total) + delta));
+      const moved = next !== replayAt;
+      replayAt = next;
+      return moved;
+    };
+    const play = () => {
+      if (player) { pause(); return; }
+      if (replayAt === undefined || replayAt >= view.messages.length) replayAt = 0;
+      player = setInterval(() => {
+        if (closed) return;
+        if (!step(1) || replayAt === view.messages.length) pause();
+        tui.requestRender();
+      }, REPLAY_STEP_MS);
+    };
     // Each member's read cursor as the pane opened: the "new" rule stays where it was until the pane closes.
     const readAt = new Map<string, number>([...(view.coordinatorLastReadSeq === undefined ? [] : [[COORDINATOR, view.coordinatorLastReadSeq] as const]), ...view.workers.flatMap((worker) => worker.lastReadSeq === undefined ? [] : [[worker.id, worker.lastReadSeq] as const])]);
 
@@ -300,14 +322,15 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
       messageRoom = Math.max(1, height - 1);
       let title: string, content: string[];
       if (graphOn) {
-        const edges = mentionGraph(view.messages), most = Math.max(1, ...edges.map((edge) => edge.count));
+        const shown = replayAt === undefined ? view.messages : view.messages.slice(0, replayAt), last = shown.at(-1);
+        const edges = mentionGraph(shown), most = Math.max(1, ...edges.map((edge) => edge.count));
         const width = Math.min(16, Math.max(4, ...edges.flatMap((edge) => [visibleWidth(flat(edge.from)), visibleWidth(flat(edge.to))])));
         // A name in its member's hue; @all and a name no member has stay dim.
         const cell = (name: string) => {
           const member = members().find((item) => item.name.toLowerCase() === name), shown = clip(flat(name), width);
           return (member ? tintMember(shown, { hueIndex: member.hue, isCoordinator: member.coordinator }, mode) : fg("dim", shown)) + " ".repeat(Math.max(0, width - visibleWidth(shown)));
         };
-        title = `Mentions · ${edges.length} pairs`;
+        title = `Mentions · ${edges.length} pairs · ${replayAt === undefined ? "Live" : `Replay ${replayAt}/${view.messages.length}${last ? ` · #${last.seq}` : ""}${player ? " · playing" : ""}`}`;
         const rows = edges.map((edge) => {
           const filled = Math.max(1, Math.round((edge.count / most) * BAR_WIDTH));
           return `${cell(edge.from)} → ${cell(edge.to)} ${fg("accent", "█".repeat(filled))}${fg("dim", "░".repeat(BAR_WIDTH - filled))} ${edge.count}`;
@@ -362,7 +385,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         const text = [fg("accent", heading), waiting ? fg("warning", `${waiting} awaiting approval`) : fg("dim", `coordinator ${all[0]!.state}${view.coordinatorModel ? ` · ${flat(view.coordinatorModel)}` : ""}`), "", ""];
         const top = [border(`╭${"─".repeat(inner + 2)}╮`), ...bee.map((line, index) => row(`${line}  ${text[index] ?? ""}`)), rule()];
 
-        const keyHints = ["tab switch pane", focus === "roster" ? "enter filter posts" : hidden ? "enter show message" : "enter hide message", "space expand", "p filter", "/ search", "f follow", "z zoom", transcriptOn ? "t message" : "t transcript", graphOn ? "g board" : "g graph", next && source.decide ? "a/d allow/deny" : "", current.worker?.active ? "x stop" : "", `${keys(keybindings, "tui.select.cancel")} ${zoom ? "back" : "close"}`].filter(Boolean).join(" · ");
+        const keyHints = ["tab switch pane", focus === "roster" ? "enter filter posts" : hidden ? "enter show message" : "enter hide message", "space expand", "p filter", "/ search", "f follow", "z zoom", transcriptOn ? "t message" : "t transcript", graphOn ? "←/→ replay · space play · l live · g board" : "g graph", next && source.decide ? "a/d allow/deny" : "", current.worker?.active ? "x stop" : "", `${keys(keybindings, "tui.select.cancel")} ${zoom ? "back" : "close"}`].filter(Boolean).join(" · ");
         let hint = fg("dim", keyHints);
         if (asking) hint = fg("warning", `Allow swarm:${next.taskId}? The whole command is above: ${keys(keybindings, "tui.select.pageDown")} to its end, then y allows · any other key goes back`);
         else if (confirming && confirming === current.key) hint = fg("warning", `Stop worker ${flat(current.name)}? y/n`);
@@ -440,7 +463,10 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         const pageUp = keybindings.matches(data, "tui.select.pageUp"), pageDown = keybindings.matches(data, "tui.select.pageDown");
         if (keybindings.matches(data, "tui.select.cancel")) {
           if (zoom) zoom = false; else { done(); return; }
-        } else if (matchesKey(data, "tab")) {
+        } else if (graphOn && (matchesKey(data, "left") || matchesKey(data, "right"))) { pause(); step(matchesKey(data, "left") ? -1 : 1); }
+        else if (graphOn && matchesKey(data, "space")) play();
+        else if (graphOn && (matchesKey(data, "l") || matchesKey(data, "shift+l"))) live();
+        else if (matchesKey(data, "tab")) {
           const order: Focus[] = hidden ? ["roster", "posts"] : ["roster", "posts", "message"];
           focus = order[(order.indexOf(focus) + 1) % order.length]!;
         } else if (up || down || pageUp || pageDown || sideways) {
@@ -461,9 +487,9 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         } else if (matchesKey(data, "f")) { follow = !follow; selectedSeq = follow ? undefined : posts()[postIndex(posts())]?.seq; }
         else if (matchesKey(data, "z")) zoom = !zoom;
         else if (matchesKey(data, "/")) typing = true;
-        else if (matchesKey(data, "g")) { graphOn = !graphOn; if (graphOn) { hidden = false; transcriptOn = false; } messageScroll = 0; }
+        else if (matchesKey(data, "g")) { graphOn = !graphOn; live(); if (graphOn) { hidden = false; transcriptOn = false; } messageScroll = 0; }
         else if (matchesKey(data, "t")) {
-          graphOn = false;
+          graphOn = false; live();
           transcriptOn = !transcriptOn;
           if (transcriptOn) { hidden = false; focus = "message"; transcript = undefined; transcriptOf = undefined; messageTail = true; loadTranscript(); } else { messageScroll = 0; messageTail = false; }
         } else if ((matchesKey(data, "a") || matchesKey(data, "d")) && target?.parked.length && source.decide) {
@@ -475,7 +501,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         tui.requestRender();
       },
       invalidate() {},
-      dispose() { closed = true; clearInterval(timer); unsubscribe(); },
+      dispose() { closed = true; clearInterval(timer); pause(); unsubscribe(); },
     };
   }, { overlay: true, overlayOptions: { anchor: "center", width: "96%", minWidth: 60, maxHeight: "96%", margin: 1 } });
 }
