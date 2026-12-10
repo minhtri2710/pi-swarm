@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
-import { boardRows, mentionGraph, openSwarmPane, searchPosts, unreadIndex, type PaneView } from "./pane.ts";
+import { boardRows, mentionGraph, openSwarmPane, rosterOrder, searchPosts, unreadIndex, type PaneView } from "./pane.ts";
 import { formatClock } from "./swarm-utils.ts";
 
 const PAGE_DOWN = "\u001b[6~", PAGE_UP = "\u001b[5~", UP = "\u001b[A", DOWN = "\u001b[B", RIGHT = "\u001b[C", LEFT = "\u001b[D", ESC = "\u001b", TAB = "\t", ENTER = "\r";
@@ -49,6 +49,16 @@ test("mentionGraph counts posts per author and recipient, @all as all, most firs
   ]);
   assert.deepEqual(edges, [{ from: "lead", to: "scout", count: 2 }, { from: "lead", to: "coder", count: 1 }, { from: "scout", to: "all", count: 1 }]);
   assert.deepEqual(mentionGraph([]), []);
+});
+
+test("rosterOrder: coordinator then Active, Standing by, Retired, each in order, narrowed by name or model", () => {
+  const member = (name: string, state: string, model?: string, coordinator = false) => ({ name, state: state as never, model, coordinator });
+  const all = [member("coordinator", "waiting", "a/opus", true), member("Idle", "waiting", "m/x"), member("Gone", "stopped", "m/x"), member("Busy", "working", "m/y"), member("Asks", "approval", "m/y"), member("Held", "paused", "m/y"), member("Broke", "failed", "m/y")];
+  const names = (query?: string) => rosterOrder(all, query).map((entry) => `${entry.label}: ${entry.members.map((item) => item.name).join(" ")}`);
+  assert.deepEqual(names(), ["Active: coordinator Busy Asks Held Broke", "Standing by: Idle", "Retired: Gone"]);
+  assert.deepEqual(names("M/X"), ["Standing by: Idle", "Retired: Gone"]);
+  assert.deepEqual(names("bus"), ["Active: Busy"]);
+  assert.deepEqual(names("nobody"), []);
 });
 
 function harness(initial: PaneView, extra: Record<string, unknown> = {}, theme: { fg: (color: string, text: string) => string } = { fg: (_color, text) => text }) {
@@ -243,6 +253,41 @@ test("in the graph ←/→ replay it one post at a time, space plays a post ever
     pane.handleInput(LEFT);
     pane.handleInput("g"); pane.handleInput("g");
     assert.equal(title(), "Mentions · 2 pairs · Live", "leaving the graph leaves the replay");
+  });
+});
+
+test("the roster groups members, r shows the collapsed Retired group, and / in the roster searches members, not posts", async () => {
+  const view = { ...board(), workers: [worker("w1", "Scout", { status: "waiting" }), worker("w2", "Coder"), worker("w3", "Old", { status: "stopped", active: false, model: "z/zed" })] };
+  const h = harness(view);
+  await h.run(async (pane, tui) => {
+    // Tall enough for the overview and every roster row; a shorter pane scrolls the roster to the selected member.
+    tui.terminal.rows = 60;
+    const lines = () => plain(pane.render(120)).split("\n").map((line) => line.replace(/│/g, "").trim());
+    const headings = () => lines().filter((line) => /^(Active|Standing by|Retired) · /.test(line));
+    assert.deepEqual(headings(), ["Active · 2", "Standing by · 1", "Retired · 1 · r shows"]);
+    assert.ok(!lines().some((line) => line.includes(" Old")), "a collapsed group shows no cards");
+    assert.match(hintOf(pane.render(120)), /r show retired/);
+    pane.handleInput("r");
+    assert.deepEqual(headings().at(-1), "Retired · 1 · r hides");
+    assert.ok(lines().some((line) => /\bOld\b/.test(line)), "the retired card shows");
+    pane.handleInput(TAB); pane.handleInput(TAB);
+    for (let index = 0; index < 3; index++) pane.handleInput(RIGHT);
+    assert.match(plain(pane.render(120)), /▸Old/, "the arrows reach a shown retired member, after the active and standing ones");
+    pane.handleInput("r");
+    assert.doesNotMatch(plain(pane.render(120)), /▸Old/, "hiding Retired moves the selection off it");
+    pane.handleInput("/");
+    for (const key of "ZED") pane.handleInput(key);
+    let screen = plain(pane.render(120));
+    assert.match(screen, /members \/ZED▏ by name or model/);
+    assert.match(screen, /Roster · 4 members, 1 waiting · [^│]*matching "ZED"/);
+    assert.deepEqual(headings(), ["Retired · 1 · r shows"]);
+    assert.match(screen, /Posts · 3 total/, "the post search is untouched");
+    pane.handleInput(ENTER);
+    pane.handleInput("r");
+    assert.match(plain(pane.render(120)), /▸Old/, "the only shown member is selected");
+    pane.handleInput("/"); pane.handleInput(ESC);
+    assert.deepEqual(headings(), ["Active · 2", "Standing by · 1", "Retired · 1 · r hides"]);
+    assert.equal(h.calls.closed, false);
   });
 });
 

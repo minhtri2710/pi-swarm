@@ -87,6 +87,17 @@ function membersOf(view: PaneView): Member[] {
   ];
 }
 
+/** The roster's groups in order; the coordinator leads Active whatever its state, and a failed worker stays there to be seen to. */
+const ROSTER_GROUPS = [["active", "Active"], ["standing", "Standing by"], ["retired", "Retired"]] as const;
+type RosterGroup = (typeof ROSTER_GROUPS)[number][0];
+const rosterGroup = (member: Pick<Member, "coordinator" | "state">): RosterGroup => member.coordinator ? "active" : member.state === "stopped" ? "retired" : member.state === "waiting" ? "standing" : "active";
+/** `members` by roster group, keeping their order within a group, that match `query` by name or model, ignoring case. */
+export function rosterOrder<T extends Pick<Member, "coordinator" | "state" | "name" | "model">>(members: readonly T[], query = ""): { group: RosterGroup; label: string; members: T[] }[] {
+  const needle = query.trim().toLowerCase();
+  const found = members.filter((member) => !needle || member.name.toLowerCase().includes(needle) || !!member.model?.toLowerCase().includes(needle));
+  return ROSTER_GROUPS.map(([group, label]) => ({ group, label, members: found.filter((member) => rosterGroup(member) === group) })).filter((entry) => entry.members.length);
+}
+
 /** The newest post of `member`: for a worker, since it joined, as an earlier post under its name is a predecessor's. */
 const lastPostOf = (view: PaneView, member: Member) => view.messages.findLast((message) => message.seq > (member.worker?.joined ?? 0) && message.workerId.toLowerCase() === member.name.toLowerCase());
 
@@ -125,6 +136,8 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
     let postsRoom = 1, messageRoom = 1, commandRoom = 1, cardsPerRow = 1;
     // The search query, whether keys go to it, and whether the mention graph replaces the body below the header.
     let query = "", typing = false, graphOn = false;
+    // The roster's own search, whether keys go to it, and whether the Retired group shows its cards.
+    let memberQuery = "", memberTyping = false, showRetired = false;
     // Replay of the mention graph: how many of the first posts it is drawn from (undefined: live, every post), and the play timer.
     let replayAt: number | undefined, player: ReturnType<typeof setInterval> | undefined;
     const pause = () => { if (player) clearInterval(player); player = undefined; };
@@ -151,6 +164,10 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
     const readAt = new Map<string, number>([...(view.coordinatorLastReadSeq === undefined ? [] : [[COORDINATOR, view.coordinatorLastReadSeq] as const]), ...view.workers.flatMap((worker) => worker.lastReadSeq === undefined ? [] : [[worker.id, worker.lastReadSeq] as const])]);
 
     const members = () => membersOf(view);
+    const groups = () => rosterOrder(members(), memberQuery);
+    /** The members the roster shows cards for, in its order: what the arrows move through. */
+    const shownMembers = () => groups().flatMap((entry) => entry.group === "retired" && !showRetired ? [] : entry.members);
+    const keepSelectionShown = () => { const shown = shownMembers(); if (shown.length && !shown.some((member) => member.key === selectedKey)) selectedKey = shown[0]!.key; };
     const selected = () => members().find((member) => member.key === selectedKey) ?? members()[0]!;
     const posts = () => searchPosts(filter ? boardRows(view.messages, { name: filter }) : view.messages, query);
     /** The index in `list` the "new" rule goes above, for the selected member; -1 for none. */
@@ -212,6 +229,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         if (closed) return;
         view = next;
         if (!members().some((member) => member.key === selectedKey)) selectedKey = COORDINATOR;
+        keepSelectionShown();
         const target = view.workers.find((worker) => worker.id === approvingKey);
         if (approving !== undefined && target?.parked[0]?.taskId !== approving) { approving = undefined; approvingKey = undefined; commandScroll = 0; }
         if (confirming && !view.workers.find((worker) => worker.id === confirming)?.active) confirming = undefined;
@@ -274,24 +292,37 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         detail,
       ];
     };
-    const cardRows = (inner: number) => {
+    /** The roster as rows: a group's first row carries its heading, a collapsed Retired is its heading alone. */
+    const rosterRows = (inner: number) => {
       cardsPerRow = Math.max(1, Math.floor((inner + CARD_GAP) / (CARD_WIDTH + CARD_GAP)));
-      return Math.ceil(members().length / cardsPerRow);
+      return groups().flatMap(({ group, label, members: inGroup }) => {
+        const collapsed = group === "retired" && !showRetired;
+        const heading = `${label} · ${inGroup.length}${group === "retired" ? ` · r ${collapsed ? "shows" : "hides"}` : ""}`;
+        if (collapsed) return [{ heading, cards: [] as Member[] }];
+        return Array.from({ length: Math.ceil(inGroup.length / cardsPerRow) }, (_, row) => ({ heading: row ? undefined : heading, cards: inGroup.slice(row * cardsPerRow, (row + 1) * cardsPerRow) }));
+      });
     };
-    const rosterBlock = (rows: number, inner: number): string[] => {
-      const all = members();
-      const total = cardRows(inner);
-      const selectedRow = Math.floor(Math.max(0, all.findIndex((member) => member.key === selectedKey)) / cardsPerRow);
-      const visible = Math.max(1, Math.min(rows, total));
-      rosterScroll = Math.max(0, Math.min(rosterScroll, total - visible));
+    const rowHeight = (row: { heading?: string; cards: readonly Member[] }) => (row.heading ? 1 : 0) + (row.cards.length ? 3 : 0);
+    /** Lines the tallest run of `count` roster rows takes. */
+    const rosterHeight = (count: number, inner: number) => {
+      const rows = rosterRows(inner).map(rowHeight);
+      return Math.max(1, ...rows.map((_, start) => rows.slice(start, start + count).reduce((sum, height) => sum + height, 0)));
+    };
+    const rosterBlock = (count: number, inner: number): string[] => {
+      const all = members(), rows = rosterRows(inner);
+      const selectedRow = Math.max(0, rows.findIndex((row) => row.cards.some((member) => member.key === selectedKey)));
+      const visible = Math.max(1, Math.min(count, rows.length));
+      rosterScroll = Math.max(0, Math.min(rosterScroll, rows.length - visible));
       if (selectedRow < rosterScroll) rosterScroll = selectedRow;
       if (selectedRow >= rosterScroll + visible) rosterScroll = selectedRow - visible + 1;
       const waiting = all.filter((member) => member.state === "waiting").length;
       const models = [...new Set(all.flatMap((member) => member.model ? [flat(member.model)] : []))];
-      const out = [section(`Roster · ${all.length} members, ${waiting} waiting${models.length ? ` · ${models.join(", ")}` : ""}`, focus === "roster")];
-      for (let row = rosterScroll; row < rosterScroll + visible; row++) {
-        const cards = all.slice(row * cardsPerRow, (row + 1) * cardsPerRow).map((member) => cardOf(member, focus === "roster"));
-        for (let line = 0; line < 3; line++) out.push(cards.map((card) => clip(card[line]!, CARD_WIDTH)).join(" ".repeat(CARD_GAP)));
+      const out = [section(`Roster · ${all.length} members, ${waiting} waiting${models.length ? ` · ${models.join(", ")}` : ""}${memberQuery ? ` · matching "${flat(memberQuery)}"` : ""}`, focus === "roster")];
+      if (!rows.length) out.push(fg("dim", "  No members match."));
+      for (const row of rows.slice(rosterScroll, rosterScroll + visible)) {
+        if (row.heading) out.push(fg("muted", `  ${row.heading}`));
+        const cards = row.cards.map((member) => cardOf(member, focus === "roster"));
+        if (cards.length) for (let line = 0; line < 3; line++) out.push(cards.map((card) => clip(card[line]!, CARD_WIDTH)).join(" ".repeat(CARD_GAP)));
       }
       return out;
     };
@@ -385,11 +416,12 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         const text = [fg("accent", heading), waiting ? fg("warning", `${waiting} awaiting approval`) : fg("dim", `coordinator ${all[0]!.state}${view.coordinatorModel ? ` · ${flat(view.coordinatorModel)}` : ""}`), "", ""];
         const top = [border(`╭${"─".repeat(inner + 2)}╮`), ...bee.map((line, index) => row(`${line}  ${text[index] ?? ""}`)), rule()];
 
-        const keyHints = ["tab switch pane", focus === "roster" ? "enter filter posts" : hidden ? "enter show message" : "enter hide message", "space expand", "p filter", "/ search", "f follow", "z zoom", transcriptOn ? "t message" : "t transcript", graphOn ? "←/→ replay · space play · l live · g board" : "g graph", next && source.decide ? "a/d allow/deny" : "", current.worker?.active ? "x stop" : "", `${keys(keybindings, "tui.select.cancel")} ${zoom ? "back" : "close"}`].filter(Boolean).join(" · ");
+        const keyHints = ["tab switch pane", focus === "roster" ? "enter filter posts" : hidden ? "enter show message" : "enter hide message", "space expand", "p filter", "/ search", "f follow", "z zoom", groups().some((entry) => entry.group === "retired") ? `r ${showRetired ? "hide" : "show"} retired` : "", transcriptOn ? "t message" : "t transcript", graphOn ? "←/→ replay · space play · l live · g board" : "g graph", next && source.decide ? "a/d allow/deny" : "", current.worker?.active ? "x stop" : "", `${keys(keybindings, "tui.select.cancel")} ${zoom ? "back" : "close"}`].filter(Boolean).join(" · ");
         let hint = fg("dim", keyHints);
         if (asking) hint = fg("warning", `Allow swarm:${next.taskId}? The whole command is above: ${keys(keybindings, "tui.select.pageDown")} to its end, then y allows · any other key goes back`);
         else if (confirming && confirming === current.key) hint = fg("warning", `Stop worker ${flat(current.name)}? y/n`);
         else if (typing) hint = fg("accent", `/${flat(query)}▏ · enter keeps · ${keys(keybindings, "tui.select.cancel")} clears`);
+        else if (memberTyping) hint = fg("accent", `members /${flat(memberQuery)}▏ by name or model · enter keeps · ${keys(keybindings, "tui.select.cancel")} clears`);
         const bottom = [rule()];
         if (note) bottom.push(row(fg("dim", flat(note))));
         if (next && source.decide) bottom.push(row(fg("warning", `swarm:${next.taskId} waits: ${flat(next.command)}`)));
@@ -401,13 +433,16 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         if (asking) middle = commandBlock(room, inner, target);
         else if (graphOn) middle = messageBlock(room, inner);
         else if (zoom) {
-          middle = focus === "roster" ? pad(rosterBlock(Math.max(1, Math.floor((room - 1) / 3)), inner), room)
+          const fits = (count: number) => count <= rosterRows(inner).length && 1 + rosterHeight(count, inner) <= room;
+          let count = 1;
+          while (fits(count + 1)) count++;
+          middle = focus === "roster" ? pad(rosterBlock(count, inner), room)
             : focus === "posts" || hidden ? postsBlock(room) : messageBlock(room, inner);
         } else {
           // The overview and the roster take what the posts and the message can spare; the overview goes whole before the last card row.
           const budget = room - FLEX_MIN;
-          let groups = view.overview?.groups.length ?? 0, cards = Math.min(cardRows(inner), 3), overviewOn = !!view.overview;
-          const used = () => (overviewOn ? overviewSize(groups) + 1 : 0) + 1 + cards * 3 + 1;
+          let groups = view.overview?.groups.length ?? 0, cards = Math.min(rosterRows(inner).length, 3), overviewOn = !!view.overview;
+          const used = () => (overviewOn ? overviewSize(groups) + 1 : 0) + 1 + rosterHeight(cards, inner) + 1;
           while (used() > budget) { if (groups > 2) groups--; else if (cards > 1) cards--; else if (groups > 0) groups--; else if (overviewOn) overviewOn = false; else break; }
           const upper = [...(overviewOn ? [...overviewBlock(groups, inner), DIVIDER] : []), ...rosterBlock(cards, inner), DIVIDER];
           const rest = Math.max(4, room - upper.length);
@@ -444,6 +479,20 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
           tui.requestRender();
           return;
         }
+        if (memberTyping) {
+          if (keybindings.matches(data, "tui.select.cancel")) { memberQuery = ""; memberTyping = false; }
+          else if (matchesKey(data, "enter")) memberTyping = false;
+          else if (matchesKey(data, "backspace")) memberQuery = memberQuery.slice(0, -1);
+          else {
+            const text = decodePrintableKey(data) ?? data;
+            if (/[\u0000-\u001f\u007f-\u009f]/.test(text)) return;
+            memberQuery += text;
+          }
+          rosterScroll = 0;
+          keepSelectionShown();
+          tui.requestRender();
+          return;
+        }
         if (confirming) {
           const id = confirming;
           confirming = undefined;
@@ -451,10 +500,10 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
           tui.requestRender();
           return;
         }
-        const all = members(), at = all.findIndex((member) => member.key === selectedKey);
+        const all = shownMembers(), at = all.findIndex((member) => member.key === selectedKey);
         const moveMember = (index: number) => {
-          const member = all[Math.max(0, Math.min(all.length - 1, index))]!;
-          if (member.key === selectedKey) return;
+          const member = all[Math.max(0, Math.min(all.length - 1, index))];
+          if (!member || member.key === selectedKey) return;
           selectedKey = member.key;
           if (transcriptOn) { transcript = undefined; transcriptOf = undefined; messageTail = true; messageScroll = 0; loadTranscript(); }
         };
@@ -486,7 +535,8 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
           follow = true; selectedSeq = undefined; messageScroll = 0; postsScroll = 0;
         } else if (matchesKey(data, "f")) { follow = !follow; selectedSeq = follow ? undefined : posts()[postIndex(posts())]?.seq; }
         else if (matchesKey(data, "z")) zoom = !zoom;
-        else if (matchesKey(data, "/")) typing = true;
+        else if (matchesKey(data, "/")) { if (focus === "roster") memberTyping = true; else typing = true; }
+        else if (matchesKey(data, "r") && groups().some((entry) => entry.group === "retired")) { showRetired = !showRetired; keepSelectionShown(); }
         else if (matchesKey(data, "g")) { graphOn = !graphOn; live(); if (graphOn) { hidden = false; transcriptOn = false; } messageScroll = 0; }
         else if (matchesKey(data, "t")) {
           graphOn = false; live();
