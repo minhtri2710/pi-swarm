@@ -510,3 +510,16 @@ test("a parked command longer than the pane is allowed only after its end has be
     assert.deepEqual(h.calls.decided, [[3, true]]);
   });
 });
+
+test("space in the graph of an empty board starts no replay: the graph stays live", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  await harness({ ...board(), messages: [] }).run(async (pane) => {
+    const title = () => plain(pane.render(120)).match(/Mentions · [^│]*?(?=\s*│)/)?.[0];
+    pane.handleInput("g");
+    pane.handleInput(" ");
+    assert.equal(title(), "Mentions · 0 pairs · Live");
+    t.mock.timers.tick(500);
+    assert.equal(title(), "Mentions · 0 pairs · Live");
+  });
+});
+

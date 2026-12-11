@@ -153,6 +153,8 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
     };
     const play = () => {
       if (player) { pause(); return; }
+      // An empty board has nothing to replay: the graph stays live.
+      if (!view.messages.length) return;
       if (replayAt === undefined || replayAt >= view.messages.length) replayAt = 0;
       player = setInterval(() => {
         if (closed) return;
