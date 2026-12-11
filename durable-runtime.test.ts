@@ -1293,3 +1293,24 @@ test("switching a worker's thinking leaves the board snapshot a caller holds as 
   assert.equal((await read()).thinking, "high", "the stored record is");
 });
 
+test("a follow-up whose read record fails to commit is recorded by the next flush, and not sent again", async (t) => {
+  const { Swarm, appendMessage } = await import("./index.ts");
+  const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  const s = await swarmOn();
+  t.after(() => s.shutdown());
+  s.faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("ok")));
+  await s.swarmCall({ action: "add", model: s.spec, name: "w", brief: "x" });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm");
+  await s.on.agent_settled({}, s.ctx);
+  s.sent.length = 0;
+  const { message } = await appendMessage(runtime, "w", "@coordinator result is ready");
+  // The send succeeds; the commit that records it as read fails once.
+  const commit = runtime.harness.commit;
+  runtime.harness.commit = (async () => { runtime.harness.commit = commit; throw new Error("disk full"); }) as typeof commit;
+  await s.on.agent_settled({}, s.ctx);
+  assert.equal(s.sent.length, 1);
+  await s.on.agent_settled({}, s.ctx);
+  assert.equal(s.sent.length, 1, "not sent twice");
+  assert.ok((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.coordinatorLastReadSeq >= message.seq, "recorded as read");
+});
+

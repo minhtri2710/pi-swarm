@@ -99,10 +99,14 @@ function flushToCoordinator(ref: RuntimeRef) {
     const state = await snapshot(runtime);
     const upTo = state.sequence;
     const unseen = state.messages.filter((message) => message.seq > state.delivered && message.workerId !== "coordinator" && !isSeen(ref, state, message.seq) && (state.coordinatorWake === "all" || mentions(message, "coordinator")));
+    // Posts this process showed the coordinator whose record failed to commit: recorded with this flush, so the board's read cursor does not stay behind them.
+    const owed = state.messages.filter((message) => message.seq > state.coordinatorLastReadSeq && ref.seen?.has(message.seq) && !state.coordinatorSeen.includes(message.seq));
     // Sent first: a send that throws leaves the posts unread for the next flush, and a crash after it sends them again, never none.
     // The coordinator's turn may have begun during the awaits above: a follow-up now would land inside it. agent_settled flushes again.
     if (ref.busy) return;
-    if (unseen.length) { ref.notifyCoordinator(unseen); markSeen(ref, unseen); await noteRead(runtime, unseen); }
+    // Marked seen before the record commits, so a wait cannot return a post this follow-up already carries.
+    if (unseen.length) { ref.notifyCoordinator(unseen); markSeen(ref, unseen); }
+    await noteRead(runtime, [...owed, ...unseen]);
     if (upTo > state.delivered) await runtime.harness.commit(async (tx) => { const doc = await tx.doc(Swarm); doc.delivered = Math.max(doc.delivered, upTo); }, BACKGROUND_CONTEXT);
   };
   return ref.flushing = (ref.flushing ?? Promise.resolve()).then(run).catch(() => {});
