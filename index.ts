@@ -279,21 +279,22 @@ async function addWorker(runtime: DurableRuntime, ctx: ExtensionContext, compact
   const tree = params.worktree ? await createWorktree(ctx.cwd, "swarm", `${name}-${id}`) : undefined;
   if (tree) { record.cwd = tree.cwd; record.branch = tree.branch; }
   const cwd = tree?.cwd ?? ctx.cwd;
-  const agent = await workerAgentOptions(runtime, { model, thinkingLevel: thinking, cwd, compaction, codemode, ...(params.tools ? { tools: params.tools, extraTools: refFor(ctx).board!.tools! } : {}), instructions: workerInstructions(name, brief, tree?.branch, params.fork?.toLowerCase() === "coordinator" ? coordinatorContext(ctx) : undefined, projectRulesBlock(cwd)) });
-  const options = { ownership: { kind: "ownerless" as const }, agent, init: async (tx: Tx, conversationId: number) => {
-    const doc = await tx.doc(Swarm);
-    if (doc.workers.some((item: WorkerRecord) => item.name.toLowerCase() === name.toLowerCase() && item.status !== "stopped")) throw new Error(`Worker ${name} already exists`);
-    checkGroupClash(name, doc.workers.filter((item: WorkerRecord) => item.status !== "stopped").map((item: WorkerRecord) => item.name));
-    const uncleaned = doc.workers.find((item: WorkerRecord) => item.name.toLowerCase() === name.toLowerCase() && item.status === "stopped" && (item.cwd || item.branch));
-    if (uncleaned) throw new Error(`Stopped worker ${uncleaned.name} still has uncleaned worktree or branch (${uncleaned.branch ?? uncleaned.cwd}); run stop with cleanup first`);
-    if (doc.workers.filter((item: WorkerRecord) => item.status !== "stopped").length >= MAX_WORKERS) throw new Error(`At most ${MAX_WORKERS} workers are allowed`);
-    record.conversationId = conversationId;
-    record.joined = doc.sequence;
-    const existingIndex = doc.workers.findIndex((item: WorkerRecord) => item.name.toLowerCase() === name.toLowerCase() && item.status === "stopped");
-    if (existingIndex >= 0) doc.workers[existingIndex] = { ...record };
-    else doc.workers.push({ ...record });
-  } };
+  // Everything after the worktree exists undoes it on failure, so a refused add leaves no checkout behind.
   try {
+    const agent = await workerAgentOptions(runtime, { model, thinkingLevel: thinking, cwd, compaction, codemode, ...(params.tools ? { tools: params.tools, extraTools: refFor(ctx).board!.tools! } : {}), instructions: workerInstructions(name, brief, tree?.branch, params.fork?.toLowerCase() === "coordinator" ? coordinatorContext(ctx) : undefined, projectRulesBlock(cwd)) });
+    const options = { ownership: { kind: "ownerless" as const }, agent, init: async (tx: Tx, conversationId: number) => {
+      const doc = await tx.doc(Swarm);
+      if (doc.workers.some((item: WorkerRecord) => item.name.toLowerCase() === name.toLowerCase() && item.status !== "stopped")) throw new Error(`Worker ${name} already exists`);
+      checkGroupClash(name, doc.workers.filter((item: WorkerRecord) => item.status !== "stopped").map((item: WorkerRecord) => item.name));
+      const uncleaned = doc.workers.find((item: WorkerRecord) => item.name.toLowerCase() === name.toLowerCase() && item.status === "stopped" && (item.cwd || item.branch));
+      if (uncleaned) throw new Error(`Stopped worker ${uncleaned.name} still has uncleaned worktree or branch (${uncleaned.branch ?? uncleaned.cwd}); run stop with cleanup first`);
+      if (doc.workers.filter((item: WorkerRecord) => item.status !== "stopped").length >= MAX_WORKERS) throw new Error(`At most ${MAX_WORKERS} workers are allowed`);
+      record.conversationId = conversationId;
+      record.joined = doc.sequence;
+      const existingIndex = doc.workers.findIndex((item: WorkerRecord) => item.name.toLowerCase() === name.toLowerCase() && item.status === "stopped");
+      if (existingIndex >= 0) doc.workers[existingIndex] = { ...record };
+      else doc.workers.push({ ...record });
+    } };
     // A fork starts from the peer's latest entry, with its history.
     if (parent) {
       const source = await runtime.harness.conversation(parent.conversationId as ConversationId, BACKGROUND_CONTEXT);

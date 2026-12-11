@@ -1239,3 +1239,40 @@ test("the swarm codemode section renders its hint only when the request offers c
   assert.match(String(section.render(input("read", "codemode"))), /Promise\.allSettled/);
   assert.equal(section.render(input("read")), undefined);
 });
+
+/** One swarm instance on a faux model, for the tests below. */
+async function swarmOn(session = `memory-${crypto.randomUUID()}`, cwd = process.cwd()) {
+  const { default: swarm } = await import("./index.ts");
+  const { fauxProvider } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
+  const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(session), cwd, model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry, sessionManager: { getSessionId: () => session, getSessionDir: () => "", getBranch: () => [] } };
+  const swarmCall = (params: object) => tools.swarm.execute("id", params, undefined, undefined, ctx);
+  return { faux, spec, tools, on, sent, ctx, swarmCall, shutdown: () => on.session_shutdown({ reason: "quit" }, ctx) };
+}
+
+test("an add whose worker options fail after its worktree was made removes the worktree and its branch", async (t) => {
+  const { mkdtemp, realpath, rm } = await import("node:fs/promises");
+  const { execFileSync } = await import("node:child_process");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const repo = await realpath(await mkdtemp(join(tmpdir(), "pi-swarm-leak-")));
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...args], { cwd: repo, encoding: "utf8" });
+  git("init", "-q"); git("commit", "-q", "--allow-empty", "-m", "chore: init");
+  const s = await swarmOn(undefined, repo);
+  t.after(async () => { await s.shutdown(); await rm(repo, { recursive: true, force: true }); });
+  await s.tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, s.ctx);
+  await s.swarmCall({ action: "read" });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm");
+  // The worker's options read the registry once the worktree exists; a registry that fails then fails the add.
+  const snapshot = runtime.registry.snapshot.bind(runtime.registry);
+  runtime.registry.snapshot = () => { if (git("worktree", "list").trim().split("\n").length > 1) throw new Error("registry down"); return snapshot(); };
+  await assert.rejects(s.swarmCall({ action: "add", name: "leaky", brief: "b", model: s.spec, worktree: true }), /registry down/);
+  runtime.registry.snapshot = snapshot;
+  assert.equal(git("worktree", "list").trim().split("\n").length, 1, "no worktree is left");
+  assert.equal(git("branch", "--list", "swarm/*").trim(), "", "no branch is left");
+});
+
