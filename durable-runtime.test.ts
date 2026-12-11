@@ -1333,3 +1333,21 @@ test("a worker whose run fails wakes a dormant stall monitor", async (t) => {
   assert.ok(ref.monitor, "the monitor runs again");
 });
 
+test("a board where the only working worker waits on the board goes dormant", async (t) => {
+  const { Swarm, Waiters, refFor, stallTick } = await import("./index.ts");
+  const { STALL_DORMANT_TICKS } = await import("./swarm-utils.ts");
+  const { fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const s = await swarmOn();
+  t.after(() => s.shutdown());
+  // The worker's run parks in a board wait for posts after #100, which nothing here makes.
+  s.faux.setResponses([fauxAssistantMessage(fauxToolCall("swarm", { action: "wait", since: 100, timeoutMs: 120000 }), { stopReason: "toolUse" }), fauxAssistantMessage("done")]);
+  await s.swarmCall({ action: "add", model: s.spec, name: "Scout", brief: "b" });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm"), ref = refFor(s.ctx);
+  const parked = async () => (await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT))?.waiters.some((waiter) => !waiter.returned && waiter.name === "Scout");
+  for (let i = 0; i < 500 && !(await parked()); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers[0].status, "working");
+  assert.ok(ref.monitor, "the add started the monitor");
+  for (let i = 0; i <= STALL_DORMANT_TICKS && ref.monitor; i++) await stallTick(ref);
+  assert.equal(ref.monitor, undefined, "a parked wait is no work: the monitor stops");
+});
+

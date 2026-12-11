@@ -123,8 +123,10 @@ export async function stallTick(ref: RuntimeRef) {
   if (!runtime) return;
   const state = await snapshot(runtime), parked = await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT);
   const sequence = Math.max(0, ...state.messages.filter((message) => message.workerId !== "monitor").map((message) => message.seq));
-  const verdict = evaluateStall({ workers: state.workers, messages: state.messages, sequence, coordinatorLastReadSeq: state.coordinatorLastReadSeq, coordinatorSeen: [...state.coordinatorSeen, ...ref.seen ?? []], coordinatorBusy: ref.busy === true, waiting: new Set((parked?.waiters ?? []).filter((waiter) => !waiter.returned && waiter.name).map((waiter) => waiter.name!.toLowerCase())) });
-  const step = stallStep(ref.stall ?? { tick: 0, posted: {}, unchanged: 0, sequence }, verdict, sequence, state.workers.some((worker) => worker.status === "working"));
+  const waiting = new Set((parked?.waiters ?? []).filter((waiter) => !waiter.returned && waiter.name).map((waiter) => waiter.name!.toLowerCase()));
+  const verdict = evaluateStall({ workers: state.workers, messages: state.messages, sequence, coordinatorLastReadSeq: state.coordinatorLastReadSeq, coordinatorSeen: [...state.coordinatorSeen, ...ref.seen ?? []], coordinatorBusy: ref.busy === true, waiting });
+  // A worker parked in a board wait is not working: a board that stands still around it goes dormant.
+  const step = stallStep(ref.stall ?? { tick: 0, posted: {}, unchanged: 0, sequence }, verdict, sequence, state.workers.some((worker) => worker.status === "working" && !waiting.has(worker.name.toLowerCase())));
   ref.stall = step.history;
   if (step.dormant) { if (ref.monitor) clearInterval(ref.monitor); ref.monitor = undefined; return; }
   if (!step.post) return;
