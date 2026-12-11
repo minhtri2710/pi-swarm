@@ -1,5 +1,6 @@
 import { replaceControlCharacters } from "@earendil-works/pi-tui";
 import { JUDGMENT, NO_WEAKENING } from "@minhtri2710/pi-durable-shared/worker-prompts";
+import { formatElapsed } from "@minhtri2710/pi-durable-shared/status";
 /** `requestId`: set by a post that must land once, such as a worker's brief; a retry finds the first instead of posting again. */
 export type BoardMessage = { seq: number; id: string; workerId: string; text: string; mentions: string[]; timestamp: string; requestId?: string };
 /** `lastError`: why the worker's last run failed, concise; it stays until the worker is given new work. `startedAt`: when its current turn began (ISO). */
@@ -216,12 +217,6 @@ type OverviewWorker = { name: string; id: string; status: WorkerSubmission["stat
 const postOf = (worker: OverviewWorker, messages: readonly BoardMessage[]) => messages.findLast((message) => message.seq > (worker.joined ?? 0) && message.workerId.toLowerCase() === worker.name.toLowerCase());
 const GLYPH = { working: "●", approval: "!", waiting: "○", paused: "‖", failed: "✗", stopped: "·" } as const;
 const MAX_WIDGET_WORKERS = 6;
-/** A duration for a status line: `45s`, `3m12s`, `1h05m`. */
-export function formatElapsed(ms: number): string {
-  const total = Math.max(0, Math.floor(ms / 1000)), h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
-  if (h) return `${h}h${String(m).padStart(2, "0")}m`;
-  return m ? `${m}m${String(s).padStart(2, "0")}s` : `${s}s`;
-}
 /** The parts of the widget that take their own colour; `paint` wraps one whole segment, never text inside a post. */
 export type WidgetKind = "header" | "working" | "approval" | "waiting" | "paused" | "failed" | "detail" | "more";
 /**

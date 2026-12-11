@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isPaused, displayStatus, statusBar, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type StallHistory, formatClock, formatElapsed, formatRelativeAge, normalizeOverview, widgetLines } from "./swarm-utils.ts";
+import { isPaused, displayStatus, statusBar, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, widgetLines } from "./swarm-utils.ts";
 
 const rows = [
   { seq: 1, id: "a", workerId: "lead", text: "hello", mentions: ["worker"], timestamp: "now" },
@@ -273,10 +273,6 @@ test("a clock reads local HH:MM, with seconds on request", () => {
   assert.equal(formatClock(date.toISOString()), "09:05");
   assert.equal(formatClock(date.toISOString(), true), "09:05:07");
   assert.equal(formatClock("nope"), "--:--");
-});
-
-test("formatElapsed gives seconds, minutes with seconds, then hours with minutes", () => {
-  assert.deepEqual([0, 45_999, 192_000, 3_900_000, -5].map(formatElapsed), ["0s", "45s", "3m12s", "1h05m", "0s"]);
 });
 
 test("the widget shows the swarm with its latest post, then live workers by state with their latest post", () => {
