@@ -512,6 +512,8 @@ async function settleWorker(runtime: DurableRuntime, worker: WorkerRecord) {
     }, BACKGROUND_CONTEXT);
     const ref = [...refs.values()].find((item) => item.value === runtime);
     await ref?.flushUsage?.().catch(() => {});
+    // A failed worker may be the last one the monitor was waiting on.
+    if (ref && settled.status !== "done") ensureMonitor(ref);
   } catch (error) {
     await runtime.harness.commit(async (tx) => {
       const current = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id);

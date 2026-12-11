@@ -1314,3 +1314,22 @@ test("a follow-up whose read record fails to commit is recorded by the next flus
   assert.ok((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.coordinatorLastReadSeq >= message.seq, "recorded as read");
 });
 
+test("a worker whose run fails wakes a dormant stall monitor", async (t) => {
+  const { Swarm, refFor } = await import("./index.ts");
+  const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  const s = await swarmOn();
+  t.after(() => s.shutdown());
+  let fail!: () => void;
+  const held = new Promise<void>((resolve) => { fail = resolve; });
+  s.faux.setResponses([async () => { await held; return fauxAssistantMessage("", { stopReason: "error", errorMessage: "invalid request: bad schema" }); }] as never);
+  await s.swarmCall({ action: "add", model: s.spec, name: "w", brief: "x" });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm"), ref = refFor(s.ctx);
+  // Dormant: the timer stopped while the worker ran.
+  clearInterval(ref.monitor); ref.monitor = undefined;
+  fail();
+  const deadline = Date.now() + 5000;
+  while ((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers[0].status !== "failed" && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+  for (let i = 0; i < 50 && !ref.monitor; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(ref.monitor, "the monitor runs again");
+});
+
