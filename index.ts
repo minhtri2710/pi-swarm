@@ -800,13 +800,12 @@ export default function (pi: ExtensionAPI) {
             if (params.thinking) target.thinking = params.thinking;
             currentStatus = target.status;
           }, BACKGROUND_CONTEXT);
-          worker.model = params.model!;
-          if (params.thinking) worker.thinking = params.thinking;
-          worker.status = currentStatus;
+          // A copy: `worker` belongs to the board snapshot, which only a commit writes.
+          const updated: WorkerRecord = { ...worker, model: params.model!, ...(params.thinking ? { thinking: params.thinking } : {}), status: currentStatus };
           // An idle or failed worker, such as one that ran out of quota, is told to carry on; a busy one just takes the model.
           const nudged = currentStatus === "waiting" || currentStatus === "failed";
           if (nudged) {
-            void settleWorker(runtime, await submitToWorker(conversation, worker, `[swarm] Your model is now ${params.model}. Resume any unfinished work, and post the result to @coordinator.`));
+            void settleWorker(runtime, await submitToWorker(conversation, updated, `[swarm] Your model is now ${params.model}. Resume any unfinished work, and post the result to @coordinator.`));
           }
           return { content: [{ type: "text", text: `${worker.name} now uses ${params.model}${nudged ? "; told to resume" : ""}.` }], details: { id: worker.id, model: params.model } };
         }

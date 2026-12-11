@@ -1276,3 +1276,20 @@ test("an add whose worker options fail after its worktree was made removes the w
   assert.equal(git("branch", "--list", "swarm/*").trim(), "", "no branch is left");
 });
 
+test("switching a worker's thinking leaves the board snapshot a caller holds as it was", async (t) => {
+  const { Swarm } = await import("./index.ts");
+  const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  const s = await swarmOn();
+  t.after(() => s.shutdown());
+  s.faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("ok")));
+  await s.swarmCall({ action: "add", model: s.spec, name: "w", brief: "x" });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm");
+  const read = async () => (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers[0];
+  const deadline = Date.now() + 5000;
+  while ((await read()).status !== "waiting" && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+  const held = await read();
+  await s.swarmCall({ action: "model", name: "w", model: s.spec, thinking: "high" });
+  assert.equal(held.thinking, "off", "the snapshot object is not written outside a transaction");
+  assert.equal((await read()).thinking, "high", "the stored record is");
+});
+
