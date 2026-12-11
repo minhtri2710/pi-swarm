@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isPaused, displayStatus, statusBar, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, widgetLines } from "./swarm-utils.ts";
+import { isPaused, displayStatus, statusBar, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, BRIEF_DISCIPLINE, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, widgetLines } from "./swarm-utils.ts";
 
 const rows = [
   { seq: 1, id: "a", workerId: "lead", text: "hello", mentions: ["worker"], timestamp: "now" },
@@ -233,11 +233,19 @@ test("describeFailure tells quota, auth and other failures apart, flattens contr
 
 test("a worker is told what it owns, may not touch and when it is done, to cite line numbers, and not to weaken tests", () => {
   const text = workerInstructions("Scout", "brief");
+  assert.match(text, /Own the PROBLEM it states[\s\S]*simplest route[\s\S]*suggested fix as a proposal/);
+  assert.match(text, /framing or premise is wrong, say so plainly/);
+  assert.match(text, /concise conclusions[\s\S]*one-line reason/);
+  assert.match(text, /never rerun a failing command unchanged/);
   assert.match(text, /OWN/);
   assert.match(text, /MUST NOT TOUCH/);
   assert.match(text, /DONE MEANS/);
   assert.match(text, /line numbers/);
   assert.match(text, /Never weaken, skip, comment out or delete a test/);
+});
+
+test("a brief names the problem, what it owns and must not touch, and when it is done, with a suggested fix as a proposal", () => {
+  for (const part of ["PROBLEM", "OWNS", "MUST NOT TOUCH", "DONE MEANS", "not a step-by-step recipe", "proposal the worker weighs"]) assert.ok(BRIEF_DISCIPLINE.includes(part), part);
 });
 
 test("an overview is trimmed, stripped of control characters and has its assignees deduplicated", () => {

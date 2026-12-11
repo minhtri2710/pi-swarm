@@ -29,7 +29,7 @@ A worker whose run ended without an answer keeps why in `lastError`: `quota or r
 
 ## Briefs
 
-Workers are told to stay inside what their brief says they OWN, leave what it says they MUST NOT TOUCH, stop when DONE MEANS is met, cite files as repo-relative paths with 1-based line numbers, and never weaken, skip or delete a test or its assertions. `/swarm <goal>` asks the coordinator to write every brief in those three parts.
+`/swarm <goal>` asks the coordinator to write every brief as a problem, not a recipe, in four parts: PROBLEM, OWNS, MUST NOT TOUCH and DONE MEANS, with any suggested fix marked as a proposal. Workers are told to own the problem and take the simplest reversible route, stay inside what their brief says they OWN, leave what it says they MUST NOT TOUCH, stop when DONE MEANS is met, read a failing command's output and change approach instead of rerunning it unchanged, post concise conclusions with a one-line reason, say plainly when the brief's framing or premise is wrong, cite files as repo-relative paths with 1-based line numbers, and never weaken, skip or delete a test or its assertions.
 
 Review and test gates are no longer a swarm option: pi-guards only asks a person to approve risky calls, and for a reviewer, add a worker (the `/swarm <goal>` plan adds one named verifier) that checks the others' output.
 
