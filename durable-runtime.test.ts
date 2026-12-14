@@ -176,6 +176,46 @@ test("a post landing while a worker's wait expires reaches the worker", async ()
   await harness.close(BACKGROUND_CONTEXT);
 });
 
+test("the pane's transcript of a worker follows its commits and stops at the stop", async () => {
+  const { Harness, createRegistry, MemoryStorage } = await import("@earendil-works/pi-durable");
+  const { createModels, fauxProvider, fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  const { createSwarmExtension, paneSource, Swarm } = await import("./index.ts");
+  const faux = fauxProvider(), models = createModels();
+  models.setProvider(faux.provider);
+  faux.setResponses([fauxAssistantMessage("first answer"), fauxAssistantMessage("second answer")]);
+  const ref: any = {};
+  const board = createSwarmExtension(ref);
+  const registry = createRegistry();
+  registry.install(board);
+  const harness = await Harness.open(new MemoryStorage(), { models: () => models, registry }, BACKGROUND_CONTEXT);
+  ref.value = { harness, registry, models, settling: new Set() };
+  harness.resume();
+  try {
+    const model = faux.getModel();
+    const worker = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [board] } }, BACKGROUND_CONTEXT);
+    await harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "working" }); }, BACKGROUND_CONTEXT);
+    const shown: string[][] = [];
+    const settle = async (test: () => boolean) => { for (let i = 0; i < 500 && !test(); i++) await new Promise((resolve) => setTimeout(resolve, 10)); assert.ok(test(), JSON.stringify(shown.at(-1))); };
+    const source = paneSource(ref.value, { ...context(`pane-${crypto.randomUUID()}`), model: undefined } as any);
+    const stop = source.watchTranscript("w1", (update) => { assert.ok("lines" in update, String((update as any).error)); shown.push(update.lines); });
+    await settle(() => shown.length > 0);
+    assert.deepEqual(shown.at(-1), ["No transcript entries."]);
+    await (await worker.submit({ type: "input", content: "go" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+    await settle(() => shown.at(-1)!.some((line) => /first answer/.test(line)));
+    stop();
+    const seen = shown.length;
+    await (await worker.submit({ type: "input", content: "again" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(shown.length, seen, "a stopped watch shows nothing more");
+    const gone: unknown[] = [];
+    source.watchTranscript("nobody", (update) => gone.push(update));
+    await settle(() => gone.length > 0);
+    assert.deepEqual(gone, [{ lines: ["The worker is gone."] }]);
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+  }
+});
+
 test("a worker added before pi-guards arrives gets its guards once they are installed", async () => {
   const { default: swarm } = await import("./index.ts");
   const { fauxProvider } = await import("@earendil-works/pi-ai");

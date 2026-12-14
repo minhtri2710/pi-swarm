@@ -7,7 +7,7 @@ import { Type, type Static } from "typebox";
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
-import { defineDoc, defineExtension, defineSignal, defineTool, type CompactionSettings, type Conversation, type ConversationId, type EntryId, type EntryRecord, type SubmissionId, type TaskId, type Tx, type ToolExecutionApi, type Extension, type ToolPark, type ToolRegistration } from "@earendil-works/pi-durable";
+import { defineDoc, defineExtension, defineSignal, defineTool, type CompactionSettings, type Conversation, type ConversationId, type ConversationWatch, type EntryId, type EntryRecord, type SubmissionId, type TaskId, type Tx, type ToolExecutionApi, type Extension, type ToolPark, type ToolRegistration } from "@earendil-works/pi-durable";
 import { SearchTools } from "@minhtri2710/pi-durable-shared/search-tools";
 import { replaceControlCharacters, truncateToWidth } from "@earendil-works/pi-tui";
 import { holdWorkerMcp, invalidateWorkerMcp, releaseWorkerMcp, workerMcp } from "@minhtri2710/pi-durable-shared/mcp-tools";
@@ -641,7 +641,9 @@ type CodemodeSettings = Parameters<typeof codemodeOf>[0];
 /** A page of conversation entries, oldest first, without those that carry no text. */
 const transcriptEntries = (items: readonly EntryRecord[]) => [...items].reverse().map((entry) => ({ id: entry.id as number, kind: entry.kind, text: entryText(entry) })).filter((entry) => entry.text);
 const transcriptLine = (entry: { id: number; kind: string; text: string }) => `#${entry.id} [${entry.kind}] ${entry.text}`;
-function paneSource(runtime: DurableRuntime, ctx: ExtensionContext): PaneSource {
+/** The newest entries the pane's transcript starts with. */
+const TRANSCRIPT_ENTRIES = 40;
+export function paneSource(runtime: DurableRuntime, ctx: ExtensionContext): PaneSource {
   const host = guards(), ref = refFor(ctx);
   return {
     async load(): Promise<PaneView> {
@@ -667,14 +669,22 @@ function paneSource(runtime: DurableRuntime, ctx: ExtensionContext): PaneSource 
       const release = host?.watch("swarm") ?? (() => {});
       return () => { stopped = true; unsubscribe(); release(); void watch?.stop(); };
     },
-    async transcript(workerId: string): Promise<string[]> {
-      const worker = (await snapshot(runtime)).workers.find((item) => item.id === workerId);
-      if (!worker) return ["The worker is gone."];
-      const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
-      if (!conversation) return ["The worker's conversation is missing."];
-      const page = await conversation.entries({ order: "descending" }, 40, undefined, BACKGROUND_CONTEXT);
-      const lines = transcriptEntries(page.items).map(transcriptLine);
-      return lines.length ? lines : ["No transcript entries."];
+    watchTranscript(workerId, show) {
+      let stopped = false, watch: ConversationWatch | undefined;
+      // The newest entries, then each commit's appends, the oldest dropped to keep as many.
+      const render = (entries: readonly EntryRecord[]) => { const lines = transcriptEntries([...entries].reverse()).map(transcriptLine); show({ lines: lines.length ? lines : ["No transcript entries."] }); };
+      void (async () => {
+        const worker = (await snapshot(runtime)).workers.find((item) => item.id === workerId);
+        if (!worker) return show({ lines: ["The worker is gone."] });
+        const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
+        if (!conversation) return show({ lines: ["The worker's conversation is missing."] });
+        const opened = await conversation.watch(BACKGROUND_CONTEXT, { min: TRANSCRIPT_ENTRIES, max: TRANSCRIPT_ENTRIES });
+        if (stopped) return void opened.stop();
+        watch = opened;
+        render(opened.value.entries);
+        opened.start(async (call) => { if (stopped) return; if (call.kind === "value") render(call.value.entries); else show({ error: call.error }); });
+      })().catch((error) => { if (!stopped) show({ error }); });
+      return () => { stopped = true; void watch?.stop(); };
     },
     ...(host ? { decide: (taskId: number, allow: boolean) => host.decide("swarm", taskId, allow) } : {}),
     async stop(workerId: string) {

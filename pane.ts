@@ -13,8 +13,11 @@ export type PaneSource = {
   load(): Promise<PaneView>;
   /** Calls `listener` when workers, the board or their parked calls change; returns the unsubscribe. */
   subscribe(listener: () => void): () => void;
-  /** The selected worker's recent transcript; it reads the worker's conversation, so the pane asks for one worker at a time. */
-  transcript(workerId: string): Promise<string[]>;
+  /**
+   * Shows the worker's recent transcript through `show` now and after each commit that changes it, or why it cannot;
+   * returns the stop. It watches the worker's conversation, so the pane keeps one open, for the worker it shows.
+   */
+  watchTranscript(workerId: string, show: (update: { lines: string[] } | { error: unknown }) => void): () => void;
   /** Absent without pi-guards: the pane then only shows parked calls. */
   decide?(taskId: number, allow: boolean): Promise<string>;
   stop(workerId: string): Promise<void>;
@@ -52,7 +55,7 @@ export function mentionGraph(messages: readonly Pick<PaneMessage, "workerId" | "
 }
 
 const COORDINATOR = "coordinator";
-const CARD_WIDTH = 24, CARD_GAP = 1, BAR_WIDTH = 10, TRANSCRIPT_REFRESH_MS = 5_000, REPLAY_STEP_MS = 500;
+const CARD_WIDTH = 24, CARD_GAP = 1, BAR_WIDTH = 10, REPLAY_STEP_MS = 500;
 /** Lines the posts and the message need to be of any use; the overview and the roster give way before them. */
 const FLEX_MIN = 8;
 /** Stands for a divider rule in a list of body lines. */
@@ -130,7 +133,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
     const mode = getTerminalColorMode();
     let focus: Focus = "posts", selectedKey = COORDINATOR, filter: string | undefined, follow = true, zoom = false, hidden = false, expanded = false, transcriptOn = false;
     let selectedSeq: number | undefined, postsScroll = 0, messageScroll = 0, messageTail = false, rosterScroll = 0, note = "", closed = false;
-    let transcript: string[] | undefined, transcriptOf: string | undefined, loading = false, again = false, confirming: string | undefined;
+    let transcript: string[] | undefined, transcriptOf: string | undefined, confirming: string | undefined;
     // The parked call whose whole command is shown for a y/n, its worker, its own scroll, and whether its last line has been on screen.
     let approving: number | undefined, approvingKey: string | undefined, seenEnd = false, commandScroll = 0;
     let postsRoom = 1, messageRoom = 1, commandRoom = 1, cardsPerRow = 1;
@@ -169,7 +172,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
     const groups = () => rosterOrder(members(), memberQuery);
     /** The members the roster shows cards for, in its order: what the arrows move through. */
     const shownMembers = () => groups().flatMap((entry) => entry.group === "retired" && !showRetired ? [] : entry.members);
-    const keepSelectionShown = () => { const shown = shownMembers(); if (shown.length && !shown.some((member) => member.key === selectedKey)) selectedKey = shown[0]!.key; };
+    const keepSelectionShown = () => { const shown = shownMembers(); if (shown.length && !shown.some((member) => member.key === selectedKey)) selectedKey = shown[0]!.key; syncTranscript(); };
     const selected = () => members().find((member) => member.key === selectedKey) ?? members()[0]!;
     const posts = () => searchPosts(filter ? boardRows(view.messages, { name: filter }) : view.messages, query);
     /** The index in `list` the "new" rule goes above, for the selected member; -1 for none. */
@@ -199,27 +202,21 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
     };
     const transcriptWanted = () => transcriptOn && !selected().coordinator;
 
-    // One load at a time; one asked for meanwhile runs after it. A result is kept only for the member still selected.
-    const loadTranscript = () => {
-      if (!transcriptWanted()) return;
-      if (loading) { again = true; return; }
-      const id = selectedKey;
-      loading = true;
-      void source.transcript(id).then((lines) => {
-        if (closed || id !== selectedKey) return;
-        transcript = lines.flatMap((line) => line.split("\n"));
-        transcriptOf = id;
+    // One transcript watch, for the member shown while the transcript is: opened when it is wanted, stopped when it no longer is.
+    let watchedKey: string | undefined, stopTranscript: (() => void) | undefined;
+    const syncTranscript = () => {
+      const want = !closed && transcriptWanted() ? selectedKey : undefined;
+      if (want === watchedKey) return;
+      stopTranscript?.();
+      stopTranscript = undefined;
+      watchedKey = want;
+      transcript = undefined; transcriptOf = undefined;
+      if (want === undefined) return;
+      stopTranscript = source.watchTranscript(want, (update) => {
+        if (watchedKey !== want) return;
+        transcript = "lines" in update ? update.lines.flatMap((line) => line.split("\n")) : [`Could not load the transcript: ${update.error instanceof Error ? update.error.message : String(update.error)}`];
+        transcriptOf = want;
         tui.requestRender();
-      }).catch((error) => {
-        if (closed || id !== selectedKey) return;
-        transcript = [`Could not load the transcript: ${error instanceof Error ? error.message : String(error)}`];
-        transcriptOf = id;
-        tui.requestRender();
-      }).finally(() => {
-        loading = false;
-        const rerun = again || id !== selectedKey;
-        again = false;
-        if (!closed && rerun) loadTranscript();
       });
     };
     // One load at a time, like the transcript: a slow older load cannot land after a newer one.
@@ -235,7 +232,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         const target = view.workers.find((worker) => worker.id === approvingKey);
         if (approving !== undefined && target?.parked[0]?.taskId !== approving) { approving = undefined; approvingKey = undefined; commandScroll = 0; }
         if (confirming && !view.workers.find((worker) => worker.id === confirming)?.active) confirming = undefined;
-        loadTranscript();
+        syncTranscript();
         tui.requestRender();
       }).catch((error) => {
         if (closed) return;
@@ -247,8 +244,6 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
       });
     };
     const unsubscribe = source.subscribe(reload);
-    // A transcript changes without a commit, so it also refreshes on this timer.
-    const timer = setInterval(() => { if (!closed && transcriptWanted() && selected().worker?.active && approving === undefined) loadTranscript(); }, TRANSCRIPT_REFRESH_MS);
     const act = (label: string, run: () => Promise<string | void>) => {
       note = `${label}...`;
       void run().then((result) => { note = result ? `${label}: ${result}` : label; }, (error) => { note = `${label} failed: ${error instanceof Error ? error.message : String(error)}`; }).finally(() => { reload(); tui.requestRender(); });
@@ -507,7 +502,8 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
           const member = all[Math.max(0, Math.min(all.length - 1, index))];
           if (!member || member.key === selectedKey) return;
           selectedKey = member.key;
-          if (transcriptOn) { transcript = undefined; transcriptOf = undefined; messageTail = true; messageScroll = 0; loadTranscript(); }
+          if (transcriptOn) { messageTail = true; messageScroll = 0; }
+          syncTranscript();
         };
         const sideways = matchesKey(data, "left") || matchesKey(data, "right");
         const up = keybindings.matches(data, "tui.select.up"), down = keybindings.matches(data, "tui.select.down");
@@ -539,11 +535,12 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         else if (matchesKey(data, "z")) zoom = !zoom;
         else if (matchesKey(data, "/")) { if (focus === "roster") memberTyping = true; else typing = true; }
         else if (matchesKey(data, "r") && groups().some((entry) => entry.group === "retired")) { showRetired = !showRetired; keepSelectionShown(); }
-        else if (matchesKey(data, "g")) { graphOn = !graphOn; live(); if (graphOn) { hidden = false; transcriptOn = false; } messageScroll = 0; }
+        else if (matchesKey(data, "g")) { graphOn = !graphOn; live(); if (graphOn) { hidden = false; transcriptOn = false; syncTranscript(); } messageScroll = 0; }
         else if (matchesKey(data, "t")) {
           graphOn = false; live();
           transcriptOn = !transcriptOn;
-          if (transcriptOn) { hidden = false; focus = "message"; transcript = undefined; transcriptOf = undefined; messageTail = true; loadTranscript(); } else { messageScroll = 0; messageTail = false; }
+          if (transcriptOn) { hidden = false; focus = "message"; messageTail = true; } else { messageScroll = 0; messageTail = false; }
+          syncTranscript();
         } else if ((matchesKey(data, "a") || matchesKey(data, "d")) && target?.parked.length && source.decide) {
           const taskId = target.parked[0]!.taskId;
           if (matchesKey(data, "a")) { approving = taskId; approvingKey = target.id; seenEnd = false; commandScroll = 0; }
@@ -553,7 +550,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         tui.requestRender();
       },
       invalidate() {},
-      dispose() { closed = true; clearInterval(timer); pause(); unsubscribe(); },
+      dispose() { closed = true; syncTranscript(); pause(); unsubscribe(); },
     };
   }, { overlay: true, overlayOptions: { anchor: "center", width: "96%", minWidth: 60, maxHeight: "96%", margin: 1 } });
 }

@@ -65,10 +65,17 @@ function harness(initial: PaneView, extra: Record<string, unknown> = {}, theme: 
   let view = initial;
   const calls = { decided: [] as unknown[], stopped: [] as string[], notices: [] as string[], transcripts: [] as string[], closed: false };
   let changed: (() => void) | undefined, unsubscribed = false;
+  // The open transcript watches, by worker: what each was last shown through, and a stop that takes it out.
+  const watches = new Map<string, (update: { lines: string[] } | { error: unknown }) => void>();
   const source = {
     load: async () => view,
     subscribe: (listener: () => void) => { changed = listener; return () => { unsubscribed = true; }; },
-    transcript: async (id: string) => { calls.transcripts.push(id); return Array.from({ length: 60 }, (_, index) => `${id} entry ${index + 1}`); },
+    watchTranscript: (id: string, show: (update: { lines: string[] } | { error: unknown }) => void) => {
+      calls.transcripts.push(id);
+      watches.set(id, show);
+      queueMicrotask(() => show({ lines: Array.from({ length: 60 }, (_, index) => `${id} entry ${index + 1}`) }));
+      return () => { if (watches.get(id) === show) watches.delete(id); };
+    },
     decide: async (taskId: number, allow: boolean) => { calls.decided.push([taskId, allow]); return "delivered"; },
     stop: async (id: string) => { calls.stopped.push(id); },
     ...extra,
@@ -85,7 +92,7 @@ function harness(initial: PaneView, extra: Record<string, unknown> = {}, theme: 
     };
     await openSwarmPane({ mode: "tui", ui } as any, source);
   };
-  return { run, calls, set: (next: PaneView) => { view = next; changed?.(); }, unsubscribed: () => unsubscribed };
+  return { run, calls, watches, set: (next: PaneView) => { view = next; changed?.(); }, unsubscribed: () => unsubscribed };
 }
 
 const worker = (id: string, name: string, extra: Record<string, unknown> = {}) => ({ id, name, status: "working", active: true, model: "m/off", parked: [], joined: 0, ...extra });
@@ -419,6 +426,36 @@ test("t shows the selected worker's transcript from its end, scrolls by pages, a
   });
 });
 
+test("the transcript watches only the worker it shows: it follows each update, shows a failure, and stops when the worker, the view or the pane changes", async () => {
+  const h = harness(board());
+  await h.run(async (pane) => {
+    pane.handleInput(TAB); pane.handleInput(TAB);
+    pane.handleInput("t");
+    assert.deepEqual([...h.watches.keys()], [], "the coordinator's transcript is the session: nothing to watch");
+    pane.handleInput(TAB); pane.handleInput(RIGHT);
+    await tick();
+    assert.deepEqual([...h.watches.keys()], ["w1"]);
+    h.watches.get("w1")!({ lines: ["#7 [assistant] fresh line"] });
+    assert.match(plain(pane.render(120)), /fresh line/);
+    h.watches.get("w1")!({ error: new Error("storage gone") });
+    assert.match(plain(pane.render(120)), /Could not load the transcript: storage gone/);
+    pane.handleInput(RIGHT);
+    await tick();
+    assert.deepEqual([...h.watches.keys()], ["w2"], "moving to another worker stops the first watch");
+    assert.match(plain(pane.render(120)), /w2 entry 60\b/);
+    pane.handleInput("t");
+    assert.deepEqual([...h.watches.keys()], [], "leaving the transcript stops its watch");
+    pane.handleInput("t");
+    assert.deepEqual([...h.watches.keys()], ["w2"]);
+    pane.handleInput("g");
+    assert.deepEqual([...h.watches.keys()], [], "the graph replaces the transcript and stops its watch");
+    pane.handleInput("t");
+    assert.deepEqual([...h.watches.keys()], ["w2"]);
+  });
+  assert.deepEqual([...h.watches.keys()], [], "closing the pane stops the watch");
+  assert.deepEqual(h.calls.transcripts, ["w1", "w2", "w2", "w2"]);
+});
+
 test("an @mention and a code span are highlighted in the message, and nothing else is", async () => {
   const h = harness({ ...board(), messages: [{ seq: 1, workerId: "coordinator", text: "@scout run `npm test` now, mail a@b.c", mentions: [], timestamp: at(1) }] }, {}, { fg: (color, text) => `<${color}>${text}</${color}>` });
   await h.run(async (pane) => {
@@ -431,7 +468,7 @@ test("a worker's board text, names, failure and transcript never put control cha
   const hostile = { title: "t\u001b[2J", workers: [worker("w1", "Sc\u001b[31mout", { status: "failed", active: false, lastError: "bad\u001b[2Jkey" })], coordinatorModel: "m\u0007",
     overview: { goal: "g\u001b[1m", subtitle: "s\u0007", groups: [{ id: "a", title: "T\u001b]0;x\u0007", done: 0, total: 1, assignees: ["Sc\u001b[31mout"] }] },
     messages: [{ seq: 1, workerId: "Scout", text: "line\u001b]0;x\u0007\nnext\u009b31m", mentions: [], timestamp: at(1) }] } as PaneView;
-  const h = harness(hostile, { transcript: async () => ["entry\u001b[2J\u0007", "two\nthree\u001b[31m"] });
+  const h = harness(hostile, { watchTranscript: (_id: string, show: (update: { lines: string[] }) => void) => { queueMicrotask(() => show({ lines: ["entry\u001b[2J\u0007", "two\nthree\u001b[31m"] })); return () => {}; } });
   await h.run(async (pane) => {
     const check = () => { for (const line of pane.render(100)) assert.doesNotMatch(line.replace(SGR, ""), /[\u0000-\u001f\u007f-\u009f]/); };
     check();
