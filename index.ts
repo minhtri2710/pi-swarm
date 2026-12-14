@@ -24,6 +24,7 @@ import { DELEGATION_ROUTING } from "@minhtri2710/pi-durable-shared/delegation-ro
 import { MODEL_THINKING_LEVELS } from "@earendil-works/pi-ai/providers/model-schema";
 import { parseJsonStringArguments } from "@minhtri2710/pi-durable-shared/tool-arguments";
 import { closeDurableRuntime, flushDurableUsage, getDurableRuntime, hasDurableRuntime, isOpen, workerCodingTools, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
+import { durableTraces } from "@minhtri2710/pi-durable-shared/session-store";
 import { configureWorkerWarming, normalizeCacheWarmingSetting } from "@minhtri2710/pi-durable-shared/worker-warming";
 import { BRIEF_DISCIPLINE, PEER_PREFIX, boardBatch, boardLine, boardRow, checkWorkerName, coordinatorDigest, describeFailure, displayStatus, evaluateStall, expandBatch, groupOf, isStoppable, mentions, mentionsIn, normalizeOverview, overview, selectMessages, statusBar, widgetLines, settleWorkerSubmission, setWorkerSubmission, stallStep, workerInstructions, type BoardMessage, type StallHistory, type SwarmOverview, type WidgetKind } from "./swarm-utils.ts";
 import { openSwarmPane, type PaneSource, type PaneView } from "./pane.ts";
@@ -909,7 +910,11 @@ export default function (pi: ExtensionAPI) {
     const ref = live(ctx), runtime = await ensureRuntime(ctx, ref);
     if ((!input || input === "board") && ctx.mode === "tui") { await openBoardPane(ctx, runtime); return; }
     const state = await snapshot(runtime);
-    if (!input || input === "status") ctx.ui.notify(state.workers.length ? state.workers.map((item) => replaceControlCharacters(`${item.name} · ${workerStatus(item)} · ${item.model}${item.branch ? ` · ${item.branch}` : ""}`)).join("\n") : "No swarm workers.", "info");
+    if (!input || input === "status") {
+      // Traces are an aid: a telemetry file that cannot be read is reported in place, not as a failed status.
+      const traces = await durableTraces(ctx, "pi-swarm", 3).catch((error) => `unavailable: ${error instanceof Error ? error.message : String(error)}`);
+      ctx.ui.notify(`${state.workers.length ? state.workers.map((item) => replaceControlCharacters(`${item.name} · ${workerStatus(item)} · ${item.model}${item.branch ? ` · ${item.branch}` : ""}`)).join("\n") : "No swarm workers."}\n\nRecent traces:\n${traces}`, "info");
+    }
     // Workers write the board: each row is flattened so none of its escape sequences reaches the terminal.
     else if (input === "board") {
       const parked = new Set(state.workers.filter((item) => parkedOf(item).length).map((item) => item.id));

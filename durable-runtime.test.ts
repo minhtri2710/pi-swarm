@@ -1077,6 +1077,29 @@ test("/swarm status and /swarm board open no runtime when the session has none",
   assert.equal(await hasDurableRuntime(ctx, "pi-swarm"), false, "looking started nothing");
 });
 
+test("/swarm status lists the session's recent durable traces, and a telemetry file it cannot read does not fail it", async () => {
+  const { mkdtemp, rm, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { databasePath } = await import("@minhtri2710/pi-durable-shared/session-store");
+  const { default: swarm } = await import("./index.ts");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const dir = await mkdtemp(join(tmpdir(), "pi-swarm-traces-"));
+  const tools: Record<string, any> = {}, commands: Record<string, any> = {}, on: Record<string, Function> = {}, notes: string[] = [];
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: (name: string, command: any) => { commands[name] = command; }, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {}, sendUserMessage: () => {} } as any);
+  const sid = `disk-${crypto.randomUUID()}`;
+  const ctx = { ...context(sid), sessionManager: { getSessionId: () => sid, getSessionDir: () => dir }, hasUI: false, ui: { setStatus: () => {}, notify: (text: string) => notes.push(text) } };
+  try {
+    await tools.swarm.execute("id", { action: "title", title: "goal" }, undefined, undefined, ctx);
+    await commands.swarm.handler("status", ctx);
+    assert.match(notes.at(-1)!, /^No swarm workers\.\n\nRecent traces:\n/);
+    await on.session_shutdown({ reason: "quit" }, ctx);
+    await writeFile(databasePath(ctx, "pi-swarm").telemetryPath!, "not a database".repeat(100));
+    await commands.swarm.handler("status", ctx);
+    assert.match(notes.at(-1)!, /^No swarm workers\.\n\nRecent traces:\nunavailable: /);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); await rm(dir, { recursive: true, force: true }); }
+});
+
 test("the status shows the title and notes without control characters", async () => {
   const { default: swarm } = await import("./index.ts");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
