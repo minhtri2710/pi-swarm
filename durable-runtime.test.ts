@@ -1351,3 +1351,29 @@ test("a board where the only working worker waits on the board goes dormant", as
   assert.equal(ref.monitor, undefined, "a parked wait is no work: the monitor stops");
 });
 
+
+test("add takes the first available model of a pi-utils.json level, a named model wins, and an unset level keeps the session's", async () => {
+  const { writeFileSync, rmSync } = await import("node:fs");
+  const levelsFile = agentJoin(AGENT_DIR, "pi-utils.json");
+  const { default: swarm, Swarm } = await import("./index.ts");
+  const { fauxProvider } = await import("@earendil-works/pi-ai");
+  const faux = fauxProvider(), model = faux.getModel(), own = `${model.provider}/${model.id}`;
+  writeFileSync(levelsFile, JSON.stringify({ levels: { hard: [{ model: "gone/x" }, { model: "locked/y" }, { model: `${model.provider}/big`, thinking: "high" }] } }));
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {}, setModel: async () => true, setThinkingLevel: () => {} } as any);
+  const registry = { getAll: () => [model], getProvider: () => undefined, find: (provider: string, id: string) => provider === "gone" ? undefined : { ...model, provider, id }, hasConfiguredAuth: (m: { provider: string }) => m.provider !== "locked", getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: { provider: model.provider, id: model.id }, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  faux.setResponses(Array.from({ length: 8 }, () => abortableHang) as never);
+  try {
+    await tools.swarm.execute("id", { action: "add", name: "hardy", brief: "b", level: "hard" }, undefined, undefined, ctx);
+    await tools.swarm.execute("id", { action: "add", name: "named", brief: "b", level: "hard", model: own }, undefined, undefined, ctx);
+    await tools.swarm.execute("id", { action: "add", name: "plain", brief: "b", level: "easy" }, undefined, undefined, ctx);
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    const workers = () => runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT).then((state) => state!.workers.map((w) => `${w.name}=${w.model}:${w.thinking}`));
+    assert.deepEqual(await workers(), [`hardy=${model.provider}/big:high`, `named=${own}:off`, `plain=${own}:off`]);
+    await assert.rejects(tools.swarm.execute("id", { action: "model", name: "plain", level: "easy" }, undefined, undefined, ctx), /Level easy has no available model/);
+    await tools.swarm.execute("id", { action: "model", name: "plain", level: "hard" }, undefined, undefined, ctx);
+    assert.equal((await workers())[2], `plain=${model.provider}/big:high`);
+  } finally { rmSync(levelsFile, { force: true }); await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
