@@ -1439,3 +1439,39 @@ test("add takes the first available model of a registered level, a named model w
   } finally { unregister(); await on.session_shutdown({ reason: "quit" }, ctx); }
 });
 
+
+test("a worker whose run fails on its model with a transient error goes on in the same conversation on the next model of its levels, and fails naming them when none is left", async () => {
+  const { default: swarm, Swarm } = await import("./index.ts");
+  const { fauxProvider, fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider({ models: [{ id: "m1" }, { id: "m2" }] }), provider = faux.getModel().provider;
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => faux.models, getProvider: () => undefined, find: (_provider: string, id: string) => faux.getModel(id), hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  const unregister = registerLevelsProvider(() => ({ medium: [{ model: `${provider}/m1` }, { model: `${provider}/m2`, thinking: "low" }] }));
+  const seen: string[] = [];
+  const quota = (_context: unknown, _options: unknown, _state: unknown, model: { id: string }) => { seen.push(model.id); return fauxAssistantMessage("", { stopReason: "error", errorMessage: "insufficient_quota: You exceeded your current quota" }); };
+  const answer = (context: any, _options: unknown, _state: unknown, model: { id: string }) => { seen.push(`${model.id}:${context.messages.filter((m: any) => m.role === "assistant").length}`); return fauxAssistantMessage("done"); };
+  try {
+    faux.setResponses([quota, answer] as never);
+    await tools.swarm.execute("id", { action: "add", name: "w", brief: "b", model: `${provider}/m1` }, undefined, undefined, ctx);
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    const worker = async () => (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers[0];
+    const settled = async (status: string) => {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) { const current = await worker(); if (current.status === status) return current; await new Promise((resolve) => setTimeout(resolve, 20)); }
+      return await worker();
+    };
+    const done = await settled("waiting");
+    assert.deepEqual([done.model, done.thinking, done.lastError, done.attemptedModels], [`${provider}/m2`, "low", undefined, undefined], "an answer forgets the models tried");
+    assert.deepEqual(seen, ["m1", "m2:0"], "the rerun on m2 does not see the failed answer");
+    faux.setResponses([quota, quota] as never);
+    await tools.swarm.execute("id", { action: "post", text: "@w more" }, undefined, undefined, ctx);
+    const failed = await settled("failed");
+    assert.deepEqual(failed.attemptedModels, [`${provider}/m2`, `${provider}/m1`]);
+    assert.match(failed.lastError ?? "", new RegExp(`^quota or rate limit: .*models tried: ${provider}/m2, ${provider}/m1, none of their levels left`));
+    assert.equal(failed.model, `${provider}/m1`);
+    assert.deepEqual(seen.slice(2), ["m2", "m1"]);
+  } finally { unregister(); await on.session_shutdown({ reason: "quit" }, ctx); }
+});

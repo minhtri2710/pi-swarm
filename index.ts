@@ -7,7 +7,7 @@ import { Type, type Static } from "typebox";
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
-import { defineDoc, defineExtension, defineSignal, defineTool, type CompactionSettings, type Conversation, type ConversationId, type ConversationWatch, type EntryId, type EntryRecord, type SubmissionId, type TaskId, type Tx, type ToolExecutionApi, type Extension, type ToolPark, type ToolRegistration } from "@earendil-works/pi-durable";
+import { configure, ConversationBusy, defineDoc, defineExtension, defineSignal, defineTool, type CompactionSettings, type Conversation, type ConversationId, type ConversationWatch, type EntryId, type EntryRecord, type SubmissionId, type TaskId, type Tx, type ToolExecutionApi, type Extension, type ToolPark, type ToolRegistration } from "@earendil-works/pi-durable";
 import { SearchTools } from "@minhtri2710/pi-durable-shared/search-tools";
 import { replaceControlCharacters, truncateToWidth } from "@earendil-works/pi-tui";
 import { holdWorkerMcp, invalidateWorkerMcp, releaseWorkerMcp, workerMcp } from "@minhtri2710/pi-durable-shared/mcp-tools";
@@ -16,7 +16,7 @@ import { codemodeOf, configureWorkerCodemode, holdWorkerCodemode, releaseWorkerC
 import { processState } from "@minhtri2710/pi-durable-shared/process-state";
 import { guards, type ParkedCall } from "@minhtri2710/pi-durable-shared/guards-host";
 import { resolveModel } from "@minhtri2710/pi-durable-shared/model";
-import { resolveLevel, TASK_LEVELS, type TaskLevel } from "@minhtri2710/pi-durable-shared/levels";
+import { fallbackModel, isTransientModelError, readLevels, resolveLevel, TASK_LEVELS, type TaskLevel } from "@minhtri2710/pi-durable-shared/levels";
 import { sessionHolder, stopStatus, trackStatus, type Tracked } from "@minhtri2710/pi-durable-shared/status";
 import { createWorktree } from "@minhtri2710/pi-durable-shared/worktree";
 import { codemodeSection as codemodeSectionFor, entryText, projectRulesBlock, workerAgentOptions } from "@minhtri2710/pi-durable-shared/worker-prompts";
@@ -32,8 +32,9 @@ import { openSwarmPane, type PaneSource, type PaneView } from "./pane.ts";
 /**
  * `joined`: the board's sequence when it was added; earlier posts under its name are a predecessor's.  `lastReadSeq`,
  * `lastPostSeq`: the newest post it read and wrote; `lastError`: why its last run failed (quota, auth or other), until it works again.
+ * `attemptedModels`: the models its runs failed on with a transient error since its last answer, each left for the next of its levels.
  */
-type WorkerRecord = { id: string; name: string; model: string; thinking: string; brief: string; conversationId: number; submissionId: number; status: "working" | "waiting" | "stopped" | "failed"; joined?: number; lastReadSeq?: number; lastPostSeq?: number; lastError?: string; startedAt?: string; cwd?: string; branch?: string };
+type WorkerRecord = { id: string; name: string; model: string; thinking: string; brief: string; conversationId: number; submissionId: number; status: "working" | "waiting" | "stopped" | "failed"; joined?: number; lastReadSeq?: number; lastPostSeq?: number; lastError?: string; startedAt?: string; cwd?: string; branch?: string; attemptedModels?: string[] };
 /**
  * `delivered`: every worker post up to it was handed to the coordinator, by a follow-up turn or a read or wait before one;
  * with `coordinatorWake` `mentions`, a post that names neither it nor @all is passed over, left to a read or the stall
@@ -70,7 +71,7 @@ const managerSchema = Type.Object({ mentionsOnly, action: Type.Union([Type.Liter
  * `waits`: the coordinator's open board waits; `seen`: posts a read, wait or follow-up showed the coordinator in this
  * process, known before `noteRead` commits them as `coordinatorSeen`; `busy`: between its run's start and Pi settling; `flushing`: the follow-up hand-over running now.
  */
-export type RuntimeRef = { value?: DurableRuntime; notifyCoordinator?: (messages: BoardMessage[]) => void; flushUsage?: () => Promise<void>; board?: Extension; waits?: Set<{ cursor: number; unseen: boolean; mentionsOnly: boolean; take: (rows: BoardMessage[]) => void }>; seen?: Set<number>; busy?: boolean; flushing?: Promise<void>; monitor?: ReturnType<typeof setInterval>; stall?: StallHistory; tracked?: Tracked; state?: Readonly<SwarmState>; dismissedSeq?: number; widget?: { sync(): void } };
+export type RuntimeRef = { value?: DurableRuntime; modelRegistry?: Pick<ExtensionContext["modelRegistry"], "find" | "hasConfiguredAuth">; notifyCoordinator?: (messages: BoardMessage[]) => void; flushUsage?: () => Promise<void>; board?: Extension; waits?: Set<{ cursor: number; unseen: boolean; mentionsOnly: boolean; take: (rows: BoardMessage[]) => void }>; seen?: Set<number>; busy?: boolean; flushing?: Promise<void>; monitor?: ReturnType<typeof setInterval>; stall?: StallHistory; tracked?: Tracked; state?: Readonly<SwarmState>; dismissedSeq?: number; widget?: { sync(): void } };
 /**
  * One per session, process-wide: a runtime kept across /reload keeps the board the first instance installed, whose posts
  * must reach whichever instance is live now. Per session, as sessions sharing a process each have their own runtime, and a
@@ -504,6 +505,35 @@ async function admitBrief(runtime: DurableRuntime, worker: WorkerRecord) {
     worker.submissionId = current.submissionId;
   }, BACKGROUND_CONTEXT);
 }
+/**
+ * After worker run `submissionId` failed on its model with a transient error: in one commit, the worker's conversation
+ * moves to the next model of the levels that list its model (`fallbackModel`), skipping those tried since its last
+ * answer, and a continue reruns the turn there as the worker's current submission; the failed answer is not in the model
+ * context, and the board and conversation stay. Returns the continue's submission, the models tried when none is left,
+ * or undefined when the worker moved on, its conversation is busy again, or its model is in no level.
+ */
+async function switchWorkerModel(runtime: DurableRuntime, registry: NonNullable<RuntimeRef["modelRegistry"]>, worker: WorkerRecord, submissionId: number): Promise<{ submissionId: number } | { attempted: string[] } | undefined> {
+  const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
+  if (!conversation) return undefined;
+  return await conversation.commit(async (tx) => {
+    const current = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id);
+    if (!current || current.submissionId !== submissionId || current.status !== "working") return undefined;
+    const levels = readLevels(), slash = current.model.indexOf("/");
+    if (slash <= 0 || !TASK_LEVELS.some((level) => levels[level]?.some((entry) => entry.model === current.model))) return undefined;
+    const attempted = [...new Set([...(current.attemptedModels ?? []), current.model])];
+    const next = fallbackModel(levels, registry, { provider: current.model.slice(0, slash), modelId: current.model.slice(slash + 1) }, attempted);
+    let admitted: number | undefined;
+    // A continue must be the commit's first table write; a run already going on queued posts settles the worker on its own.
+    if (next) try { admitted = await conversation.admit(tx, { type: "continue" }); } catch (error) { if (error instanceof ConversationBusy) return undefined; throw error; }
+    current.attemptedModels = attempted;
+    if (!next || admitted === undefined) return { attempted };
+    await configure(tx, conversation.id, { model: { provider: next.provider, modelId: next.modelId }, ...(next.thinking ? { thinkingLevel: next.thinking } : {}) });
+    current.model = next.spec;
+    if (next.thinking) current.thinking = next.thinking;
+    setWorkerSubmission(current, admitted);
+    return { submissionId: admitted };
+  }, BACKGROUND_CONTEXT);
+}
 async function settleWorker(runtime: DurableRuntime, worker: WorkerRecord) {
   const submissionId = worker.submissionId as SubmissionId;
   // One watcher per submission in this process, however many posts, recoveries or reloads start one.
@@ -513,13 +543,17 @@ async function settleWorker(runtime: DurableRuntime, worker: WorkerRecord) {
     const submission = await runtime.harness.submission(submissionId, BACKGROUND_CONTEXT);
     if (!submission) throw new Error(`Worker ${worker.name} submission is missing`);
     const settled = await submission.wait(BACKGROUND_CONTEXT);
+    const ref = [...refs.values()].find((item) => item.value === runtime);
+    const switched = settled.status === "unanswered" && isTransientModelError(settled.reason, settled.detail) && ref?.modelRegistry ? await switchWorkerModel(runtime, ref.modelRegistry, worker, submissionId) : undefined;
+    if (switched && "submissionId" in switched) { void settleWorker(runtime, { ...worker, submissionId: switched.submissionId }); return; }
     // A run that ended without an answer keeps why on the worker (quota, auth or other), for status, the board view and the stall note.
-    const failure = settled.status === "done" ? undefined : describeFailure(settled.reason, settled.detail);
+    const failure = settled.status === "done" ? undefined : `${describeFailure(settled.reason, settled.detail)}${switched && "attempted" in switched ? `; models tried: ${switched.attempted.join(", ")}, none of their levels left` : ""}`;
     await runtime.harness.commit(async (tx) => {
       const current = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id);
-      if (current) settleWorkerSubmission(current, submissionId, settled.status === "done" ? "waiting" : "failed", failure);
+      if (!current) return;
+      if (settled.status === "done" && current.submissionId === submissionId) delete current.attemptedModels;
+      settleWorkerSubmission(current, submissionId, settled.status === "done" ? "waiting" : "failed", failure);
     }, BACKGROUND_CONTEXT);
-    const ref = [...refs.values()].find((item) => item.value === runtime);
     await ref?.flushUsage?.().catch(() => {});
     // A failed worker may be the last one the monitor was waiting on.
     if (ref && settled.status !== "done") ensureMonitor(ref);
@@ -536,6 +570,7 @@ async function settleWorker(runtime: DurableRuntime, worker: WorkerRecord) {
   }
 }
 async function ensureRuntime(ctx: ExtensionContext, ref: RuntimeRef) {
+  ref.modelRegistry = ctx.modelRegistry;
   // Read every call, as pi-teamwork does: guards installed by a later /reload join a runtime kept open across it. Workers
   // name no extensions, so each selects every installed one, these guards too, even when created before them. The board
   // stays the first one installed, whose posts reach the live instance through `ref`.
