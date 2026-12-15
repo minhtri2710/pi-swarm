@@ -23,7 +23,7 @@ import { codemodeSection as codemodeSectionFor, entryText, projectRulesBlock, wo
 import { DELEGATION_ROUTING } from "@minhtri2710/pi-durable-shared/delegation-routing";
 import { MODEL_THINKING_LEVELS } from "@earendil-works/pi-ai/providers/model-schema";
 import { parseJsonStringArguments } from "@minhtri2710/pi-durable-shared/tool-arguments";
-import { closeDurableRuntime, flushDurableUsage, getDurableRuntime, hasDurableRuntime, isOpen, workerCodingTools, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
+import { closeDurableRuntime, flushDurableUsage, getDurableRuntime, hasDurableRuntime, isOpen, syncRuntimeModels, workerCodingTools, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { durableTraces } from "@minhtri2710/pi-durable-shared/session-store";
 import { configureWorkerWarming, normalizeCacheWarmingSetting } from "@minhtri2710/pi-durable-shared/worker-warming";
 import { BRIEF_DISCIPLINE, PEER_PREFIX, boardBatch, boardLine, boardRow, checkWorkerName, coordinatorDigest, describeFailure, displayStatus, evaluateStall, expandBatch, groupOf, isStoppable, mentions, mentionsIn, normalizeOverview, overview, selectMessages, statusBar, widgetLines, settleWorkerSubmission, setWorkerSubmission, stallStep, workerInstructions, type BoardMessage, type StallHistory, type SwarmOverview, type WidgetKind } from "./swarm-utils.ts";
@@ -71,7 +71,7 @@ const managerSchema = Type.Object({ mentionsOnly, action: Type.Union([Type.Liter
  * `waits`: the coordinator's open board waits; `seen`: posts a read, wait or follow-up showed the coordinator in this
  * process, known before `noteRead` commits them as `coordinatorSeen`; `busy`: between its run's start and Pi settling; `flushing`: the follow-up hand-over running now.
  */
-export type RuntimeRef = { value?: DurableRuntime; modelRegistry?: Pick<ExtensionContext["modelRegistry"], "find" | "hasConfiguredAuth">; notifyCoordinator?: (messages: BoardMessage[]) => void; flushUsage?: () => Promise<void>; board?: Extension; waits?: Set<{ cursor: number; unseen: boolean; mentionsOnly: boolean; take: (rows: BoardMessage[]) => void }>; seen?: Set<number>; busy?: boolean; flushing?: Promise<void>; monitor?: ReturnType<typeof setInterval>; stall?: StallHistory; tracked?: Tracked; state?: Readonly<SwarmState>; dismissedSeq?: number; widget?: { sync(): void } };
+export type RuntimeRef = { value?: DurableRuntime; modelRegistry?: ExtensionContext["modelRegistry"]; notifyCoordinator?: (messages: BoardMessage[]) => void; flushUsage?: () => Promise<void>; board?: Extension; waits?: Set<{ cursor: number; unseen: boolean; mentionsOnly: boolean; take: (rows: BoardMessage[]) => void }>; seen?: Set<number>; busy?: boolean; flushing?: Promise<void>; monitor?: ReturnType<typeof setInterval>; stall?: StallHistory; tracked?: Tracked; state?: Readonly<SwarmState>; dismissedSeq?: number; widget?: { sync(): void } };
 /**
  * One per session, process-wide: a runtime kept across /reload keeps the board the first instance installed, whose posts
  * must reach whichever instance is live now. Per session, as sessions sharing a process each have their own runtime, and a
@@ -513,6 +513,7 @@ async function admitBrief(runtime: DurableRuntime, worker: WorkerRecord) {
  * or undefined when the worker moved on, its conversation is busy again, or its model is in no level.
  */
 async function switchWorkerModel(runtime: DurableRuntime, registry: NonNullable<RuntimeRef["modelRegistry"]>, worker: WorkerRecord, submissionId: number): Promise<{ submissionId: number } | { attempted: string[] } | undefined> {
+  syncRuntimeModels(runtime, registry);
   const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
   if (!conversation) return undefined;
   return await conversation.commit(async (tx) => {
