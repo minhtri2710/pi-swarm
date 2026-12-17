@@ -1416,7 +1416,7 @@ test("a board where the only working worker waits on the board goes dormant", as
 });
 
 
-test("add takes the first available model of a registered level, a named model wins, and an unset level keeps the session's", async () => {
+test("add takes the least busy available model of a registered level (the first, when none is busy), a named model wins, and an unset level keeps the session's", async () => {
   const { default: swarm, Swarm } = await import("./index.ts");
   const { fauxProvider } = await import("@earendil-works/pi-ai");
   const faux = fauxProvider(), model = faux.getModel(), own = `${model.provider}/${model.id}`;
