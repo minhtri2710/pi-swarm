@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { closeDurableRuntime, getDurableRuntime, hasDurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
-import { registerLevelsProvider } from "@minhtri2710/pi-durable-shared/levels";
+import { onModelFallback, registerLevelsProvider, type ModelFallback } from "@minhtri2710/pi-durable-shared/levels";
 import { mkdtempSync as mkAgentDir, rmSync as rmAgentDir } from "node:fs";
 import { tmpdir as agentTmp } from "node:os";
 import { join as agentJoin } from "node:path";
@@ -1453,6 +1453,7 @@ test("a worker whose run fails on its model with a transient error goes on in th
   const seen: string[] = [];
   const quota = (_context: unknown, _options: unknown, _state: unknown, model: { id: string }) => { seen.push(model.id); return fauxAssistantMessage("", { stopReason: "error", errorMessage: "insufficient_quota: You exceeded your current quota" }); };
   const answer = (context: any, _options: unknown, _state: unknown, model: { id: string }) => { seen.push(`${model.id}:${context.messages.filter((m: any) => m.role === "assistant").length}`); return fauxAssistantMessage("done"); };
+  const fallbacks: ModelFallback[] = [], stopFallbacks = onModelFallback((event) => fallbacks.push(event));
   try {
     faux.setResponses([quota, answer] as never);
     await tools.swarm.execute("id", { action: "add", name: "w", brief: "b", model: `${provider}/m1` }, undefined, undefined, ctx);
@@ -1466,6 +1467,7 @@ test("a worker whose run fails on its model with a transient error goes on in th
     const done = await settled("waiting");
     assert.deepEqual([done.model, done.thinking, done.lastError, done.attemptedModels], [`${provider}/m2`, "low", undefined, undefined], "an answer forgets the models tried");
     assert.deepEqual(seen, ["m1", "m2:0"], "the rerun on m2 does not see the failed answer");
+    assert.deepEqual(fallbacks.map(({ reason, ...event }) => ({ ...event, reason: /^quota or rate limit: .*insufficient_quota/.test(reason) })), [{ sessionId: ctx.sessionManager.getSessionId(), worker: "swarm worker w", from: `${provider}/m1`, to: `${provider}/m2`, reason: true }], "the session that runs the swarm hears of the switch");
     faux.setResponses([quota, quota] as never);
     await tools.swarm.execute("id", { action: "post", text: "@w more" }, undefined, undefined, ctx);
     const failed = await settled("failed");
@@ -1473,5 +1475,6 @@ test("a worker whose run fails on its model with a transient error goes on in th
     assert.match(failed.lastError ?? "", new RegExp(`^quota or rate limit: .*models tried: ${provider}/m2, ${provider}/m1, none of their levels left`));
     assert.equal(failed.model, `${provider}/m1`);
     assert.deepEqual(seen.slice(2), ["m2", "m1"]);
-  } finally { unregister(); await on.session_shutdown({ reason: "quit" }, ctx); }
+    assert.deepEqual(fallbacks.slice(1).map((event) => [event.from, event.to, event.tried]), [[`${provider}/m2`, `${provider}/m1`, undefined], [`${provider}/m1`, undefined, [`${provider}/m2`, `${provider}/m1`]]], "and of running out of models");
+  } finally { stopFallbacks(); unregister(); await on.session_shutdown({ reason: "quit" }, ctx); }
 });

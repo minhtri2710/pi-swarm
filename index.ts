@@ -16,7 +16,7 @@ import { codemodeOf, configureWorkerCodemode, holdWorkerCodemode, releaseWorkerC
 import { processState } from "@minhtri2710/pi-durable-shared/process-state";
 import { guards, type ParkedCall } from "@minhtri2710/pi-durable-shared/guards-host";
 import { resolveModel } from "@minhtri2710/pi-durable-shared/model";
-import { fallbackModel, isTransientModelError, readLevels, resolveLevel, TASK_LEVELS, type TaskLevel } from "@minhtri2710/pi-durable-shared/levels";
+import { fallbackModel, isTransientModelError, readLevels, reportModelFallback, resolveLevel, TASK_LEVELS, type TaskLevel } from "@minhtri2710/pi-durable-shared/levels";
 import { sessionHolder, stopStatus, trackStatus, type Tracked } from "@minhtri2710/pi-durable-shared/status";
 import { createWorktree } from "@minhtri2710/pi-durable-shared/worktree";
 import { codemodeSection as codemodeSectionFor, entryText, projectRulesBlock, workerAgentOptions } from "@minhtri2710/pi-durable-shared/worker-prompts";
@@ -509,10 +509,10 @@ async function admitBrief(runtime: DurableRuntime, worker: WorkerRecord) {
  * After worker run `submissionId` failed on its model with a transient error: in one commit, the worker's conversation
  * moves to the next model of the levels that list its model (`fallbackModel`), skipping those tried since its last
  * answer, and a continue reruns the turn there as the worker's current submission; the failed answer is not in the model
- * context, and the board and conversation stay. Returns the continue's submission, the models tried when none is left,
- * or undefined when the worker moved on, its conversation is busy again, or its model is in no level.
+ * context, and the board and conversation stay. Returns the continue's submission and both models, the failed model and
+ * those tried when none is left, or undefined when the worker moved on, its conversation is busy again, or its model is in no level.
  */
-async function switchWorkerModel(runtime: DurableRuntime, registry: NonNullable<RuntimeRef["modelRegistry"]>, worker: WorkerRecord, submissionId: number): Promise<{ submissionId: number } | { attempted: string[] } | undefined> {
+async function switchWorkerModel(runtime: DurableRuntime, registry: NonNullable<RuntimeRef["modelRegistry"]>, worker: WorkerRecord, submissionId: number): Promise<{ submissionId: number; from: string; to: string } | { from: string; attempted: string[] } | undefined> {
   syncRuntimeModels(runtime, registry);
   const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
   if (!conversation) return undefined;
@@ -527,12 +527,13 @@ async function switchWorkerModel(runtime: DurableRuntime, registry: NonNullable<
     // A continue must be the commit's first table write; a run already going on queued posts settles the worker on its own.
     if (next) try { admitted = await conversation.admit(tx, { type: "continue" }); } catch (error) { if (error instanceof ConversationBusy) return undefined; throw error; }
     current.attemptedModels = attempted;
-    if (!next || admitted === undefined) return { attempted };
+    const from = current.model;
+    if (!next || admitted === undefined) return { from, attempted };
     await configure(tx, conversation.id, { model: { provider: next.provider, modelId: next.modelId }, ...(next.thinking ? { thinkingLevel: next.thinking } : {}) });
     current.model = next.spec;
     if (next.thinking) current.thinking = next.thinking;
     setWorkerSubmission(current, admitted);
-    return { submissionId: admitted };
+    return { submissionId: admitted, from, to: next.spec };
   }, BACKGROUND_CONTEXT);
 }
 async function settleWorker(runtime: DurableRuntime, worker: WorkerRecord) {
@@ -546,6 +547,7 @@ async function settleWorker(runtime: DurableRuntime, worker: WorkerRecord) {
     const settled = await submission.wait(BACKGROUND_CONTEXT);
     const ref = [...refs.values()].find((item) => item.value === runtime);
     const switched = settled.status === "unanswered" && isTransientModelError(settled.reason, settled.detail) && ref?.modelRegistry ? await switchWorkerModel(runtime, ref.modelRegistry, worker, submissionId) : undefined;
+    if (switched) reportModelFallback({ sessionId: runtime.sessionId, worker: `swarm worker ${worker.name}`, from: switched.from, reason: describeFailure(settled.reason!, settled.detail), ...("to" in switched ? { to: switched.to } : { tried: switched.attempted }) });
     if (switched && "submissionId" in switched) { void settleWorker(runtime, { ...worker, submissionId: switched.submissionId }); return; }
     // A run that ended without an answer keeps why on the worker (quota, auth or other), for status, the board view and the stall note.
     const failure = settled.status === "done" ? undefined : `${describeFailure(settled.reason, settled.detail)}${switched && "attempted" in switched ? `; models tried: ${switched.attempted.join(", ")}, none of their levels left` : ""}`;
