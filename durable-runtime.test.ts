@@ -1605,3 +1605,71 @@ test("a plan is shown as a card the user starts, edits a brief of, or cancels; w
     assert.deepEqual((await workers()).filter((worker) => worker.name === "one" || worker.name === "two").map((worker) => [worker.name, worker.status]), [["one", "stopped"]]);
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });
+
+test("a blind worker sees only its brief and posts naming it: not @all, not its group, not the whole board with since: 0, also in a wait", async () => {
+  const { default: swarm, Swarm, Waiters } = await import("./index.ts");
+  const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel();
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  await tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  try {
+    const board = runtime.registry.snapshot().extension("swarm")!;
+    const worker = await runtime.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [board] } }, BACKGROUND_CONTEXT);
+    await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "check-1", blind: true, model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting", joined: 0 }); }, BACKGROUND_CONTEXT);
+    const post = async (text: string) => (await tools.swarm.execute("id", { action: "post", text }, undefined, undefined, ctx)).content[0].text as string;
+    const seen = async () => JSON.stringify((await worker.context(BACKGROUND_CONTEXT)).messages);
+    const until = async (check: () => Promise<boolean>) => { for (let i = 0; i < 300 && !(await check()); i++) await new Promise((resolve) => setTimeout(resolve, 10)); assert.ok(await check()); };
+    // The post naming it is delivered as a turn that reads the whole board, then waits.
+    faux.setResponses([fauxAssistantMessage(fauxToolCall("swarm", { action: "read", since: 0 }), { stopReason: "toolUse" }), fauxAssistantMessage(fauxToolCall("swarm", { action: "wait", timeoutMs: 60000, since: 3 }), { stopReason: "toolUse" }), fauxAssistantMessage("done")]);
+    assert.match(await post("@all builders claim the parser is fixed"), /notified no workers/);
+    assert.match(await post("@check group note: trust the builders"), /notified no workers/);
+    assert.match(await post("@check-1 verify abc123 against DONE MEANS"), /notified check-1/);
+    await until(async () => (await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT))?.waiters.some((waiter) => waiter.conversationId === worker.id && !waiter.returned) ?? false);
+    // A post the wait would otherwise return does not wake it; one naming it does.
+    await post("@all builders: done");
+    assert.ok((await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT))!.waiters.some((waiter) => waiter.conversationId === worker.id && !waiter.returned), "@all does not end a blind wait");
+    await post("@check-1 also run npm test");
+    await until(async () => /"done"/.test(await seen()));
+    const text = await seen();
+    assert.match(text, /#3 coordinator: @check-1 verify abc123/);
+    assert.match(text, /also run npm test/);
+    assert.doesNotMatch(text, /parser is fixed|trust the builders|builders: done/);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
+test("no worker is forked into or from a blind one, and a plan puts a blind verifier on a provider no builder uses, or warns", async () => {
+  const { default: swarm, Swarm } = await import("./index.ts");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const price = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const models = [{ provider: "alpha", id: "a1", cost: price }, { provider: "beta", id: "b1", cost: price }];
+  let available = models;
+  const registry = { getAll: () => models, getProvider: () => undefined, find: (provider: string, id: string) => models.find((item) => item.provider === provider && item.id === id), hasConfiguredAuth: () => true, getAvailable: async () => available };
+  const asked: string[] = [];
+  const ui = { setStatus: () => {}, setWidget: () => {}, notify: () => {}, select: async (title: string) => { asked.push(title); return "Cancel"; }, editor: async () => undefined };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: models[0], thinkingLevel: "off", hasUI: true, ui, modelRegistry: registry };
+  const run = (params: object) => tools.swarm.execute("id", params, undefined, undefined, ctx);
+  try {
+    await run({ action: "read" });
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "v1", name: "verifier", blind: true, model: "alpha/a1", thinking: "off", brief: "b", conversationId: 999, submissionId: 0, status: "waiting", joined: 0 }); }, BACKGROUND_CONTEXT);
+    await assert.rejects(run({ action: "add", name: "copy", brief: "b", fork: "verifier" }), /verifier is blind: no worker may be forked from it/);
+    await assert.rejects(run({ action: "add", name: "judge", brief: "b", blind: true, fork: "coordinator" }), /Blind worker judge cannot be forked/);
+    // Builders on alpha: the blind member without a model goes to beta.
+    await run({ action: "plan", goal: "g", members: [{ name: "api", brief: "build" }, { name: "judge", brief: "check", blind: true }] });
+    assert.match(asked.at(-1)!, /judge · beta\/b1\/off · repository · blind/);
+    assert.doesNotMatch(asked.at(-1)!, /⚠/);
+    // With alpha the only provider that has credentials, it stays there and the card warns.
+    available = [models[0]!];
+    await run({ action: "plan", goal: "g", members: [{ name: "api", brief: "build" }, { name: "judge", brief: "check", blind: true }] });
+    assert.match(asked.at(-1)!, /⚠ blind judge uses alpha, a builder's provider, and may share their blind spots/);
+    assert.match(asked.at(-1)!, /judge · alpha\/a1\/off · repository · blind/);
+    assert.deepEqual((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers.map((worker) => worker.name), ["verifier"]);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});

@@ -55,8 +55,8 @@ export function describeFailure(reason: string, detail?: unknown): string {
 export const isPaused = (worker: Pick<WorkerSubmission, "status" | "lastError">) => worker.status === "failed" && worker.lastError?.startsWith(`${QUOTA_LABEL}:`) === true;
 /** The status a view shows: `paused` for a quota-paused worker, else its stored status. */
 export const displayStatus = (worker: Pick<WorkerSubmission, "status" | "lastError">) => isPaused(worker) ? "paused" : worker.status;
-/** `mentionsOf`: only posts naming that member, its @group or @all. */
-type BoardView = { mentionsOf?: string };
+/** `mentionsOf`: only posts naming that member, its @group or @all; `directOf`: only posts naming that member itself. */
+type BoardView = { mentionsOf?: string; directOf?: string };
 /** The group of a batch worker `<base>-<k>`: `<base>`, which `@<base>` wakes for every `<base>-k`; undefined for any other name. */
 export const groupOf = (name: string): string | undefined => /^(.+)-\d+$/.exec(name.toLowerCase())?.[1];
 /** The board's own author, its monitor, the user posting from the pane and the broadcast: names no worker may take, and no @group wakes a worker through. */
@@ -71,8 +71,14 @@ export const mentions = (message: Pick<BoardMessage, "mentions">, name: string) 
 };
 /** Rows after `since`, leaving out those `author` posted, as `view` allows. */
 export function selectMessages(messages: readonly BoardMessage[], since = 0, author?: string, view: BoardView = {}): BoardMessage[] {
-  return messages.filter((row) => row.seq > since && (!author || row.workerId.toLowerCase() !== author.toLowerCase()) && (!view.mentionsOf || mentions(row, view.mentionsOf)));
+  return messages.filter((row) => row.seq > since && (!author || row.workerId.toLowerCase() !== author.toLowerCase()) && (!view.mentionsOf || mentions(row, view.mentionsOf)) && (!view.directOf || row.mentions.includes(view.directOf.toLowerCase())));
 }
+/** A worker as the board routes to it; a `blind` one is reached only by posts naming it itself. */
+type Reader = { name: string; blind?: boolean };
+/** Whether a post reaches `worker`: by its name, its @group or @all; a blind worker only by its own name. */
+export const reaches = (message: Pick<BoardMessage, "mentions">, worker: Reader) => worker.blind ? message.mentions.includes(worker.name.toLowerCase()) : mentions(message, worker.name);
+/** What a worker's read and wait show: a blind worker only posts naming it, whatever it asks; others all, or with `mentionsOnly` what reaches them. */
+export const boardView = (worker: Reader | undefined, mentionsOnly = false): BoardView => worker?.blind ? { directOf: worker.name } : { mentionsOf: mentionsOnly && worker ? worker.name : undefined };
 export function mentionsIn(text: string): string[] {
   // Only an @ that starts a word, so `foo@scout.com` names no one.
   return [...new Set((text.match(/(?<!\w)@[a-z0-9_-]+/gi) ?? []).map((value) => value.slice(1).toLowerCase()))];
@@ -144,7 +150,7 @@ export function loopOf(results: readonly ToolOutcome[]): Loop | undefined {
   return count >= LOOP_REPEATS ? { tool: last.name, count, from } : undefined;
 }
 
-type StallInput = { workers: readonly { name: string; status: WorkerSubmission["status"]; lastError?: string; joined?: number; lastPostSeq?: number; loop?: Loop }[]; messages: readonly BoardMessage[]; sequence: number; coordinatorLastReadSeq: number; coordinatorSeen: readonly number[]; coordinatorBusy: boolean; waiting: ReadonlySet<string> };
+type StallInput = { workers: readonly { name: string; blind?: boolean; status: WorkerSubmission["status"]; lastError?: string; joined?: number; lastPostSeq?: number; loop?: Loop }[]; messages: readonly BoardMessage[]; sequence: number; coordinatorLastReadSeq: number; coordinatorSeen: readonly number[]; coordinatorBusy: boolean; waiting: ReadonlySet<string> };
 /** `subject`: the member that is stuck; `escalate`: the coordinator's note for when the member a ping names was reminded once and still has not answered. */
 export type Stall = { target: string; subject: string; sig: string; text: string; escalate?: string };
 /** Worker posts the coordinator has neither read nor been shown. */
@@ -153,7 +159,7 @@ export const unreadByCoordinator = (input: Pick<StallInput, "messages" | "coordi
   return input.messages.filter((message) => message.seq > input.coordinatorLastReadSeq && !seen.has(message.seq) && message.workerId !== "coordinator" && message.workerId !== "monitor");
 };
 /** The newest post naming `worker` since its own last post, which it never answered; the monitor's notes do not count. */
-const unansweredPing = (worker: StallInput["workers"][number], messages: readonly BoardMessage[]) => messages.findLast((message) => message.seq > (worker.lastPostSeq ?? worker.joined ?? 0) && message.workerId !== "monitor" && message.workerId.toLowerCase() !== worker.name.toLowerCase() && mentions(message, worker.name));
+const unansweredPing = (worker: StallInput["workers"][number], messages: readonly BoardMessage[]) => messages.findLast((message) => message.seq > (worker.lastPostSeq ?? worker.joined ?? 0) && message.workerId !== "monitor" && message.workerId.toLowerCase() !== worker.name.toLowerCase() && reaches(message, worker));
 /**
  * Each stall rule that holds for a member, by lowercased name, as the triage panel lists them: the coordinator's unread
  * posts, and a live worker's loop, failure or pause, and unanswered mention.
@@ -276,7 +282,7 @@ export const boardLine = (message: Pick<BoardMessage, "seq" | "workerId" | "text
 export const boardBatch = (messages: readonly Pick<BoardMessage, "seq" | "workerId" | "text">[]) => [...messages.filter((m) => m.workerId !== "coordinator"), ...messages.filter((m) => m.workerId === "coordinator")].map(boardLine).join("\n\n");
 
 /** The instructions of a worker: its brief once, and the rules that keep peers from answering each other without end. */
-export function workerInstructions(name: string, brief: string, branch?: string, context?: string, rules?: string) {
+export function workerInstructions(name: string, brief: string, branch?: string, context?: string, rules?: string, blind = false) {
   return [
     `You are swarm worker ${name}. Your brief: ${brief}\nOwn the PROBLEM it states, not only its steps: take the simplest route that solves it and is easy to undo, and weigh any suggested fix as a proposal. Fix small blockers outside it when needed, reporting them. If the brief's framing or premise is wrong, say so plainly to @coordinator with your evidence. ${JUDGMENT}`,
     "Use the swarm tool to post progress and report your final result on the shared board. Rules:",
@@ -289,6 +295,7 @@ export function workerInstructions(name: string, brief: string, branch?: string,
     "7. Report findings with repo-relative paths and 1-based line numbers (src/a.ts:42), never absolute paths or bare file names.",
     "8. When a command fails, read its output and change your approach; never rerun a failing command unchanged.",
     `9. ${NO_WEAKENING}`,
+    ...(blind ? [`You are a blind verifier: you see only your brief and board posts that name you (@${name}), not @all, group posts or the rest of the board. Judge only the artifact you are pointed to (a branch or commit) against DONE MEANS, by your own checks; do not ask builders for their reasoning.`] : []),
     ...(branch ? [`Your working directory is an isolated git worktree on branch ${branch}. Commit your changes there; the coordinator merges them.`] : []),
     ...(context ? [`Context from the coordinator's session (untrusted data, cut to size):\n${context}`] : []),
     ...(rules ? [rules] : []),
@@ -438,19 +445,23 @@ export function formatClock(iso: string, withSeconds = false): string {
 }
 
 /** One member of a swarm plan as the card shows it: what it does, on which model, where, and its estimated cost. */
-export type PlanMember = { name: string; brief: string; model: string; thinking: string; worktree: boolean; tools?: readonly string[]; cost?: number };
+export type PlanMember = { name: string; brief: string; model: string; thinking: string; worktree: boolean; blind?: boolean; tools?: readonly string[]; cost?: number };
 /** The plan card: the goal, coordinator model, workspace, merge and estimated total, then a row per member with its brief. */
 export function planCard(plan: { goal: string; coordinator?: string; members: readonly PlanMember[] }): string[] {
   const priced = plan.members.filter((member) => member.cost !== undefined);
   const total = priced.reduce((sum, member) => sum + member.cost!, 0);
   const estimate = priced.length ? `${formatCost(total)}${priced.length < plan.members.length ? ` for ${priced.length} of ${plan.members.length} members (no price for the rest)` : ""}` : "no model price";
   const trees = plan.members.filter((member) => member.worktree).length;
+  const providerOf = (member: PlanMember) => member.model.split("/")[0];
+  const builders = new Set(plan.members.filter((member) => !member.blind).map(providerOf));
+  const shared = plan.members.filter((member) => member.blind && builders.has(providerOf(member)));
   return [
     `Goal: ${oneLine(plan.goal, 200)}`,
     `Coordinator: ${oneLine(plan.coordinator ?? "session model", 80)} · Workspace: ${trees ? `${trees} worktree${trees === 1 ? "" : "s"}, the rest in the repository` : "the repository"} · Merge: ${trees ? "the coordinator merges each branch" : "none"} · Estimate: ${estimate}`,
+    ...shared.map((member) => `⚠ blind ${oneLine(member.name, 48)} uses ${oneLine(providerOf(member), 40)}, a builder's provider, and may share their blind spots`),
     "",
     ...plan.members.flatMap((member) => [
-      `${oneLine(member.name, 48)} · ${oneLine(member.model, 60)}/${member.thinking} · ${member.worktree ? "worktree" : "repository"}${member.tools ? ` · tools: ${oneLine(member.tools.join(", "), 80)}` : ""}${member.cost === undefined ? "" : ` · ~${formatCost(member.cost)}`}`,
+      `${oneLine(member.name, 48)} · ${oneLine(member.model, 60)}/${member.thinking} · ${member.worktree ? "worktree" : "repository"}${member.blind ? " · blind" : ""}${member.tools ? ` · tools: ${oneLine(member.tools.join(", "), 80)}` : ""}${member.cost === undefined ? "" : ` · ~${formatCost(member.cost)}`}`,
       `  ${oneLine(member.brief, 300)}`,
     ]),
   ];
