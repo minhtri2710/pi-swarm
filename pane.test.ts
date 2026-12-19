@@ -4,7 +4,7 @@ import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from "@earendil-wor
 import { boardRows, mentionGraph, openSwarmPane, openTriagePane, rosterOrder, searchPosts, triageOrder, unreadIndex, usageLine, type PaneView, type TriageSource, type TriageView } from "./pane.ts";
 import { formatClock } from "./swarm-utils.ts";
 
-const PAGE_DOWN = "\u001b[6~", PAGE_UP = "\u001b[5~", UP = "\u001b[A", DOWN = "\u001b[B", RIGHT = "\u001b[C", LEFT = "\u001b[D", ESC = "\u001b", TAB = "\t", ENTER = "\r";
+const BACKSPACE = "\x7f", PAGE_DOWN = "\u001b[6~", PAGE_UP = "\u001b[5~", UP = "\u001b[A", DOWN = "\u001b[B", RIGHT = "\u001b[C", LEFT = "\u001b[D", ESC = "\u001b", TAB = "\t", ENTER = "\r";
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 const at = (minute: number, second = 0) => new Date(2026, 0, 10, 9, minute, second).toISOString();
 const SGR = /\u001b\[[0-9;:]*m/g;
@@ -63,7 +63,7 @@ test("rosterOrder: coordinator then Active, Standing by, Retired, each in order,
 
 function harness(initial: PaneView, extra: Record<string, unknown> = {}, theme: { fg: (color: string, text: string) => string } = { fg: (_color, text) => text }) {
   let view = initial;
-  const calls = { decided: [] as unknown[], stopped: [] as string[], notices: [] as string[], transcripts: [] as string[], closed: false };
+  const calls = { decided: [] as unknown[], stopped: [] as string[], notices: [] as string[], transcripts: [] as string[], actions: [] as string[], closed: false };
   let changed: (() => void) | undefined, unsubscribed = false;
   // The open transcript watches, by worker: what each was last shown through, and a stop that takes it out.
   const watches = new Map<string, (update: { lines: string[] } | { error: unknown }) => void>();
@@ -78,6 +78,9 @@ function harness(initial: PaneView, extra: Record<string, unknown> = {}, theme: 
     },
     decide: async (taskId: number, allow: boolean) => { calls.decided.push([taskId, allow]); return "delivered"; },
     stop: async (id: string) => { calls.stopped.push(id); },
+    post: async (text: string) => { calls.actions.push(`post:${text}`); return "#4"; },
+    nudge: async (key: string) => { calls.actions.push(`nudge:${key}`); return "#4"; },
+    compact: async (key: string) => { calls.actions.push(`compact:${key}`); return "started"; },
     ...extra,
   };
   const run = async (body: (pane: any, tui: { terminal: { rows: number } }) => Promise<void>) => {
@@ -675,4 +678,43 @@ test("triage with no open stall says so, and a non-interactive session is told t
   const notes: string[] = [];
   await openTriagePane({ mode: "print", ui: { notify: (text: string) => notes.push(text) } } as any, {} as TriageSource);
   assert.deepEqual(notes, ["The stall triage requires interactive mode; use /swarm status."]);
+});
+
+test("n nudges and c compacts the selected member, @ posts as user with the member prefilled, and the footer hints them", async () => {
+  const view = { ...board(), monitor: { lastCheck: new Date().toISOString(), asleep: false } };
+  const h = harness(view);
+  await h.run(async (pane) => {
+    let screen = plain(pane.render(120));
+    assert.match(screen, /◇ monitor · last check just now · rule-based · 0 model calls/);
+    assert.match(hintOf(pane.render(120)), /@ post · n nudge · c compact · escape\/ctrl\+c close/);
+    assert.match(screen, /Post 3\/3/);
+    // The coordinator is selected first.
+    pane.handleInput("n"); pane.handleInput("c");
+    pane.handleInput(TAB); pane.handleInput(TAB); pane.handleInput(RIGHT);
+    pane.handleInput("n"); pane.handleInput("c");
+    await tick();
+    assert.deepEqual(h.calls.actions, ["nudge:coordinator", "compact:coordinator", "nudge:w1", "compact:w1"]);
+    assert.match(hintOf(pane.render(120)), /n nudge · c compact · x stop/);
+    pane.handleInput("@");
+    assert.match(hintOf(pane.render(120)), /post as user: @Scout▏ · enter posts · escape\/ctrl\+c cancels/);
+    for (const key of [..."rebase on main", "\u0007"]) pane.handleInput(key);
+    // While writing, keys are text: x, n and c do nothing else.
+    pane.handleInput("x"); pane.handleInput(BACKSPACE);
+    pane.handleInput(ENTER);
+    await tick();
+    assert.equal(h.calls.actions.at(-1), "post:@Scout rebase on main");
+    assert.doesNotMatch(plain(pane.render(120)), /Stop worker/);
+    pane.handleInput("@"); pane.handleInput("q"); pane.handleInput(ESC);
+    assert.equal(h.calls.closed, false, "escape cancels the post, not the pane");
+    assert.equal(h.calls.actions.length, 5);
+    // A stopped worker takes no nudge or compaction.
+    h.set({ ...view, workers: [worker("w1", "Scout", { status: "stopped", active: false }), view.workers[1]!] });
+    await tick();
+    pane.handleInput("r"); pane.handleInput(RIGHT); pane.handleInput(RIGHT);
+    assert.match(plain(pane.render(120)), /▸Scout/);
+    pane.handleInput("n"); pane.handleInput("c");
+    await tick();
+    assert.equal(h.calls.actions.length, 5);
+    assert.doesNotMatch(hintOf(pane.render(120)), /n nudge/);
+  });
 });

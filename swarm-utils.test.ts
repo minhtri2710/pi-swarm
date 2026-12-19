@@ -336,8 +336,9 @@ test("the widget shows each worker's context and cost, and the whole swarm's spe
   assert.equal(widgetLines({ workers, messages: [] }).length, 3, "no usage loaded yet: no usage cells and no total");
 });
 
-test("@coordinator and @monitor wake only that author, never a batch worker named after it", () => {
-  for (const name of ["coordinator", "monitor"]) {
+test("@coordinator, @monitor and @user wake only that author, never a batch worker named after it, and no worker may take those names", () => {
+  for (const name of ["coordinator", "monitor", "user", "all"]) assert.throws(() => checkWorkerName(name.toUpperCase()), /reserved/);
+  for (const name of ["coordinator", "monitor", "user"]) {
     assert.ok(!mentions({ mentions: [name] }, `${name}-1`));
     assert.ok(mentions({ mentions: ["all"] }, `${name}-1`));
     assert.ok(mentions({ mentions: [`${name}-1`] }, `${name}-1`));

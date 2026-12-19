@@ -59,8 +59,8 @@ export const displayStatus = (worker: Pick<WorkerSubmission, "status" | "lastErr
 type BoardView = { mentionsOf?: string };
 /** The group of a batch worker `<base>-<k>`: `<base>`, which `@<base>` wakes for every `<base>-k`; undefined for any other name. */
 export const groupOf = (name: string): string | undefined => /^(.+)-\d+$/.exec(name.toLowerCase())?.[1];
-/** The board's own author, its monitor and the broadcast: names no worker may take, and no @group wakes a worker through. */
-const RESERVED = /^(?:coordinator|monitor|all)$/i;
+/** The board's own author, its monitor, the user posting from the pane and the broadcast: names no worker may take, and no @group wakes a worker through. */
+const RESERVED = /^(?:coordinator|monitor|user|all)$/i;
 /**
  * Whether a post wakes `name`: it names the member, the member's @group or @all. A reserved name is no group: a worker
  * `coordinator-1` is not woken by @coordinator, which is the coordinator alone.
@@ -77,7 +77,7 @@ export function mentionsIn(text: string): string[] {
   // Only an @ that starts a word, so `foo@scout.com` names no one.
   return [...new Set((text.match(/(?<!\w)@[a-z0-9_-]+/gi) ?? []).map((value) => value.slice(1).toLowerCase()))];
 }
-/** Throws unless `name` can name a worker: `coordinator` and `all` are the board's own author and broadcast. */
+/** Throws unless `name` can name a worker: `coordinator`, `monitor`, `user` and `all` are the board's own authors and broadcast. */
 export function checkWorkerName(name: string) {
   if (!/^[a-z0-9][a-z0-9_-]{0,47}$/i.test(name)) throw new Error("Worker names must use letters, digits, _ or -");
   if (RESERVED.test(name)) throw new Error(`Worker name ${name} is reserved`);

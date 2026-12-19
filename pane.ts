@@ -9,7 +9,9 @@ type PaneCall = { taskId: number; command: string; reason: string };
 /** `status` is what the worker is doing as the coordinator reads it ("working", "waiting", "paused", "failed", "stopped"); `active`: it can still be stopped; `lastReadSeq`: its board read cursor; `usage`: its spend and context. */
 type PaneWorker = { id: string; name: string; status: string; active: boolean; model: string; branch?: string; lastError?: string; parked: readonly PaneCall[]; joined?: number; lastPostSeq?: number; lastReadSeq?: number; usage?: WorkerUsage };
 type PaneMessage = { seq: number; workerId: string; text: string; mentions: readonly string[]; timestamp?: string };
-export type PaneView = { title?: string; overview?: SwarmOverview; coordinatorModel?: string; coordinatorStatus?: "working" | "waiting"; coordinatorLastReadSeq?: number; workers: PaneWorker[]; messages: PaneMessage[] };
+/** The stall monitor: when its rules last ran, and whether its timer sleeps until the next post. */
+type PaneMonitor = { lastCheck?: string; asleep: boolean };
+export type PaneView = { title?: string; overview?: SwarmOverview; coordinatorModel?: string; coordinatorStatus?: "working" | "waiting"; coordinatorLastReadSeq?: number; monitor?: PaneMonitor; workers: PaneWorker[]; messages: PaneMessage[] };
 export type PaneSource = {
   load(): Promise<PaneView>;
   /** Calls `listener` when workers, the board, their parked calls or their usage change; returns the unsubscribe. */
@@ -22,6 +24,12 @@ export type PaneSource = {
   /** Absent without pi-guards: the pane then only shows parked calls. */
   decide?(taskId: number, allow: boolean): Promise<string>;
   stop(workerId: string): Promise<void>;
+  /** Posts `text` on the board as `user`; resolves to its number. */
+  post(text: string): Promise<string>;
+  /** Posts a reminder naming the member (a worker id, or `coordinator`) as `user`. */
+  nudge(key: string): Promise<string>;
+  /** Starts a compaction of the member's context. */
+  compact(key: string): Promise<string>;
 };
 
 /** The board rows `worker` wrote or was named in; every row without one. */
@@ -169,6 +177,8 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
     let postsRoom = 1, messageRoom = 1, commandRoom = 1, cardsPerRow = 1;
     // The search query, whether keys go to it, and whether the mention graph replaces the body below the header.
     let query = "", typing = false, graphOn = false;
+    // The post being written after @, posted as `user` on enter; undefined while none is.
+    let draft: string | undefined;
     // The roster's own search, whether keys go to it, and whether the Retired group shows its cards.
     let memberQuery = "", memberTyping = false, showRetired = false;
     // Replay of the mention graph: how many of the first posts it is drawn from (undefined: live, every post), and the play timer.
@@ -332,6 +342,8 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         return Array.from({ length: Math.ceil(inGroup.length / cardsPerRow) }, (_, row) => ({ heading: row ? undefined : heading, cards: inGroup.slice(row * cardsPerRow, (row + 1) * cardsPerRow) }));
       });
     };
+    /** The stall monitor's line under the roster title: when it last checked; it runs rules, never a model. */
+    const monitorRow = () => view.monitor ? [fg("dim", `  ◇ monitor · ${view.monitor.lastCheck ? `last check ${formatRelativeAge(view.monitor.lastCheck)}` : "no check yet"}${view.monitor.asleep ? " · asleep until a post" : ""} · rule-based · 0 model calls`)] : [];
     const rowHeight = (row: { heading?: string; cards: readonly Member[] }) => (row.heading ? 1 : 0) + (row.cards.length ? cardLines() : 0);
     /** Lines the tallest run of `count` roster rows takes. */
     const rosterHeight = (count: number, inner: number) => {
@@ -348,7 +360,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
       const waiting = all.filter((member) => member.state === "waiting").length;
       const models = [...new Set(all.flatMap((member) => member.model ? [flat(member.model)] : []))];
       const spent = view.workers.some((worker) => worker.usage) ? ` · ${usageText(sumUsage(view.workers.map((worker) => worker.usage)))}` : "";
-      const out = [section(`Roster · ${all.length} members, ${waiting} waiting${spent}${models.length ? ` · ${models.join(", ")}` : ""}${memberQuery ? ` · matching "${flat(memberQuery)}"` : ""}`, focus === "roster")];
+      const out = [section(`Roster · ${all.length} members, ${waiting} waiting${spent}${models.length ? ` · ${models.join(", ")}` : ""}${memberQuery ? ` · matching "${flat(memberQuery)}"` : ""}`, focus === "roster"), ...monitorRow()];
       if (!rows.length) out.push(fg("dim", "  No members match."));
       for (const row of rows.slice(rosterScroll, rosterScroll + visible)) {
         if (row.heading) out.push(fg("muted", `  ${row.heading}`));
@@ -447,10 +459,11 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         const text = [fg("accent", heading), waiting ? fg("warning", `${waiting} awaiting approval`) : fg("dim", `coordinator ${all[0]!.state}${view.coordinatorModel ? ` · ${flat(view.coordinatorModel)}` : ""}`), "", ""];
         const top = [border(`╭${"─".repeat(inner + 2)}╮`), ...bee.map((line, index) => row(`${line}  ${text[index] ?? ""}`)), rule()];
 
-        const keyHints = ["tab switch pane", focus === "roster" ? "enter filter posts" : hidden ? "enter show message" : "enter hide message", "space expand", "p filter", "/ search", "f follow", "z zoom", groups().some((entry) => entry.group === "retired") ? `r ${showRetired ? "hide" : "show"} retired` : "", transcriptOn ? "t message" : "t transcript", graphOn ? "←/→ replay · space play · l live · g board" : "g graph", next && source.decide ? "a/d allow/deny" : "", current.worker?.active ? "x stop" : "", `${keys(keybindings, "tui.select.cancel")} ${zoom ? "back" : "close"}`].filter(Boolean).join(" · ");
+        const keyHints = ["tab switch pane", focus === "roster" ? "enter filter posts" : hidden ? "enter show message" : "enter hide message", "space expand", "p filter", "/ search", "f follow", "z zoom", groups().some((entry) => entry.group === "retired") ? `r ${showRetired ? "hide" : "show"} retired` : "", transcriptOn ? "t message" : "t transcript", graphOn ? "←/→ replay · space play · l live · g board" : "g graph", next && source.decide ? "a/d allow/deny" : "", "@ post", current.worker?.active || current.coordinator ? "n nudge · c compact" : "", current.worker?.active ? "x stop" : "", `${keys(keybindings, "tui.select.cancel")} ${zoom ? "back" : "close"}`].filter(Boolean).join(" · ");
         let hint = fg("dim", keyHints);
         if (asking) hint = fg("warning", `Allow swarm:${next.taskId}? The whole command is above: ${keys(keybindings, "tui.select.pageDown")} to its end, then y allows · any other key goes back`);
         else if (confirming && confirming === current.key) hint = fg("warning", `Stop worker ${flat(current.name)}? y/n`);
+        else if (draft !== undefined) hint = fg("accent", `post as user: ${flat(draft)}▏ · enter posts · ${keys(keybindings, "tui.select.cancel")} cancels`);
         else if (typing) hint = fg("accent", `/${flat(query)}▏ · enter keeps · ${keys(keybindings, "tui.select.cancel")} clears`);
         else if (memberTyping) hint = fg("accent", `members /${flat(memberQuery)}▏ by name or model · enter keeps · ${keys(keybindings, "tui.select.cancel")} clears`);
         const bottom = [rule()];
@@ -464,7 +477,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         if (asking) middle = commandBlock(room, inner, target);
         else if (graphOn) middle = messageBlock(room, inner);
         else if (zoom) {
-          const fits = (count: number) => count <= rosterRows(inner).length && 1 + rosterHeight(count, inner) <= room;
+          const fits = (count: number) => count <= rosterRows(inner).length && 1 + monitorRow().length + rosterHeight(count, inner) <= room;
           let count = 1;
           while (fits(count + 1)) count++;
           middle = focus === "roster" ? pad(rosterBlock(count, inner), room)
@@ -473,7 +486,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
           // The overview and the roster take what the posts and the message can spare; the overview goes whole before the last card row.
           const budget = room - FLEX_MIN;
           let groups = view.overview?.groups.length ?? 0, cards = Math.min(rosterRows(inner).length, 3), overviewOn = !!view.overview;
-          const used = () => (overviewOn ? overviewSize(groups) + 1 : 0) + 1 + rosterHeight(cards, inner) + 1;
+          const used = () => (overviewOn ? overviewSize(groups) + 1 : 0) + 1 + monitorRow().length + rosterHeight(cards, inner) + 1;
           while (used() > budget) { if (groups > 2) groups--; else if (cards > 1) cards--; else if (groups > 0) groups--; else if (overviewOn) overviewOn = false; else break; }
           const upper = [...(overviewOn ? [...overviewBlock(groups, inner), DIVIDER] : []), ...rosterBlock(cards, inner), DIVIDER];
           const rest = Math.max(4, room - upper.length);
@@ -493,6 +506,21 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
           else {
             approving = undefined; approvingKey = undefined; commandScroll = 0;
             if (yes) act(`Allowed swarm:${taskId}`, () => source.decide!(taskId, true));
+          }
+          tui.requestRender();
+          return;
+        }
+        if (draft !== undefined) {
+          if (keybindings.matches(data, "tui.select.cancel")) draft = undefined;
+          else if (matchesKey(data, "enter")) {
+            const text = draft.trim();
+            draft = undefined;
+            if (text) act("Posted", () => source.post(text));
+          } else if (matchesKey(data, "backspace")) draft = draft.slice(0, -1);
+          else {
+            const text = decodePrintableKey(data) ?? data;
+            if (/[\u0000-\u001f\u007f-\u009f]/.test(text)) return;
+            draft += text;
           }
           tui.requestRender();
           return;
@@ -580,6 +608,9 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
           if (matchesKey(data, "a")) { approving = taskId; approvingKey = target.id; seenEnd = false; commandScroll = 0; }
           else act(`Denied swarm:${taskId}`, () => source.decide!(taskId, false));
         } else if (matchesKey(data, "x") && current.worker?.active) confirming = current.key;
+        else if (matchesKey(data, "@") || data === "@") draft = current.coordinator ? "@coordinator " : `@${current.name} `;
+        else if (matchesKey(data, "n") && (current.worker?.active || current.coordinator)) act(`Nudged ${flat(current.name)}`, () => source.nudge(current.key));
+        else if (matchesKey(data, "c") && (current.worker?.active || current.coordinator)) act(`Compacting ${flat(current.name)}`, () => source.compact(current.key));
         else return;
         tui.requestRender();
       },
@@ -594,14 +625,10 @@ export type TriageMember = { key: string; name: string; status: string; active: 
 /** `stall`: the open stall, the member it is about and since when; `members`: the coordinator, then each live worker. */
 export type TriageView = { stall?: { subject: string; text: string; since: string }; members: TriageMember[] };
 /** What the triage reads and does; each action resolves to a short result for its note. */
-export type TriageSource = Pick<PaneSource, "subscribe" | "watchTranscript" | "stop"> & {
+export type TriageSource = Pick<PaneSource, "subscribe" | "watchTranscript" | "stop" | "nudge" | "compact"> & {
   load(): Promise<TriageView>;
   /** Hands the member its unread posts that name it, as one input. */
   deliver(key: string): Promise<string>;
-  /** Posts a `[stall]` reminder naming the member, as `monitor`. */
-  nudge(key: string): Promise<string>;
-  /** Starts a compaction of the member's context. */
-  compact(key: string): Promise<string>;
 };
 /** The members in triage order: the stall's subject, then those with a rule that holds, then the rest, each in view order. */
 export function triageOrder<T extends Pick<TriageMember, "name" | "rules">>(members: readonly T[], subject?: string): T[] {

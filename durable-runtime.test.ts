@@ -1510,7 +1510,7 @@ test("a worker whose run fails on its model with a transient error goes on in th
 });
 
 test("a worker repeating a failing tool call is reported as looping, opens the stall, and the triage lists it and nudges it", async () => {
-  const { default: swarm, Swarm, refFor, stallTick, triageSource } = await import("./index.ts");
+  const { default: swarm, Swarm, refFor, stallTick, triageSource, paneSource } = await import("./index.ts");
   const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel();
@@ -1539,10 +1539,17 @@ test("a worker repeating a failing tool call is reported as looping, opens the s
     const triage = triageSource(runtime, ctx as any), view = await triage.load();
     const scout = view.members.find((member) => member.name === "Scout")!;
     assert.deepEqual([view.stall?.subject, scout.rules, view.members[0]!.name], ["Scout", ["looping: swarm failed 3× in a row"], "coordinator"]);
-    faux.setResponses([fauxAssistantMessage("ok")]);
+    faux.setResponses([fauxAssistantMessage("ok"), fauxAssistantMessage("ok")]);
     assert.match(await triage.nudge("w1"), /^#\d+$/);
     const nudge = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.messages.at(-1)!;
-    assert.deepEqual([nudge.workerId, nudge.mentions], ["monitor", ["scout"]]);
+    assert.deepEqual([nudge.workerId, nudge.mentions], ["user", ["scout"]]);
     await assert.rejects(triage.compact("gone"), /no longer active/);
+    // A user post from the pane is a board post: the coordinator is woken when it is named, the worker gets it as a steer.
+    const before = sent.length;
+    await paneSource(runtime, ctx as any).post("@coordinator @scout look at #1");
+    await ref.flushing;
+    assert.match(sent.slice(before).join("\n"), /Swarm board #\d+ from user:\n@coordinator @scout look at #1/);
+    for (let i = 0; i < 100 && !JSON.stringify((await worker.context(BACKGROUND_CONTEXT)).messages).includes("look at #1"); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.match(JSON.stringify((await worker.context(BACKGROUND_CONTEXT)).messages), /\[swarm peer #\d+ from user\]\\n  @coordinator @scout look at #1/);
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });

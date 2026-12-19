@@ -69,11 +69,11 @@ const TOOL_EXPOSURE = { exposure: "deferred" as const, namespace: { name: "swarm
 const readSchema = Type.Object({ action: Type.Union([Type.Literal("status"), Type.Literal("models"), Type.Literal("transcript")]), name: Type.Optional(Type.String({ minLength: 1, maxLength: 48, description: "transcript: the worker" })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: "transcript: entries per page, default 40" })), beforeEntryId: Type.Optional(Type.Integer({ minimum: 1, description: "transcript: entries older than this one" })), entryId: Type.Optional(Type.Integer({ minimum: 1, description: "transcript: only this entry, in full: a [system] entry's whole prompt and tool descriptions" })) });
 const managerSchema = Type.Object({ mentionsOnly, action: Type.Union([Type.Literal("add"), Type.Literal("model"), Type.Literal("stop"), Type.Literal("post"), Type.Literal("read"), Type.Literal("wait"), Type.Literal("wake"), Type.Literal("title"), Type.Literal("overview")]), name: Type.Optional(Type.String({ minLength: 1, maxLength: 48 })), brief: Type.Optional(Type.String({ maxLength: MAX_BRIEF })), model: Type.Optional(Type.String()), level: Type.Optional(Type.Union(TASK_LEVELS.map((level) => Type.Literal(level)), { description: "add, model: the least busy available model of this configured difficulty level, used when model is not given; unset or none available: the session's model" })), thinking: Type.Optional(Type.Union(MODEL_THINKING_LEVELS.map((level) => Type.Literal(level)))), text: Type.Optional(Type.String({ maxLength: 8000 })), since: Type.Optional(Type.Integer({ minimum: 0, description: "read: only posts after this number; without it, the posts you have not read, and 0 is the whole board. wait: start after this number" })), timeoutMs: Type.Optional(Type.Integer({ minimum: 100, description: "wait: at most 120000; a longer wait ends then" })), worktree: Type.Optional(Type.Boolean({ description: "add: run the worker in its own git worktree on branch swarm/<name>-<id>; it commits there and the coordinator merges." })), n: Type.Optional(Type.Integer({ minimum: 1, maximum: 16, description: "add: start n workers named <name>-1..n with the same brief" })), tasks: Type.Optional(Type.Array(Type.String({ maxLength: MAX_BRIEF }), { minItems: 1, maxItems: 16, description: "add: one worker per brief, named <name>-1..k; brief is then unused" })), tools: Type.Optional(Type.Array(Type.String({ description: WORKER_TOOLS_DESCRIPTION }), { description: "add: the tools each new worker has, besides the swarm board and code mode; omitted: every tool the swarm offers workers" })), fork: Type.Optional(Type.String({ description: "add: start from a copy of a worker's conversation (its name), or of the coordinator's recent session (coordinator)" })), wake: Type.Optional(Type.Union([Type.Literal("mentions"), Type.Literal("all")], { description: "wake: mentions wakes the coordinator only for @coordinator and @all; all, for every worker post" })), title: Type.Optional(Type.String({ maxLength: 120, description: "title: the swarm's title" })), goal: Type.Optional(Type.String({ maxLength: 500, description: "overview: the swarm's goal" })), subtitle: Type.Optional(Type.String({ maxLength: 200, description: "overview: one line under the goal" })), groups: Type.Optional(Type.Array(Type.Object({ id: Type.String({ minLength: 1, maxLength: 48 }), title: Type.String({ minLength: 1, maxLength: 120 }), done: Type.Integer({ minimum: 0 }), total: Type.Integer({ minimum: 0 }), assignees: Type.Optional(Type.Array(Type.String({ maxLength: 48 }), { maxItems: 16 })) }), { maxItems: 12, description: "overview: task groups with done of total tasks and the workers on them; replaces the previous overview" })), cleanup: Type.Optional(Type.Boolean({ description: "stop: also remove the worker's worktree and branch, when it has no uncommitted files (and the branch is merged) or force is set" })), force: Type.Optional(Type.Boolean({ description: "stop with cleanup: remove even with uncommitted files or an unmerged branch" })) });
 /**
- * `openStall`: the stall the last check found, and since when it names that member; `redrawStatus`: redraws the status bar and widget.
+ * `openStall`: the stall the last check found, and since when it names that member; `lastCheck`: when the stall rules last ran; `redrawStatus`: redraws the status bar and widget.
  * `usage`: each worker's spend and context by id, as the widget last loaded it; `waits`: the coordinator's open board waits; `seen`: posts a read, wait or follow-up showed the coordinator in this
  * process, known before `noteRead` commits them as `coordinatorSeen`; `busy`: between its run's start and Pi settling; `flushing`: the follow-up hand-over running now.
  */
-export type RuntimeRef = { value?: DurableRuntime; modelRegistry?: ExtensionContext["modelRegistry"]; notifyCoordinator?: (messages: BoardMessage[]) => void; flushUsage?: () => Promise<void>; board?: Extension; waits?: Set<{ cursor: number; unseen: boolean; mentionsOnly: boolean; take: (rows: BoardMessage[]) => void }>; seen?: Set<number>; usage?: Readonly<Record<string, WorkerUsage>>; usageLoad?: "loading" | "again"; busy?: boolean; flushing?: Promise<void>; monitor?: ReturnType<typeof setInterval>; stall?: StallHistory; openStall?: TriageView["stall"]; redrawStatus?: () => void; tracked?: Tracked; state?: Readonly<SwarmState>; dismissedSeq?: number; widget?: { sync(): void } };
+export type RuntimeRef = { value?: DurableRuntime; modelRegistry?: ExtensionContext["modelRegistry"]; notifyCoordinator?: (messages: BoardMessage[]) => void; flushUsage?: () => Promise<void>; board?: Extension; waits?: Set<{ cursor: number; unseen: boolean; mentionsOnly: boolean; take: (rows: BoardMessage[]) => void }>; seen?: Set<number>; usage?: Readonly<Record<string, WorkerUsage>>; usageLoad?: "loading" | "again"; busy?: boolean; flushing?: Promise<void>; monitor?: ReturnType<typeof setInterval>; stall?: StallHistory; openStall?: TriageView["stall"]; lastCheck?: string; redrawStatus?: () => void; tracked?: Tracked; state?: Readonly<SwarmState>; dismissedSeq?: number; widget?: { sync(): void } };
 /**
  * One per session, process-wide: a runtime kept across /reload keeps the board the first instance installed, whose posts
  * must reach whichever instance is live now. Per session, as sessions sharing a process each have their own runtime, and a
@@ -136,13 +136,17 @@ export async function stallTick(ref: RuntimeRef) {
   const step = stallStep(ref.stall ?? { tick: 0, posted: {}, unchanged: 0, sequence }, verdict, sequence, state.workers.some((worker) => worker.status === "working" && !waiting.has(worker.name.toLowerCase())));
   ref.stall = step.history;
   if (step.dormant) { if (ref.monitor) clearInterval(ref.monitor); ref.monitor = undefined; return; }
-  if (step.post) await monitorPost(ref, runtime, step.post.target, step.post.text);
+  if (step.post) await boardPost(ref, runtime, "monitor", step.post.text);
 }
-/** Posts `text` as `monitor` for `target`: the coordinator through its wake filter, a worker as a steer. */
-async function monitorPost(ref: RuntimeRef, runtime: DurableRuntime, target: string, text: string) {
-  const { message, woken, workers } = await appendMessage(runtime, "monitor", text);
-  if (target === "coordinator") toCoordinator(ref, message);
-  else await deliver(runtime, recipientsOf(workers, message), message, woken, "monitor");
+/**
+ * Posts `text` as `author`, the monitor or the user (no worker), and the workers it names get it as a steer. The
+ * coordinator hears a user post through its wake filter, as a peer's; a monitor note only when it names @coordinator,
+ * so a reminder meant for one worker never wakes it.
+ */
+async function boardPost(ref: RuntimeRef, runtime: DurableRuntime, author: "monitor" | "user", text: string) {
+  const { message, woken, workers } = await appendMessage(runtime, author, text);
+  if (author === "user" || message.mentions.includes("coordinator")) toCoordinator(ref, message);
+  await deliver(runtime, recipientsOf(workers, message), message, woken, author);
   return message;
 }
 /** Keeps the open stall for the status bar, widget and triage, with when it began to name its member, and redraws them. */
@@ -167,6 +171,7 @@ async function loopsOf(runtime: DurableRuntime, workers: readonly WorkerRecord[]
 async function stallInput(ref: RuntimeRef, runtime: DurableRuntime) {
   const state = await snapshot(runtime), parked = await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT), loops = await loopsOf(runtime, state.workers);
   const sequence = Math.max(0, ...state.messages.filter((message) => message.workerId !== "monitor").map((message) => message.seq));
+  ref.lastCheck = new Date().toISOString();
   const waiting = new Set((parked?.waiters ?? []).filter((waiter) => !waiter.returned && waiter.name).map((waiter) => waiter.name!.toLowerCase()));
   const workers = state.workers.map((worker) => loops.has(worker.id) ? { ...worker, loop: loops.get(worker.id) } : worker);
   return { state, input: { workers, messages: state.messages, sequence, coordinatorLastReadSeq: state.coordinatorLastReadSeq, coordinatorSeen: [...state.coordinatorSeen, ...ref.seen ?? []], coordinatorBusy: ref.busy === true, waiting } };
@@ -764,6 +769,12 @@ const transcriptEntries = (items: readonly EntryRecord[]) => [...items].reverse(
 const transcriptLine = (entry: { id: number; kind: string; text: string }) => `#${entry.id} [${entry.kind}] ${entry.text}`;
 /** The newest entries the pane's transcript starts with. */
 const TRANSCRIPT_ENTRIES = 40;
+/** The worker of id `key` that has not been stopped; throws for any other. */
+async function activeWorker(runtime: DurableRuntime, key: string) {
+  const worker = (await snapshot(runtime)).workers.find((item) => item.id === key && item.status !== "stopped");
+  if (!worker) throw new Error("The worker is no longer active");
+  return worker;
+}
 export function paneSource(runtime: DurableRuntime, ctx: ExtensionContext): PaneSource {
   const host = guards(), ref = refFor(ctx);
   return {
@@ -775,6 +786,7 @@ export function paneSource(runtime: DurableRuntime, ctx: ExtensionContext): Pane
         coordinatorModel: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
         coordinatorStatus: ref.busy ? "working" : "waiting",
         coordinatorLastReadSeq: state.coordinatorLastReadSeq,
+      monitor: { ...(ref.lastCheck ? { lastCheck: ref.lastCheck } : {}), asleep: !ref.monitor },
         workers: state.workers.map((worker) => ({ id: worker.id, name: worker.name, status: displayStatus(worker), active: isStoppable(worker.status), model: `${worker.model}/${worker.thinking}`, branch: worker.branch, lastError: worker.lastError, joined: worker.joined, lastPostSeq: worker.lastPostSeq, lastReadSeq: worker.lastReadSeq ?? worker.joined ?? 0, parked: parkedOf(worker), usage: usage[worker.id] })),
         messages: state.messages.slice(-200).map((message) => ({ seq: message.seq, workerId: message.workerId, text: message.text, mentions: message.mentions, timestamp: message.timestamp })),
       };
@@ -815,6 +827,24 @@ export function paneSource(runtime: DurableRuntime, ctx: ExtensionContext): Pane
       const worker = (await snapshot(runtime)).workers.find((item) => item.id === workerId);
       if (worker && isStoppable(worker.status)) await stopWorker(runtime, worker);
     },
+    async post(text: string) {
+      ensureMonitor(ref);
+      return `#${(await boardPost(ref, runtime, "user", text)).seq}`;
+    },
+    // A reminder from the user naming the member alone, so it reaches only that member.
+    async nudge(key: string) {
+      const name = key === "coordinator" ? "coordinator" : (await activeWorker(runtime, key)).name;
+      ensureMonitor(ref);
+      const message = await boardPost(ref, runtime, "user", name === "coordinator" ? "@coordinator [nudge] read the board and steer the stalled members." : `@${name} [nudge] post your status or blocker for the coordinator, then carry on.`);
+      return `#${message.seq}`;
+    },
+    async compact(key: string) {
+      if (key === "coordinator") { ctx.compact(); return "started"; }
+      const worker = await activeWorker(runtime, key), conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
+      if (!conversation) throw new Error(`Worker ${worker.name} conversation is missing`);
+      await conversation.compact(undefined, BACKGROUND_CONTEXT);
+      return "started";
+    },
   };
 }
 /** The stall triage, as `/swarm triage` and alt+t open it. */
@@ -825,15 +855,12 @@ const openTriage = (ctx: ExtensionContext, runtime: DurableRuntime) => openTriag
  */
 export function triageSource(runtime: DurableRuntime, ctx: ExtensionContext): TriageSource {
   const ref = refFor(ctx), board = paneSource(runtime, ctx);
-  const workerOf = async (key: string) => {
-    const worker = (await snapshot(runtime)).workers.find((item) => item.id === key && item.status !== "stopped");
-    if (!worker) throw new Error("The worker is no longer active");
-    return worker;
-  };
   return {
     subscribe: board.subscribe,
     watchTranscript: board.watchTranscript,
     stop: board.stop,
+    nudge: board.nudge,
+    compact: board.compact,
     async load(): Promise<TriageView> {
       const { state, input } = await stallInput(ref, runtime);
       // A look refreshes the open stall but is no monitor check: posting, repeats and escalation stay the monitor's.
@@ -861,7 +888,7 @@ export function triageSource(runtime: DurableRuntime, ctx: ExtensionContext): Tr
         await noteRead(runtime, rows);
         return `${rows.length} posts`;
       }
-      const worker = await workerOf(key), rows = selectMessages(state.messages, worker.lastReadSeq ?? worker.joined ?? 0, worker.name, { mentionsOf: worker.name });
+      const worker = await activeWorker(runtime, key), rows = selectMessages(state.messages, worker.lastReadSeq ?? worker.joined ?? 0, worker.name, { mentionsOf: worker.name });
       if (!rows.length) return "nothing unread";
       const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
       if (!conversation) throw new Error(`Worker ${worker.name} conversation is missing`);
@@ -869,19 +896,6 @@ export function triageSource(runtime: DurableRuntime, ctx: ExtensionContext): Tr
       const newest = rows.at(-1)!.seq;
       await runtime.harness.commit(async (tx) => { const current = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id); if (current) current.lastReadSeq = Math.max(current.lastReadSeq ?? 0, newest); }, BACKGROUND_CONTEXT);
       return `${rows.length} posts`;
-    },
-    async nudge(key) {
-      const name = key === "coordinator" ? "coordinator" : (await workerOf(key)).name;
-      ensureMonitor(ref);
-      const message = await monitorPost(ref, runtime, name, key === "coordinator" ? "@coordinator [stall] nudge from the user: read the board and steer the stalled members." : `@${name} [stall] nudge from the user: post your status or blocker for the coordinator, then carry on.`);
-      return `#${message.seq}`;
-    },
-    async compact(key) {
-      if (key === "coordinator") { ctx.compact(); return "started"; }
-      const worker = await workerOf(key), conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
-      if (!conversation) throw new Error(`Worker ${worker.name} conversation is missing`);
-      await conversation.compact(undefined, BACKGROUND_CONTEXT);
-      return "started";
     },
   };
 }
