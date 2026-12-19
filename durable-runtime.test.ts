@@ -1553,3 +1553,55 @@ test("a worker repeating a failing tool call is reported as looping, opens the s
     assert.match(JSON.stringify((await worker.context(BACKGROUND_CONTEXT)).messages), /\[swarm peer #\d+ from user\]\\n  @coordinator @scout look at #1/);
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });
+
+test("a plan is shown as a card the user starts, edits a brief of, or cancels; without a UI or with a bad member nothing is asked or started", async () => {
+  const { default: swarm, Swarm } = await import("./index.ts");
+  const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = { ...faux.getModel(), cost: { input: 3, output: 15, cacheRead: 0, cacheWrite: 0 } }, spec = `${model.provider}/${model.id}`;
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const asked: string[] = [], answers: (string | undefined)[] = [];
+  const ui = { setStatus: () => {}, setWidget: () => {}, notify: () => {}, select: async (title: string) => { asked.push(title); return answers.shift(); }, editor: async (title: string, prefill: string) => { asked.push(`${title}: ${prefill}`); return answers.shift(); } };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: true, ui, modelRegistry: registry };
+  faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("ok")));
+  const members = [{ name: "api", brief: "PROBLEM: the api", model: spec, estimatedTokens: { input: 1_000_000, output: 100_000 } }, { name: "verifier", brief: "check", model: spec, tools: ["read"] }];
+  const plan = (over: object = {}) => tools.swarm.execute("id", { action: "plan", goal: "Ship it", members, ...over }, undefined, undefined, ctx);
+  const workers = async () => (await getDurableRuntime(ctx, "pi-swarm").then((runtime) => runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT)))?.workers ?? [];
+  try {
+    await assert.rejects(tools.swarm.execute("id", { action: "plan", goal: "Ship it", members }, undefined, undefined, { ...ctx, hasUI: false }), /no UI; nothing was started/);
+    await assert.rejects(plan({ members: [...members, { name: "API", brief: "again" }] }), /named twice/);
+    await assert.rejects(plan({ members: [{ name: "user", brief: "b" }] }), /reserved/);
+    assert.deepEqual(asked, [], "nothing is asked for a plan that cannot start");
+    // Cancel: the card shows the goal, the estimate and each member, and nothing starts.
+    answers.push("Cancel");
+    const cancelled = await plan();
+    assert.match(cancelled.content[0].text, /cancelled the swarm plan; no worker was started/);
+    assert.match(asked[0]!, /^Swarm plan\n\nGoal: Ship it\n.*Workspace: the repository · Merge: none · Estimate: \$4\.50 for 1 of 2 members \(no price for the rest\)/);
+    assert.match(asked[0]!, new RegExp(`api · ${spec}/off · repository · ~\\$4\\.50\\n  PROBLEM: the api\\nverifier · ${spec}/off · repository · tools: read\\n  check`));
+    assert.deepEqual(await workers(), []);
+    // Edit a brief, then start: the edited brief is the one the worker gets, and the result is one line plus the started workers.
+    asked.length = 0;
+    answers.push("Edit a brief", "verifier", "check the api tests", "Start");
+    const started = await plan();
+    assert.deepEqual(asked.slice(1, 3), ["Edit the brief of", "Brief for verifier: check"]);
+    assert.match(asked[3]!, /verifier · .*\n  check the api tests/);
+    const lines = started.content[0].text.split("\n");
+    assert.equal(lines[0], "Swarm plan started: api, verifier · est. $4.50");
+    assert.equal(lines.length, 3);
+    assert.deepEqual((await workers()).map((worker) => [worker.name, worker.brief]), [["api", "PROBLEM: the api"], ["verifier", "check the api tests"]]);
+    // Starting again finds the names taken, before asking.
+    asked.length = 0;
+    await assert.rejects(plan(), /already exists/);
+    assert.deepEqual(asked, []);
+    // A plan starts all or none: when its second member fails to start, the first is stopped again.
+    const runtime = await getDurableRuntime(ctx, "pi-swarm"), create = runtime.harness.createConversation.bind(runtime.harness);
+    let calls = 0;
+    runtime.harness.createConversation = async (options, context) => { if (++calls === 2) throw new Error("disk full"); return create(options, context); };
+    answers.push("Start");
+    await assert.rejects(plan({ members: [{ name: "one", brief: "b", model: spec }, { name: "two", brief: "b", model: spec }] }), /disk full/);
+    runtime.harness.createConversation = create;
+    assert.deepEqual((await workers()).filter((worker) => worker.name === "one" || worker.name === "two").map((worker) => [worker.name, worker.status]), [["one", "stopped"]]);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});

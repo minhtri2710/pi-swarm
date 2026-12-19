@@ -436,3 +436,27 @@ export function formatClock(iso: string, withSeconds = false): string {
   const two = (value: number) => String(value).padStart(2, "0");
   return `${two(date.getHours())}:${two(date.getMinutes())}${withSeconds ? `:${two(date.getSeconds())}` : ""}`;
 }
+
+/** One member of a swarm plan as the card shows it: what it does, on which model, where, and its estimated cost. */
+export type PlanMember = { name: string; brief: string; model: string; thinking: string; worktree: boolean; tools?: readonly string[]; cost?: number };
+/** The plan card: the goal, coordinator model, workspace, merge and estimated total, then a row per member with its brief. */
+export function planCard(plan: { goal: string; coordinator?: string; members: readonly PlanMember[] }): string[] {
+  const priced = plan.members.filter((member) => member.cost !== undefined);
+  const total = priced.reduce((sum, member) => sum + member.cost!, 0);
+  const estimate = priced.length ? `${formatCost(total)}${priced.length < plan.members.length ? ` for ${priced.length} of ${plan.members.length} members (no price for the rest)` : ""}` : "no model price";
+  const trees = plan.members.filter((member) => member.worktree).length;
+  return [
+    `Goal: ${oneLine(plan.goal, 200)}`,
+    `Coordinator: ${oneLine(plan.coordinator ?? "session model", 80)} · Workspace: ${trees ? `${trees} worktree${trees === 1 ? "" : "s"}, the rest in the repository` : "the repository"} · Merge: ${trees ? "the coordinator merges each branch" : "none"} · Estimate: ${estimate}`,
+    "",
+    ...plan.members.flatMap((member) => [
+      `${oneLine(member.name, 48)} · ${oneLine(member.model, 60)}/${member.thinking} · ${member.worktree ? "worktree" : "repository"}${member.tools ? ` · tools: ${oneLine(member.tools.join(", "), 80)}` : ""}${member.cost === undefined ? "" : ` · ~${formatCost(member.cost)}`}`,
+      `  ${oneLine(member.brief, 300)}`,
+    ]),
+  ];
+}
+/** The one line a started plan leaves: its members and estimate. */
+export const planLine = (members: readonly PlanMember[]) => {
+  const priced = members.filter((member) => member.cost !== undefined), total = priced.reduce((sum, member) => sum + member.cost!, 0);
+  return `Swarm plan started: ${members.map((member) => oneLine(member.name, 48)).join(", ")}${priced.length ? ` · est. ${formatCost(total)}` : ""}`;
+};
