@@ -122,7 +122,7 @@ function flushToCoordinator(ref: RuntimeRef) {
 }
 export const STALL_TICK_MS = 180_000;
 /**
- * One stall check, run by the monitor's timer: when no one works and the board is stuck, posts a `[stall]` note as
+ * One stall check, run by the monitor's timer: when a worker loops, or no one works and the board is stuck, posts a `[stall]` note as
  * `monitor`, to the coordinator or to the member it names. The coordinator is told only through its wake filter, which
  * a `@coordinator` note passes. Judged by the board's last post that is not the monitor's own, so its notes do not
  * count as activity; goes dormant (timer stopped) when `stallStep` says so, until a new post restarts it.
