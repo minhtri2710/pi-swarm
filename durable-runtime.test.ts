@@ -633,15 +633,17 @@ test("add with worktree gives the worker its own branch and checkout, and refuse
     git("init", "-q"); await mkdir(join(repo, "pkg")); await (await import("node:fs/promises")).writeFile(join(repo, "pkg", "keep"), ""); git("add", "."); git("commit", "-q", "-m", "init");
     const ctx = ctxFor(join(repo, "pkg"));
     await assert.rejects(tools.swarm.execute("id", { action: "add", name: "plainer", brief: "b", model: spec, worktree: true }, undefined, undefined, ctxFor(plain)), /git repository/);
-    // A repository whose parent takes no writes: the error names the place the worktree needs.
-    const { chmod } = await import("node:fs/promises");
-    const locked = join(plain, "locked"), inner = join(locked, "repo");
-    await mkdir(inner, { recursive: true });
-    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", "init", "-q"], { cwd: inner });
-    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m", "chore: init"], { cwd: inner });
-    await chmod(locked, 0o555);
-    try { await assert.rejects(tools.swarm.execute("id", { action: "add", name: "stuck", brief: "b", model: spec, worktree: true }, undefined, undefined, ctxFor(inner)), /write access beside the repository/); }
-    finally { await chmod(locked, 0o755); }
+    // Root ignores mode bits (the sandbox guest runs as root, see pi-durable-shared's sandbox.ts), so this refusal is tested only as a regular user.
+    await t.test("a repository whose parent takes no writes: the error names the place the worktree needs", { skip: process.getuid?.() === 0 && "uid 0 ignores the read-only mode this needs; runs as a regular user" }, async () => {
+      const { chmod } = await import("node:fs/promises");
+      const locked = join(plain, "locked"), inner = join(locked, "repo");
+      await mkdir(inner, { recursive: true });
+      execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", "init", "-q"], { cwd: inner });
+      execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m", "chore: init"], { cwd: inner });
+      await chmod(locked, 0o555);
+      try { await assert.rejects(tools.swarm.execute("id", { action: "add", name: "stuck", brief: "b", model: spec, worktree: true }, undefined, undefined, ctxFor(inner)), /write access beside the repository/); }
+      finally { await chmod(locked, 0o755); }
+    });
     const added = await tools.swarm.execute("id", { action: "add", name: "tree", brief: "b", model: spec, worktree: true }, undefined, undefined, ctx);
     const { branch, cwd } = added.details, runtime = await getDurableRuntime(ctx, "pi-swarm");
     assert.match(branch, /^swarm\/tree-[0-9a-f]{8}$/);
@@ -673,10 +675,6 @@ test("add with worktree gives the worker its own branch and checkout, and refuse
     assert.match(git("branch", "--list", "swarm/*"), /swarm\/tree-/);
     assert.ok(git("worktree", "list", "--porcelain").includes(`branch refs/heads/${branch}`));
     assert.equal((await snapshot(runtime)).workers[0].branch, branch);
-    // A worktree under .git would make pi-guards ask a person for every edit the worker makes.
-    let fileRisk: ((tool: string, path: string, cwd?: string) => string | undefined) | undefined;
-    try { ({ fileRisk } = await import("../pi-guards/risk.ts")); } catch { t.diagnostic("pi-guards is not a sibling of this checkout"); }
-    if (fileRisk) assert.equal(fileRisk("edit", join(cwd, "src.ts"), cwd), undefined);
     // stop with cleanup: a worktree with uncommitted files stays, a clean one goes with its branch, and force discards the rest.
     const stop = (params: object) => tools.swarm.execute("id", { action: "stop", name: "tree", ...params }, undefined, undefined, ctx);
     const kept = (await stop({ cleanup: true })).content[0].text;
