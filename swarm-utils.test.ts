@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isPaused, displayStatus, statusBar, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, BRIEF_DISCIPLINE, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, widgetLines } from "./swarm-utils.ts";
+import { isPaused, displayStatus, statusBar, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, BRIEF_DISCIPLINE, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, widgetLines, formatTokens, formatCost, contextPercent, contextLevel, usageText } from "./swarm-utils.ts";
 
 const rows = [
   { seq: 1, id: "a", workerId: "lead", text: "hello", mentions: ["worker"], timestamp: "now" },
@@ -314,6 +314,26 @@ test("the widget shows the swarm with its latest post, then live workers by stat
   const lines = widgetLines({ workers: many, messages: [] });
   assert.equal(lines.length, 7);
   assert.equal(lines.at(-1), "  … 3 more");
+});
+
+test("usage reads as short token counts, dollars and a context percent that turns yellow above 60% and red above 85%", () => {
+  assert.deepEqual([0, 999, 1000, 1250, 12_400, 999_999, 1_200_000, 34_000_000].map(formatTokens), ["0", "999", "1k", "1.3k", "12k", "1000k", "1.2M", "34M"]);
+  assert.deepEqual([0, 0.123, 99.994, 123.4].map(formatCost), ["$0.00", "$0.12", "$99.99", "$123"]);
+  assert.deepEqual([contextPercent({ context: 84_000, contextWindow: 200_000 }), contextPercent({ contextWindow: 200_000 }), contextPercent({ context: 5 })], [42, undefined, undefined]);
+  assert.deepEqual([60, 61, 85, 86].map(contextLevel), ["ok", "warn", "warn", "full"]);
+  assert.equal(usageText({ input: 12_000, output: 3_400, cost: 0.12, context: 84_000, contextWindow: 200_000 }), "↑12k ↓3.4k · $0.12 · ctx 42% of 200k");
+  assert.equal(usageText({ input: 0, output: 0, cost: 0, contextWindow: 200_000 }), "↑0 ↓0 · $0.00 · ctx - of 200k", "no answer yet: the context is unknown");
+  assert.equal(usageText({ input: 5, output: 1, cost: 1 }), "↑5 ↓1 · $1.00", "no known window: no context");
+});
+
+test("the widget shows each worker's context and cost, and the whole swarm's spend, stopped workers included", () => {
+  const workers = [{ name: "api", id: "a", status: "working" as const }, { name: "ui", id: "u", status: "waiting" as const }, { name: "old", id: "o", status: "stopped" as const }];
+  const usage = { a: { input: 90_000, output: 4_000, cost: 1.5, context: 180_000, contextWindow: 200_000 }, u: { input: 1_000, output: 200, cost: 0.25 }, o: { input: 9_000, output: 800, cost: 0.25 } };
+  const seen: [string, string][] = [];
+  const lines = widgetLines({ workers, messages: [], usage }, new Set(), 0, (kind, text) => { seen.push([kind, text]); return text; });
+  assert.deepEqual(lines.slice(1), ["  ● api · working · ctx 90% · $1.50", "  ○ ui · waiting · $0.25", "  Σ ↑100k ↓5k · $2.00"]);
+  assert.ok(seen.some(([kind, text]) => kind === "usage" && text === " · ctx 90% · $1.50"), "usage is its own segment");
+  assert.equal(widgetLines({ workers, messages: [] }).length, 3, "no usage loaded yet: no usage cells and no total");
 });
 
 test("@coordinator and @monitor wake only that author, never a batch worker named after it", () => {

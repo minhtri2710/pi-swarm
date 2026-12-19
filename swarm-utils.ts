@@ -211,6 +211,33 @@ export function workerInstructions(name: string, brief: string, branch?: string,
   ].join("\n");
 }
 
+/**
+ * A worker's spend and context. `input`: every prompt token it sent (fresh, cache read and cache write); `cost` in USD;
+ * `context`: the tokens of its newest answer since its last compaction or reset, unknown until it answers again;
+ * `contextWindow`: its model's, unknown for a model the registry does not list.
+ */
+export type WorkerUsage = { input: number; output: number; cost: number; context?: number; contextWindow?: number };
+/** `12`, `1.2k`, `12k`, `1.2M`. */
+export function formatTokens(count: number): string {
+  if (count < 1000) return String(Math.round(count));
+  const [value, unit] = count < 1_000_000 ? [count / 1000, "k"] : [count / 1_000_000, "M"];
+  return `${value < 10 ? value.toFixed(1).replace(/\.0$/, "") : Math.round(value)}${unit}`;
+}
+/** `$0.42`, `$123`. */
+export const formatCost = (usd: number) => `$${usd < 100 ? usd.toFixed(2) : Math.round(usd)}`;
+/** How full the context is, in whole percent; undefined while the tokens or the window are unknown. */
+export const contextPercent = (usage: Pick<WorkerUsage, "context" | "contextWindow"> | undefined) => usage?.context !== undefined && usage.contextWindow ? Math.round((usage.context / usage.contextWindow) * 100) : undefined;
+/** `ok` up to 60%, `warn` above, `full` above 85%: the colours the context bar takes. */
+export const contextLevel = (percent: number) => percent > 85 ? "full" : percent > 60 ? "warn" : "ok";
+/** Every worker's spend added up. */
+export const sumUsage = (usages: readonly (WorkerUsage | undefined)[]) => usages.reduce<Pick<WorkerUsage, "input" | "output" | "cost">>((sum, usage) => usage ? { input: sum.input + usage.input, output: sum.output + usage.output, cost: sum.cost + usage.cost } : sum, { input: 0, output: 0, cost: 0 });
+/** `↑12k ↓3.4k · $0.12 · ctx 42% of 200k`, as the status texts show a worker or (without context) the total. */
+export function usageText(usage: Pick<WorkerUsage, "input" | "output" | "cost"> & Partial<WorkerUsage>): string {
+  const percent = contextPercent(usage);
+  const context = usage.contextWindow === undefined ? "" : ` · ctx ${percent === undefined ? "-" : `${percent}%`} of ${formatTokens(usage.contextWindow)}`;
+  return `↑${formatTokens(usage.input)} ↓${formatTokens(usage.output)} · ${formatCost(usage.cost)}${context}`;
+}
+
 const ORDER = ["working", "approval", "waiting", "paused", "failed", "stopped"] as const;
 type OverviewWorker = { name: string; id: string; status: WorkerSubmission["status"]; lastError?: string; joined?: number };
 // A post's author is the worker's name, as the board tool records it; a post from before the worker joined is by an
@@ -219,12 +246,18 @@ const postOf = (worker: OverviewWorker, messages: readonly BoardMessage[]) => me
 const GLYPH = { working: "●", approval: "!", waiting: "○", paused: "‖", failed: "✗", stopped: "·" } as const;
 const MAX_WIDGET_WORKERS = 6;
 /** The parts of the widget that take their own colour; `paint` wraps one whole segment, never text inside a post. */
-export type WidgetKind = "header" | "working" | "approval" | "waiting" | "paused" | "failed" | "detail" | "more";
+export type WidgetKind = "header" | "working" | "approval" | "waiting" | "paused" | "failed" | "usage" | "detail" | "more";
+/** A worker's usage in a widget row: `ctx 42% · $0.12`, the context left out when its model's window is unknown. */
+const usageCell = (usage: WorkerUsage) => {
+  const percent = contextPercent(usage);
+  return `${usage.contextWindow === undefined ? "" : `ctx ${percent === undefined ? "-" : `${percent}%`} · `}${formatCost(usage.cost)}`;
+};
 /**
  * The compact widget above the editor: the swarm with its post count and latest post, then each live worker with its
- * state and latest post, working ones first. `approval` names the workers whose call pi-guards parked.
+ * state, its context and cost once `usage` has them, and latest post, working ones first, then the whole swarm's spend.
+ * `approval` names the workers whose call pi-guards parked.
  */
-export function widgetLines(state: { title?: string; workers: readonly (OverviewWorker & { lastError?: string; startedAt?: string })[]; messages: readonly BoardMessage[] }, approval: ReadonlySet<string> = new Set(), nowMs = Date.now(), paint: (kind: WidgetKind, text: string) => string = (_kind, text) => text): string[] {
+export function widgetLines(state: { title?: string; workers: readonly (OverviewWorker & { lastError?: string; startedAt?: string })[]; messages: readonly BoardMessage[]; usage?: Readonly<Record<string, WorkerUsage>> }, approval: ReadonlySet<string> = new Set(), nowMs = Date.now(), paint: (kind: WidgetKind, text: string) => string = (_kind, text) => text): string[] {
   const live = state.workers.filter((worker) => worker.status !== "stopped");
   if (!live.length) return [];
   const latest = state.messages.at(-1);
@@ -236,10 +269,13 @@ export function widgetLines(state: { title?: string; workers: readonly (Overview
     const elapsed = label === "working" && !Number.isNaN(started) ? ` · ${formatElapsed(nowMs - started)}` : "";
     let detail = "";
     if ((label === "failed" || label === "paused") && worker.lastError) detail = worker.lastError; else if (post) detail = `#${post.seq}: ${post.text}`;
-    return paint(label, `  ${GLYPH[label]} ${worker.name} · ${label === "approval" ? "awaiting approval" : label}${elapsed}`) + (detail ? paint("detail", ` · ${oneLine(detail, 100)}`) : "");
+    const usage = state.usage?.[worker.id];
+    return paint(label, `  ${GLYPH[label]} ${worker.name} · ${label === "approval" ? "awaiting approval" : label}${elapsed}`) + (usage ? paint("usage", ` · ${usageCell(usage)}`) : "") + (detail ? paint("detail", ` · ${oneLine(detail, 100)}`) : "");
   });
   const hidden = rows.length - MAX_WIDGET_WORKERS;
-  return [paint("header", head), ...(hidden > 0 ? [...rows.slice(0, MAX_WIDGET_WORKERS - 1), paint("more", `  … ${hidden + 1} more`)] : rows)];
+  // Every worker's spend, the stopped ones too: what the swarm has cost so far.
+  const total = state.usage && state.workers.some((worker) => state.usage![worker.id]) ? [paint("usage", `  Σ ${usageText(sumUsage(state.workers.map((worker) => state.usage![worker.id])))}`)] : [];
+  return [paint("header", head), ...(hidden > 0 ? [...rows.slice(0, MAX_WIDGET_WORKERS - 1), paint("more", `  … ${hidden + 1} more`)] : rows), ...total];
 }
 /** The status bar text for live workers and `approvals` parked calls; a quota pause counts apart from a failure. */
 export function statusBar(workers: readonly Pick<WorkerSubmission, "status" | "lastError">[], approvals = 0): string | undefined {

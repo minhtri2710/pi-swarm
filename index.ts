@@ -7,7 +7,8 @@ import { Type, type Static } from "typebox";
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
-import { configure, ConversationBusy, defineDoc, defineExtension, defineSignal, defineTool, type CompactionSettings, type Conversation, type ConversationId, type ConversationWatch, type EntryId, type EntryRecord, type SubmissionId, type TaskId, type Tx, type ToolExecutionApi, type Extension, type ToolPark, type ToolRegistration } from "@earendil-works/pi-durable";
+import { AssistantEntry, configure, ConversationBusy, defineDoc, defineExtension, defineSignal, defineTool, type CompactionSettings, type Conversation, type ConversationId, type ConversationWatch, type EntryId, type EntryRecord, type SubmissionId, type TaskId, type Tx, type ToolExecutionApi, type Extension, type ToolPark, type ToolRegistration, UsageDoc } from "@earendil-works/pi-durable";
+import { calculateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { SearchTools } from "@minhtri2710/pi-durable-shared/search-tools";
 import { replaceControlCharacters, truncateToWidth } from "@earendil-works/pi-tui";
 import { holdWorkerMcp, invalidateWorkerMcp, releaseWorkerMcp, workerMcp } from "@minhtri2710/pi-durable-shared/mcp-tools";
@@ -26,7 +27,7 @@ import { parseJsonStringArguments } from "@minhtri2710/pi-durable-shared/tool-ar
 import { closeDurableRuntime, flushDurableUsage, getDurableRuntime, hasDurableRuntime, isOpen, syncRuntimeModels, workerCodingTools, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { durableTraces } from "@minhtri2710/pi-durable-shared/session-store";
 import { configureWorkerWarming, normalizeCacheWarmingSetting } from "@minhtri2710/pi-durable-shared/worker-warming";
-import { BRIEF_DISCIPLINE, PEER_PREFIX, boardBatch, boardLine, boardRow, checkWorkerName, coordinatorDigest, describeFailure, displayStatus, evaluateStall, expandBatch, groupOf, isStoppable, mentions, mentionsIn, normalizeOverview, overview, selectMessages, statusBar, widgetLines, settleWorkerSubmission, setWorkerSubmission, stallStep, workerInstructions, type BoardMessage, type StallHistory, type SwarmOverview, type WidgetKind } from "./swarm-utils.ts";
+import { BRIEF_DISCIPLINE, PEER_PREFIX, boardBatch, boardLine, boardRow, checkWorkerName, coordinatorDigest, describeFailure, displayStatus, evaluateStall, expandBatch, groupOf, isStoppable, mentions, mentionsIn, normalizeOverview, overview, selectMessages, statusBar, widgetLines, settleWorkerSubmission, setWorkerSubmission, stallStep, sumUsage, usageText, workerInstructions, type BoardMessage, type StallHistory, type SwarmOverview, type WidgetKind, type WorkerUsage } from "./swarm-utils.ts";
 import { openSwarmPane, type PaneSource, type PaneView } from "./pane.ts";
 
 /**
@@ -68,10 +69,10 @@ const TOOL_EXPOSURE = { exposure: "deferred" as const, namespace: { name: "swarm
 const readSchema = Type.Object({ action: Type.Union([Type.Literal("status"), Type.Literal("models"), Type.Literal("transcript")]), name: Type.Optional(Type.String({ minLength: 1, maxLength: 48, description: "transcript: the worker" })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: "transcript: entries per page, default 40" })), beforeEntryId: Type.Optional(Type.Integer({ minimum: 1, description: "transcript: entries older than this one" })), entryId: Type.Optional(Type.Integer({ minimum: 1, description: "transcript: only this entry, in full: a [system] entry's whole prompt and tool descriptions" })) });
 const managerSchema = Type.Object({ mentionsOnly, action: Type.Union([Type.Literal("add"), Type.Literal("model"), Type.Literal("stop"), Type.Literal("post"), Type.Literal("read"), Type.Literal("wait"), Type.Literal("wake"), Type.Literal("title"), Type.Literal("overview")]), name: Type.Optional(Type.String({ minLength: 1, maxLength: 48 })), brief: Type.Optional(Type.String({ maxLength: MAX_BRIEF })), model: Type.Optional(Type.String()), level: Type.Optional(Type.Union(TASK_LEVELS.map((level) => Type.Literal(level)), { description: "add, model: the least busy available model of this configured difficulty level, used when model is not given; unset or none available: the session's model" })), thinking: Type.Optional(Type.Union(MODEL_THINKING_LEVELS.map((level) => Type.Literal(level)))), text: Type.Optional(Type.String({ maxLength: 8000 })), since: Type.Optional(Type.Integer({ minimum: 0, description: "read: only posts after this number; without it, the posts you have not read, and 0 is the whole board. wait: start after this number" })), timeoutMs: Type.Optional(Type.Integer({ minimum: 100, description: "wait: at most 120000; a longer wait ends then" })), worktree: Type.Optional(Type.Boolean({ description: "add: run the worker in its own git worktree on branch swarm/<name>-<id>; it commits there and the coordinator merges." })), n: Type.Optional(Type.Integer({ minimum: 1, maximum: 16, description: "add: start n workers named <name>-1..n with the same brief" })), tasks: Type.Optional(Type.Array(Type.String({ maxLength: MAX_BRIEF }), { minItems: 1, maxItems: 16, description: "add: one worker per brief, named <name>-1..k; brief is then unused" })), tools: Type.Optional(Type.Array(Type.String({ description: WORKER_TOOLS_DESCRIPTION }), { description: "add: the tools each new worker has, besides the swarm board and code mode; omitted: every tool the swarm offers workers" })), fork: Type.Optional(Type.String({ description: "add: start from a copy of a worker's conversation (its name), or of the coordinator's recent session (coordinator)" })), wake: Type.Optional(Type.Union([Type.Literal("mentions"), Type.Literal("all")], { description: "wake: mentions wakes the coordinator only for @coordinator and @all; all, for every worker post" })), title: Type.Optional(Type.String({ maxLength: 120, description: "title: the swarm's title" })), goal: Type.Optional(Type.String({ maxLength: 500, description: "overview: the swarm's goal" })), subtitle: Type.Optional(Type.String({ maxLength: 200, description: "overview: one line under the goal" })), groups: Type.Optional(Type.Array(Type.Object({ id: Type.String({ minLength: 1, maxLength: 48 }), title: Type.String({ minLength: 1, maxLength: 120 }), done: Type.Integer({ minimum: 0 }), total: Type.Integer({ minimum: 0 }), assignees: Type.Optional(Type.Array(Type.String({ maxLength: 48 }), { maxItems: 16 })) }), { maxItems: 12, description: "overview: task groups with done of total tasks and the workers on them; replaces the previous overview" })), cleanup: Type.Optional(Type.Boolean({ description: "stop: also remove the worker's worktree and branch, when it has no uncommitted files (and the branch is merged) or force is set" })), force: Type.Optional(Type.Boolean({ description: "stop with cleanup: remove even with uncommitted files or an unmerged branch" })) });
 /**
- * `waits`: the coordinator's open board waits; `seen`: posts a read, wait or follow-up showed the coordinator in this
+ * `usage`: each worker's spend and context by id, as the widget last loaded it; `waits`: the coordinator's open board waits; `seen`: posts a read, wait or follow-up showed the coordinator in this
  * process, known before `noteRead` commits them as `coordinatorSeen`; `busy`: between its run's start and Pi settling; `flushing`: the follow-up hand-over running now.
  */
-export type RuntimeRef = { value?: DurableRuntime; modelRegistry?: ExtensionContext["modelRegistry"]; notifyCoordinator?: (messages: BoardMessage[]) => void; flushUsage?: () => Promise<void>; board?: Extension; waits?: Set<{ cursor: number; unseen: boolean; mentionsOnly: boolean; take: (rows: BoardMessage[]) => void }>; seen?: Set<number>; busy?: boolean; flushing?: Promise<void>; monitor?: ReturnType<typeof setInterval>; stall?: StallHistory; tracked?: Tracked; state?: Readonly<SwarmState>; dismissedSeq?: number; widget?: { sync(): void } };
+export type RuntimeRef = { value?: DurableRuntime; modelRegistry?: ExtensionContext["modelRegistry"]; notifyCoordinator?: (messages: BoardMessage[]) => void; flushUsage?: () => Promise<void>; board?: Extension; waits?: Set<{ cursor: number; unseen: boolean; mentionsOnly: boolean; take: (rows: BoardMessage[]) => void }>; seen?: Set<number>; usage?: Readonly<Record<string, WorkerUsage>>; usageLoad?: "loading" | "again"; busy?: boolean; flushing?: Promise<void>; monitor?: ReturnType<typeof setInterval>; stall?: StallHistory; tracked?: Tracked; state?: Readonly<SwarmState>; dismissedSeq?: number; widget?: { sync(): void } };
 /**
  * One per session, process-wide: a runtime kept across /reload keeps the board the first instance installed, whose posts
  * must reach whichever instance is live now. Per session, as sessions sharing a process each have their own runtime, and a
@@ -604,6 +605,48 @@ async function openRuntime(ctx: ExtensionContext, ref: RuntimeRef) {
   guards()?.opened("swarm", ref.value.harness, defineSignal);
   return ref.value;
 }
+/** Entries read back from a worker's newest for its last answer: past them its context shows as unknown until it answers again. */
+const CONTEXT_SCAN = 50;
+/**
+ * A worker's spend from its conversation's usage ledger (models and tools; input counts cache reads and writes), and its
+ * context: the tokens of its newest answer since its last compaction or reset, against its model's context window.
+ */
+async function workerUsage(runtime: DurableRuntime, registry: RuntimeRef["modelRegistry"], worker: Pick<WorkerRecord, "conversationId" | "model">): Promise<WorkerUsage> {
+  const id = worker.conversationId as ConversationId;
+  const [ledger, conversation] = await Promise.all([runtime.harness.snapshot(UsageDoc, id, BACKGROUND_CONTEXT), runtime.harness.conversation(id, BACKGROUND_CONTEXT)]);
+  const sum = { input: 0, output: 0, cost: 0 };
+  for (const usage of [...Object.values(ledger?.models ?? {}), ...Object.values(ledger?.tools ?? {})]) { sum.input += usage.input + usage.cacheRead + usage.cacheWrite; sum.output += usage.output; sum.cost += usage.cost.total; }
+  let context: number | undefined;
+  for (const entry of conversation ? (await conversation.entries({ order: "descending" }, CONTEXT_SCAN, undefined, BACKGROUND_CONTEXT)).items : []) {
+    // A compaction or reset starts a new context, whose size the next answer tells.
+    if (entry.head !== undefined) break;
+    const answer = AssistantEntry.is(entry) ? entry.model?.[0] : undefined, tokens = answer?.role === "assistant" ? calculateContextTokens(answer.usage) : 0;
+    if (tokens > 0) { context = tokens; break; }
+  }
+  const slash = worker.model.indexOf("/"), window = slash > 0 ? registry?.find(worker.model.slice(0, slash), worker.model.slice(slash + 1))?.contextWindow : undefined;
+  return { ...sum, ...(context === undefined ? {} : { context }), ...(window ? { contextWindow: window } : {}) };
+}
+/** Every worker's usage, by id. */
+const usageOf = async (runtime: DurableRuntime, registry: RuntimeRef["modelRegistry"], workers: readonly WorkerRecord[]) => Object.fromEntries(await Promise.all(workers.map(async (worker) => [worker.id, await workerUsage(runtime, registry, worker)] as const)));
+/** Status lines: each worker by `line` with its usage, then the swarm's total. */
+const usageLines = (workers: readonly WorkerRecord[], usage: Readonly<Record<string, WorkerUsage>>, line: (worker: WorkerRecord) => string) =>
+  [...workers.map((worker) => `${line(worker)} · ${usageText(usage[worker.id]!)}`), `Total · ${usageText(sumUsage(workers.map((worker) => usage[worker.id])))}`];
+/**
+ * Loads the widget's usage again, one load at a time, and redraws it. A worker's answers change its ledger, not the
+ * board, so the widget's timer also calls it while a worker works.
+ */
+function refreshUsage(ref: RuntimeRef) {
+  const runtime = ref.value, workers = ref.state?.workers;
+  if (!runtime || !workers) return;
+  // A change during a load loads again after it, so the widget never stays on an older load.
+  if (ref.usageLoad) { ref.usageLoad = "again"; return; }
+  ref.usageLoad = "loading";
+  void usageOf(runtime, ref.modelRegistry, workers).then((usage) => { if (ref.value === runtime) { ref.usage = usage; ref.widget?.sync(); } }, () => {}).finally(() => {
+    const again = ref.usageLoad === "again";
+    ref.usageLoad = undefined;
+    if (again) refreshUsage(ref);
+  });
+}
 /** A worker's parked calls, oldest first: a worker running parallel tool calls can park several at once. */
 const parkedOf = (worker: Pick<WorkerRecord, "conversationId" | "status">): ParkedCall[] => worker.status === "working" ? [...guards()?.pending("swarm") ?? []].filter((item) => item.conversationId === worker.conversationId).sort((a, b) => a.taskId - b.taskId) : [];
 /** A worker's status, with the command it waits on when pi-guards parked one, and why its last run failed; a quota failure reads as paused. */
@@ -616,6 +659,7 @@ const STATUS = { status: "pi-swarm", widget: "pi-swarm-workers" };
 type Ui = ExtensionContext["ui"];
 // trackStatus clears `STATUS.widget` on every render that returns no lines, so the swarm's own widget has its own key.
 const WIDGET_KEY = "pi-swarm-board";
+const USAGE_REFRESH_SECONDS = 5;
 /** Whether the widget shows: a live worker, and a post since the user dismissed it. */
 const widgetVisible = (ref: RuntimeRef) => !!ref.state && ref.state.workers.some((worker) => worker.status !== "stopped") && ref.state.sequence > (ref.dismissedSeq ?? -1);
 /** Installs, redraws or removes the swarm widget to match `ref.state` and `ref.dismissedSeq`. */
@@ -625,13 +669,13 @@ export function syncWidget(ref: RuntimeRef, ui: Ui) {
   ui.setWidget(WIDGET_KEY, (tui, theme) => {
     const paints: Record<WidgetKind, (text: string) => string> = {
       header: (text) => theme.bold(theme.fg("accent", text)), working: (text) => theme.fg("accent", text), approval: (text) => theme.fg("warning", text),
-      waiting: (text) => theme.fg("muted", text), paused: (text) => theme.fg("warning", text), failed: (text) => theme.fg("error", text), detail: (text) => theme.fg("dim", text), more: (text) => theme.fg("dim", text),
+      waiting: (text) => theme.fg("muted", text), usage: (text) => theme.fg("dim", text), paused: (text) => theme.fg("warning", text), failed: (text) => theme.fg("error", text), detail: (text) => theme.fg("dim", text), more: (text) => theme.fg("dim", text),
     };
-    let timer: ReturnType<typeof setInterval> | undefined;
-    // The turn time ticks only while a worker works.
+    let timer: ReturnType<typeof setInterval> | undefined, seconds = 0;
+    // The turn time ticks only while a worker works, and its usage loads again every few seconds, as answers do not change the board.
     const tick = () => {
       const working = ref.state?.workers.some((worker) => worker.status === "working") === true;
-      if (working && !timer) timer = setInterval(() => tui.requestRender(), 1000);
+      if (working && !timer) timer = setInterval(() => { if (++seconds % USAGE_REFRESH_SECONDS === 0) refreshUsage(ref); tui.requestRender(); }, 1000);
       else if (!working && timer) { clearInterval(timer); timer = undefined; }
     };
     const handle = { sync() { tick(); tui.requestRender(); } };
@@ -642,7 +686,7 @@ export function syncWidget(ref: RuntimeRef, ui: Ui) {
         const state = ref.state;
         if (!state) return [];
         const parked = new Set(state.workers.filter((worker) => parkedOf(worker).length).map((worker) => worker.id));
-        return widgetLines(state, parked, Date.now(), (kind, text) => paints[kind](replaceControlCharacters(text))).map((line) => truncateToWidth(line, width, "…"));
+        return widgetLines({ ...state, usage: ref.usage }, parked, Date.now(), (kind, text) => paints[kind](replaceControlCharacters(text))).map((line) => truncateToWidth(line, width, "…"));
       },
       invalidate() {},
       dispose() { if (timer) clearInterval(timer); timer = undefined; if (ref.widget === handle) ref.widget = undefined; },
@@ -654,6 +698,7 @@ function stopSwarmStatus(ref: RuntimeRef, ui: Ui | undefined) {
   stopStatus(ref, STATUS, ui);
   ui?.setWidget(WIDGET_KEY, undefined);
   ref.state = undefined;
+  ref.usage = undefined;
 }
 /** The status bar text, redrawn on every swarm or parked-call change; the checklist above the editor is the swarm's own widget. */
 function statusView(ref: RuntimeRef, ui: Ui) {
@@ -664,6 +709,7 @@ function statusView(ref: RuntimeRef, ui: Ui) {
   render(state: Readonly<SwarmState>) {
     ref.state = state;
     syncWidget(ref, ui);
+    if (widgetVisible(ref)) refreshUsage(ref);
     const approvals = state.workers.reduce((count, worker) => count + parkedOf(worker).length, 0);
     return {
       status: statusBar(state.workers, approvals),
@@ -686,14 +732,14 @@ export function paneSource(runtime: DurableRuntime, ctx: ExtensionContext): Pane
   const host = guards(), ref = refFor(ctx);
   return {
     async load(): Promise<PaneView> {
-      const state = await snapshot(runtime);
+      const state = await snapshot(runtime), usage = await usageOf(runtime, ctx.modelRegistry, state.workers);
       return {
         title: state.title,
         overview: state.overview,
         coordinatorModel: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
         coordinatorStatus: ref.busy ? "working" : "waiting",
         coordinatorLastReadSeq: state.coordinatorLastReadSeq,
-        workers: state.workers.map((worker) => ({ id: worker.id, name: worker.name, status: displayStatus(worker), active: isStoppable(worker.status), model: `${worker.model}/${worker.thinking}`, branch: worker.branch, lastError: worker.lastError, joined: worker.joined, lastPostSeq: worker.lastPostSeq, lastReadSeq: worker.lastReadSeq ?? worker.joined ?? 0, parked: parkedOf(worker) })),
+        workers: state.workers.map((worker) => ({ id: worker.id, name: worker.name, status: displayStatus(worker), active: isStoppable(worker.status), model: `${worker.model}/${worker.thinking}`, branch: worker.branch, lastError: worker.lastError, joined: worker.joined, lastPostSeq: worker.lastPostSeq, lastReadSeq: worker.lastReadSeq ?? worker.joined ?? 0, parked: parkedOf(worker), usage: usage[worker.id] })),
         messages: state.messages.slice(-200).map((message) => ({ seq: message.seq, workerId: message.workerId, text: message.text, mentions: message.mentions, timestamp: message.timestamp })),
       };
     },
@@ -706,7 +752,10 @@ export function paneSource(runtime: DurableRuntime, ctx: ExtensionContext): Pane
       }).catch(() => {});
       const unsubscribe = host?.subscribe("swarm", listener) ?? (() => {});
       const release = host?.watch("swarm") ?? (() => {});
-      return () => { stopped = true; unsubscribe(); release(); void watch?.stop(); };
+      // Answers change the workers' usage ledgers, not the board: their spend and context load again on a timer.
+      const usageTimer = setInterval(listener, USAGE_REFRESH_SECONDS * 1000);
+      usageTimer.unref?.();
+      return () => { stopped = true; clearInterval(usageTimer); unsubscribe(); release(); void watch?.stop(); };
     },
     watchTranscript(workerId, show) {
       let stopped = false, watch: ConversationWatch | undefined;
@@ -782,7 +831,10 @@ export default function (pi: ExtensionAPI) {
       const state = await snapshot(runtime), name = params.name?.toLowerCase();
       const worker = state.workers.find((item) => item.name.toLowerCase() === name || item.id === params.name);
       switch (params.action) {
-        case "status": return { content: [{ type: "text", text: `${state.title ? `${state.title}\n` : ""}${(await workerMcp()).errors.map((error) => `[worker MCP unavailable] ${error}\n`).join("")}${state.workers.length ? state.workers.map((item) => `${item.name} (${item.id}) · ${workerStatus(item)} · ${item.model}/${item.thinking}${item.branch ? ` · ${item.branch}` : ""}`).join("\n") : "No swarm workers."}`.split("\n").map(replaceControlCharacters).join("\n") }], details: { workers: state.workers } };
+        case "status": {
+          const usage = await usageOf(runtime, ctx.modelRegistry, state.workers);
+          return { content: [{ type: "text", text: `${state.title ? `${state.title}\n` : ""}${(await workerMcp()).errors.map((error) => `[worker MCP unavailable] ${error}\n`).join("")}${state.workers.length ? usageLines(state.workers, usage, (item) => `${item.name} (${item.id}) · ${workerStatus(item)} · ${item.model}/${item.thinking}${item.branch ? ` · ${item.branch}` : ""}`).join("\n") : "No swarm workers."}`.split("\n").map(replaceControlCharacters).join("\n") }], details: { workers: state.workers, usage } };
+        }
         case "transcript": {
           if (!worker) throw new Error("transcript requires an existing worker name");
           const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
@@ -951,7 +1003,8 @@ export default function (pi: ExtensionAPI) {
     if (!input || input === "status") {
       // Traces are an aid: a telemetry file that cannot be read is reported in place, not as a failed status.
       const traces = await durableTraces(ctx, "pi-swarm", 3).catch((error) => `unavailable: ${error instanceof Error ? error.message : String(error)}`);
-      ctx.ui.notify(`${state.workers.length ? state.workers.map((item) => replaceControlCharacters(`${item.name} · ${workerStatus(item)} · ${item.model}${item.branch ? ` · ${item.branch}` : ""}`)).join("\n") : "No swarm workers."}\n\nRecent traces:\n${traces}`, "info");
+      const usage = await usageOf(runtime, ctx.modelRegistry, state.workers);
+      ctx.ui.notify(`${state.workers.length ? usageLines(state.workers, usage, (item) => `${item.name} · ${workerStatus(item)} · ${item.model}${item.branch ? ` · ${item.branch}` : ""}`).map(replaceControlCharacters).join("\n") : "No swarm workers."}\n\nRecent traces:\n${traces}`, "info");
     }
     // Workers write the board: each row is flattened so none of its escape sequences reaches the terminal.
     else if (input === "board") {

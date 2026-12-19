@@ -2,16 +2,16 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { decodePrintableKey, getTerminalColorMode, matchesKey, replaceControlCharacters, truncateToWidth, visibleWidth, wrapTextWithAnsi, type KeybindingsManager } from "@earendil-works/pi-tui";
 import { DIAGRAM_FALLBACK, drawGraph } from "./graph.ts";
 import { renderHeaderBee, renderMemberBee, tintMember, type MemberBeeState } from "./sprites.ts";
-import { formatClock, formatRelativeAge, type SwarmOverview } from "./swarm-utils.ts";
+import { contextLevel, contextPercent, formatClock, formatCost, formatRelativeAge, formatTokens, sumUsage, usageText, type SwarmOverview, type WorkerUsage } from "./swarm-utils.ts";
 
 type PaneCall = { taskId: number; command: string; reason: string };
-/** `status` is what the worker is doing as the coordinator reads it ("working", "waiting", "paused", "failed", "stopped"); `active`: it can still be stopped; `lastReadSeq`: its board read cursor. */
-type PaneWorker = { id: string; name: string; status: string; active: boolean; model: string; branch?: string; lastError?: string; parked: readonly PaneCall[]; joined?: number; lastPostSeq?: number; lastReadSeq?: number };
+/** `status` is what the worker is doing as the coordinator reads it ("working", "waiting", "paused", "failed", "stopped"); `active`: it can still be stopped; `lastReadSeq`: its board read cursor; `usage`: its spend and context. */
+type PaneWorker = { id: string; name: string; status: string; active: boolean; model: string; branch?: string; lastError?: string; parked: readonly PaneCall[]; joined?: number; lastPostSeq?: number; lastReadSeq?: number; usage?: WorkerUsage };
 type PaneMessage = { seq: number; workerId: string; text: string; mentions: readonly string[]; timestamp?: string };
 export type PaneView = { title?: string; overview?: SwarmOverview; coordinatorModel?: string; coordinatorStatus?: "working" | "waiting"; coordinatorLastReadSeq?: number; workers: PaneWorker[]; messages: PaneMessage[] };
 export type PaneSource = {
   load(): Promise<PaneView>;
-  /** Calls `listener` when workers, the board or their parked calls change; returns the unsubscribe. */
+  /** Calls `listener` when workers, the board, their parked calls or their usage change; returns the unsubscribe. */
   subscribe(listener: () => void): () => void;
   /**
    * Shows the worker's recent transcript through `show` now and after each commit that changes it, or why it cannot;
@@ -107,6 +107,32 @@ const lastPostOf = (view: PaneView, member: Member) => view.messages.findLast((m
 type Fg = (color: string, text: string) => string;
 /** Lightweight highlighting of an already sanitized line: `code` spans and @mentions. */
 const highlight = (line: string, fg: Fg) => line.replace(/(`[^`]+`)|(?<!\w)(@[a-z0-9_-]+)/gi, (match, code) => code ? fg("success", match) : fg("accent", match));
+
+const CTX_BAR = 3;
+const CTX_COLOR = { ok: "success", warn: "warning", full: "error" } as const;
+/**
+ * A card's usage line within `width`: the context bar and percent (green, yellow above 60%, red above 85%), the cost,
+ * then `↑in ↓out`; a column that does not fit drops out, with every one after it.
+ */
+export function usageLine(usage: WorkerUsage, width: number, fg: Fg = (_color, text) => text): string {
+  const percent = contextPercent(usage);
+  const filled = percent === undefined ? 0 : Math.min(CTX_BAR, Math.round((percent / 100) * CTX_BAR));
+  const color = percent === undefined ? "dim" : CTX_COLOR[contextLevel(percent)];
+  const columns = [
+    [`${"█".repeat(filled)}${"░".repeat(CTX_BAR - filled)}${percent === undefined ? "-" : `${percent}%`}`, (text: string) => fg(color, text.slice(0, filled)) + fg("dim", text.slice(filled, CTX_BAR)) + fg(color, text.slice(CTX_BAR))],
+    [formatCost(usage.cost), (text: string) => text],
+    [`↑${formatTokens(usage.input)}↓${formatTokens(usage.output)}`, (text: string) => fg("dim", text)],
+  ] as const;
+  const shown: string[] = [];
+  let used = 0;
+  for (const [text, paint] of columns) {
+    const next = used + (shown.length ? 1 : 0) + visibleWidth(text);
+    if (next > width) break;
+    shown.push(paint(text));
+    used = next;
+  }
+  return shown.join(" ");
+}
 
 /** The user's configured keys for `id`, as a hint, from the keybindings Pi injects into the pane. */
 const keys = (keybindings: KeybindingsManager, id: Parameters<KeybindingsManager["getKeys"]>[0]) => keybindings.getKeys(id).join("/");
@@ -274,7 +300,9 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
     /** Lines `overviewBlock` gives for `groupCap` groups. */
     const overviewSize = (groupCap: number) => view.overview ? 2 + (view.overview.subtitle ? 1 : 0) + Math.min(groupCap, view.overview.groups.length) + (view.overview.groups.length > groupCap ? 1 : 0) : 0;
 
-    /** A card is three lines: the bee's two rows beside the name and status, then what the member last did. */
+    /** Lines a card takes: a fourth for the usage once a worker has one. */
+    const cardLines = () => view.workers.some((worker) => worker.usage) ? 4 : 3;
+    /** A card is the bee's two rows beside the name and status, what the member last did, then its usage, if any worker has one. */
     const cardOf = (member: Member, active: boolean): string[] => {
       const sprite = renderMemberBee({ hueIndex: member.hue, state: member.state, isCoordinator: member.coordinator }, mode);
       const [mark, label, color] = STATE_LABEL[member.state];
@@ -287,6 +315,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         `${sprite[0]} ${active && chosen ? fg("accent", clip(name, textWidth)) : clip(name, textWidth)}`,
         `${sprite[1]} ${fg(color, clip(`${mark} ${label}`, textWidth))}`,
         detail,
+        ...(cardLines() === 4 ? [member.worker?.usage ? usageLine(member.worker.usage, CARD_WIDTH, fg) : ""] : []),
       ];
     };
     /** The roster as rows: a group's first row carries its heading, a collapsed Retired is its heading alone. */
@@ -299,7 +328,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         return Array.from({ length: Math.ceil(inGroup.length / cardsPerRow) }, (_, row) => ({ heading: row ? undefined : heading, cards: inGroup.slice(row * cardsPerRow, (row + 1) * cardsPerRow) }));
       });
     };
-    const rowHeight = (row: { heading?: string; cards: readonly Member[] }) => (row.heading ? 1 : 0) + (row.cards.length ? 3 : 0);
+    const rowHeight = (row: { heading?: string; cards: readonly Member[] }) => (row.heading ? 1 : 0) + (row.cards.length ? cardLines() : 0);
     /** Lines the tallest run of `count` roster rows takes. */
     const rosterHeight = (count: number, inner: number) => {
       const rows = rosterRows(inner).map(rowHeight);
@@ -314,12 +343,13 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
       if (selectedRow >= rosterScroll + visible) rosterScroll = selectedRow - visible + 1;
       const waiting = all.filter((member) => member.state === "waiting").length;
       const models = [...new Set(all.flatMap((member) => member.model ? [flat(member.model)] : []))];
-      const out = [section(`Roster · ${all.length} members, ${waiting} waiting${models.length ? ` · ${models.join(", ")}` : ""}${memberQuery ? ` · matching "${flat(memberQuery)}"` : ""}`, focus === "roster")];
+      const spent = view.workers.some((worker) => worker.usage) ? ` · ${usageText(sumUsage(view.workers.map((worker) => worker.usage)))}` : "";
+      const out = [section(`Roster · ${all.length} members, ${waiting} waiting${spent}${models.length ? ` · ${models.join(", ")}` : ""}${memberQuery ? ` · matching "${flat(memberQuery)}"` : ""}`, focus === "roster")];
       if (!rows.length) out.push(fg("dim", "  No members match."));
       for (const row of rows.slice(rosterScroll, rosterScroll + visible)) {
         if (row.heading) out.push(fg("muted", `  ${row.heading}`));
         const cards = row.cards.map((member) => cardOf(member, focus === "roster"));
-        if (cards.length) for (let line = 0; line < 3; line++) out.push(cards.map((card) => clip(card[line]!, CARD_WIDTH)).join(" ".repeat(CARD_GAP)));
+        if (cards.length) for (let line = 0; line < cardLines(); line++) out.push(cards.map((card) => clip(card[line]!, CARD_WIDTH)).join(" ".repeat(CARD_GAP)));
       }
       return out;
     };

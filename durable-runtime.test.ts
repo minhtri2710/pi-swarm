@@ -346,6 +346,36 @@ test("a worker whose run hits a quota pauses, shows as paused, and a mention of 
   await on.session_shutdown({ reason: "quit" }, ctx);
 });
 
+test("status shows each worker's tokens, cost and context from its conversation, and the swarm's total", async () => {
+  const { default: swarm, Swarm } = await import("./index.ts");
+  const { fauxProvider, fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const { UsageDoc } = await import("@earendil-works/pi-durable");
+  const faux = fauxProvider({ models: [{ id: "faux-1", contextWindow: 1000 }] }), model = faux.getModel();
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {}, appendUsage: () => {} } as any);
+  const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  faux.setResponses([fauxAssistantMessage("done")]);
+  try {
+    await tools.swarm.execute("id", { action: "add", name: "scout", brief: "b", model: `${model.provider}/${model.id}` }, undefined, undefined, ctx);
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    while ((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers[0]!.status === "working") await new Promise((resolve) => setTimeout(resolve, 20));
+    const worker = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers[0]!;
+    const answered = (await runtime.harness.snapshot(UsageDoc, worker.conversationId as never, BACKGROUND_CONTEXT))!.models[`${model.provider}/${model.id}`]!;
+    // The faux model prices nothing: a tool's priced spend in the same ledger counts too.
+    const tool = { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 150, cost: { input: 0.5, output: 0.75, cacheRead: 0, cacheWrite: 0, total: 1.25 } };
+    await runtime.harness.commit(async (tx) => { (await tx.doc(UsageDoc, worker.conversationId as never)).tools.search = tool; }, BACKGROUND_CONTEXT);
+    const status = await tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
+    const [row, total] = status.content[0].text.split("\n");
+    const usage = status.details.usage[worker.id];
+    assert.deepEqual([usage.input, usage.output, usage.cost, usage.contextWindow], [answered.input + answered.cacheRead + answered.cacheWrite + 100, answered.output + 50, 1.25, 1000]);
+    assert.equal(usage.context, answered.totalTokens, "the context is the newest answer's");
+    assert.match(row, /^scout \(\w+\) · waiting · \S+ · ↑\S+ ↓\S+ · \$1\.25 · ctx \d+% of 1k$/);
+    assert.match(total, /^Total · ↑\S+ ↓\S+ · \$1\.25$/);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
 test("a post after a wait's deadline, before its wake reads the board, reaches the worker once", async () => {
   const { Harness, createRegistry, MemoryStorage } = await import("@earendil-works/pi-durable");
   const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");

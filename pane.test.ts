@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
-import { boardRows, mentionGraph, openSwarmPane, rosterOrder, searchPosts, unreadIndex, type PaneView } from "./pane.ts";
+import { boardRows, mentionGraph, openSwarmPane, rosterOrder, searchPosts, unreadIndex, usageLine, type PaneView } from "./pane.ts";
 import { formatClock } from "./swarm-utils.ts";
 
 const PAGE_DOWN = "\u001b[6~", PAGE_UP = "\u001b[5~", UP = "\u001b[A", DOWN = "\u001b[B", RIGHT = "\u001b[C", LEFT = "\u001b[D", ESC = "\u001b", TAB = "\t", ENTER = "\r";
@@ -129,6 +129,31 @@ test("the board shows the header, overview, roster, posts, message and footer, e
     assert.match(screen, /second line/);
     assert.ok(screen.includes(`Post 3/3 (seq #3 by Coder at ${formatClock(at(3, 30), true)}, `));
     assert.match(hintOf(pane.render(120)), /tab switch pane · enter hide message · space expand · p filter · \/ search · f follow · z zoom · t transcript · g graph/);
+  });
+});
+
+test("a card's usage line shows the context bar, the cost and the tokens, and drops the last columns on a narrow card", () => {
+  const usage = { input: 12_000, output: 3_400, cost: 0.12, context: 140_000, contextWindow: 200_000 };
+  assert.equal(usageLine(usage, 24), "██░70% $0.12 ↑12k↓3.4k");
+  assert.equal(usageLine(usage, 16), "██░70% $0.12");
+  assert.equal(usageLine(usage, 8), "██░70%");
+  assert.equal(usageLine(usage, 3), "");
+  assert.equal(usageLine({ input: 0, output: 0, cost: 0 }, 24), "░░░- $0.00 ↑0↓0", "an unknown context reads -");
+  const colours: string[] = [];
+  for (const context of [100_000, 150_000, 190_000]) usageLine({ ...usage, context }, 24, (color, text) => { if (text.includes("█")) colours.push(color); return text; });
+  assert.deepEqual(colours, ["success", "warning", "error"]);
+});
+
+test("the roster shows each worker's usage on its card and the swarm's total in its title, within the width", async () => {
+  const view = board();
+  view.workers[0]!.usage = { input: 12_000, output: 3_400, cost: 0.12, context: 140_000, contextWindow: 200_000 };
+  view.workers[1]!.usage = { input: 8_000, output: 600, cost: 1.88 };
+  await harness(view).run(async (pane) => {
+    for (const width of [120, 60]) for (const line of pane.render(width)) assert.ok(visibleWidth(line) <= width, `${width}: ${line}`);
+    const screen = plain(pane.render(120));
+    assert.match(screen, /Roster · 3 members, 0 waiting · ↑20k ↓4k · \$2\.00 · anthropic\/opus/);
+    assert.match(screen, /██░70% \$0\.12 ↑12k↓3\.4k/);
+    assert.match(screen, /░░░- \$1\.88 ↑8k↓600/);
   });
 });
 
