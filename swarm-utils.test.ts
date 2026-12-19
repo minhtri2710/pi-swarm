@@ -488,6 +488,15 @@ test("workerInstructions places shared static rules before worker-specific text 
   assert.match(a.slice(0, workerStartA), /action: "park"/);
 });
 
+test("workerInstructions omits brief text when brief is omitted or empty while keeping explicit brief unchanged", () => {
+  for (const omitted of [workerInstructions("api"), workerInstructions("api", ""), workerInstructions("api", "   ")]) {
+    assert.match(omitted, /You are swarm worker api\. Your brief is delivered in the first board message addressed to you\.\nOwn the PROBLEM it states/);
+    assert.doesNotMatch(omitted, /Your brief:/);
+  }
+  const explicit = workerInstructions("api", "ship auth");
+  assert.match(explicit, /You are swarm worker api\. Your brief: ship auth\nOwn the PROBLEM it states/);
+});
+
 test("P1.1 POST_KINDS, inferPostKind, hasEvidenceSource, kinds filter, and backward-compatible boardRow/boardLine formatting", () => {
   assert.deepEqual(POST_KINDS, ["brief", "evidence", "hypothesis", "contract", "blocker", "review", "fix", "result"]);
   assert.equal(inferPostKind("[evidence] src/a.ts:12"), "evidence");

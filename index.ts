@@ -541,7 +541,7 @@ async function addWorker(runtime: DurableRuntime, ctx: ExtensionContext, compact
   if (tree) { record.cwd = tree.cwd; if (tree.branch) record.branch = tree.branch; }
   if (detached) record.verifiedSha = detached.sha;
   const cwd = tree?.cwd ?? ctx.cwd;
-  const baseInstructions = workerInstructions(name, brief, detached ? undefined : tree?.branch, params.fork?.toLowerCase() === "coordinator" ? coordinatorContext(ctx) : undefined, projectRulesBlock(cwd), params.blind);
+  const baseInstructions = workerInstructions(name, undefined, detached ? undefined : tree?.branch, params.fork?.toLowerCase() === "coordinator" ? coordinatorContext(ctx) : undefined, projectRulesBlock(cwd), params.blind);
   const instructions = detached ? `${baseInstructions}\nYour working directory is a clean detached git worktree at commit ${detached.sha}.` : baseInstructions;
   // Everything after the worktree exists undoes it on failure, so a refused add leaves no checkout behind.
   try {
@@ -615,7 +615,7 @@ async function startBatch(runtime: DurableRuntime, ctx: ExtensionContext, settin
     for (const done of started) {
       await stopWorker(runtime, done.record).catch(() => {}); await done.tree?.undo();
       // The worktree is gone, so the stopped record must not point at it.
-      if (done.tree) await runtime.harness.commit(async (tx) => { const target = (await tx.doc(Swarm)).workers.find((item) => item.id === done.record.id); if (target) { delete target.cwd; delete target.branch; } }, BACKGROUND_CONTEXT).catch(() => {});
+      if (done.tree) await runtime.harness.commit(async (tx) => { const target = (await tx.doc(Swarm)).workers.find((item) => item.id === done.record.id); if (target) { delete target.cwd; delete target.branch; delete target.verifiedSha; } }, BACKGROUND_CONTEXT).catch(() => {});
     }
     throw error;
   }

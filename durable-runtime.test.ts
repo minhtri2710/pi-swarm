@@ -2232,3 +2232,77 @@ test("P1.3 park sleeps indefinitely on signal (mentionsOnly default true), survi
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("Wave 4: startBatch rollback deletes verifiedSha on failed detached verifier, and addWorker omits brief from instructions while admitBrief delivers it once", async () => {
+  const { mkdtemp, rm, writeFile, stat } = await import("node:fs/promises");
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const { tmpdir } = await import("node:os");
+  const { join, dirname, basename } = await import("node:path");
+  const { default: swarm, Swarm } = await import("./index.ts");
+  const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
+  const exec = promisify(execFile);
+  const git = async (cwd: string, ...args: string[]) => (await exec("git", args, { cwd })).stdout.trim();
+
+  const repo = await mkdtemp(join(tmpdir(), "pi-swarm-w4-"));
+  const worktreesDir = join(dirname(repo), `${basename(repo)}.swarm-worktrees`);
+  await git(repo, "init", "-b", "main");
+  await git(repo, "config", "user.email", "test@example.com");
+  await git(repo, "config", "user.name", "Test User");
+  await writeFile(join(repo, "a.txt"), "hello\n");
+  await git(repo, "add", "a.txt");
+  await git(repo, "commit", "-m", "feat: initial");
+  const sha = await git(repo, "rev-parse", "HEAD");
+
+  const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => [model], getAvailable: async () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), cwd: repo, model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  faux.setResponses([fauxAssistantMessage("verified")]);
+  try {
+    // 1. Initialize runtime, then fail the 2nd createConversation in a batch of 2 detached verifiers.
+    await tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    const origCreate = runtime.harness.createConversation.bind(runtime.harness);
+    let calls = 0;
+    let firstCwd = "";
+    (runtime.harness as any).createConversation = async (options: any, contextArg: any) => {
+      if (++calls === 2) throw new Error("boom on second worker");
+      return await origCreate(options, contextArg);
+    };
+    try {
+      await assert.rejects(tools.swarm.execute("id", { action: "add", name: "judge", brief: "check", model: spec, verifySha: sha, n: 2 }, undefined, undefined, ctx), /boom on second worker/);
+    } finally {
+      (runtime.harness as any).createConversation = origCreate;
+    }
+    const rolledBack = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers.find((w) => w.name === "judge-1")!;
+    assert.equal(rolledBack.status, "stopped");
+    assert.equal(rolledBack.cwd, undefined);
+    assert.equal(rolledBack.branch, undefined);
+    assert.equal(rolledBack.verifiedSha, undefined, "rollback must delete verifiedSha along with cwd and branch");
+    firstCwd = join(worktreesDir, `verify-judge-1-${rolledBack.id}`);
+    await assert.rejects(stat(firstCwd), /ENOENT/);
+
+    // 2. addWorker omits brief text from system instructions while admitBrief delivers it once on turn 1.
+    const sentinel = "UNIQUE_BRIEF_SENTINEL_4_9";
+    const added = await tools.swarm.execute("id", { action: "add", name: "scout", brief: sentinel, model: spec }, undefined, undefined, ctx);
+    const scout = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers.find((w) => w.id === added.details.id)!;
+    const deadline = Date.now() + 5000;
+    while ((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers.find((w) => w.id === scout.id)!.status === "working" && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    const conv = (await runtime.harness.conversation(scout.conversationId as any, BACKGROUND_CONTEXT))!;
+    const agent = await conv.agent(BACKGROUND_CONTEXT);
+    assert.ok(!agent.instructions?.includes(sentinel), "worker system instructions must not duplicate brief");
+    assert.match(agent.instructions ?? "", /Your brief is delivered in the first board message addressed to you\./);
+    const briefPosts = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.messages.filter((m) => m.requestId === `brief:${scout.id}`);
+    assert.equal(briefPosts.length, 1);
+    assert.match(briefPosts[0]!.text, new RegExp(sentinel));
+    const msgs = (await conv.context(BACKGROUND_CONTEXT)).messages;
+    const firstUserText = JSON.stringify(msgs.filter((m: any) => m.role === "user"));
+    assert.equal(firstUserText.split(sentinel).length - 1, 1, "admitBrief delivers brief exactly once on turn 1");
+  } finally {
+    await on.session_shutdown({ reason: "quit" }, ctx);
+    await rm(worktreesDir, { recursive: true, force: true });
+    await rm(repo, { recursive: true, force: true });
+  }
+});
