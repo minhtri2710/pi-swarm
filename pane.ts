@@ -2,6 +2,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { decodePrintableKey, getTerminalColorMode, matchesKey, replaceControlCharacters, truncateToWidth, visibleWidth, wrapTextWithAnsi, type KeybindingsManager } from "@earendil-works/pi-tui";
 import { DIAGRAM_FALLBACK, drawGraph } from "./graph.ts";
 import { renderHeaderBee, renderMemberBee, tintMember, type MemberBeeState } from "./sprites.ts";
+import { formatElapsed } from "@minhtri2710/pi-durable-shared/status";
 import { contextLevel, contextPercent, formatClock, formatCost, formatRelativeAge, formatTokens, sumUsage, usageText, type SwarmOverview, type WorkerUsage } from "./swarm-utils.ts";
 
 type PaneCall = { taskId: number; command: string; reason: string };
@@ -110,16 +111,19 @@ const highlight = (line: string, fg: Fg) => line.replace(/(`[^`]+`)|(?<!\w)(@[a-
 
 const CTX_BAR = 3;
 const CTX_COLOR = { ok: "success", warn: "warning", full: "error" } as const;
+/** The context bar and percent, green, yellow above 60%, red above 85%; `-` while the context is unknown. */
+function contextBar(percent: number | undefined, fg: Fg = (_color, text) => text): string {
+  const filled = percent === undefined ? 0 : Math.min(CTX_BAR, Math.round((percent / 100) * CTX_BAR));
+  const color = percent === undefined ? "dim" : CTX_COLOR[contextLevel(percent)];
+  return fg(color, "█".repeat(filled)) + fg("dim", "░".repeat(CTX_BAR - filled)) + fg(color, percent === undefined ? "-" : `${percent}%`);
+}
 /**
  * A card's usage line within `width`: the context bar and percent (green, yellow above 60%, red above 85%), the cost,
  * then `↑in ↓out`; a column that does not fit drops out, with every one after it.
  */
 export function usageLine(usage: WorkerUsage, width: number, fg: Fg = (_color, text) => text): string {
-  const percent = contextPercent(usage);
-  const filled = percent === undefined ? 0 : Math.min(CTX_BAR, Math.round((percent / 100) * CTX_BAR));
-  const color = percent === undefined ? "dim" : CTX_COLOR[contextLevel(percent)];
   const columns = [
-    [`${"█".repeat(filled)}${"░".repeat(CTX_BAR - filled)}${percent === undefined ? "-" : `${percent}%`}`, (text: string) => fg(color, text.slice(0, filled)) + fg("dim", text.slice(filled, CTX_BAR)) + fg(color, text.slice(CTX_BAR))],
+    [contextBar(contextPercent(usage)), () => contextBar(contextPercent(usage), fg)],
     [formatCost(usage.cost), (text: string) => text],
     [`↑${formatTokens(usage.input)}↓${formatTokens(usage.output)}`, (text: string) => fg("dim", text)],
   ] as const;
@@ -583,4 +587,130 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
       dispose() { closed = true; syncTranscript(); pause(); unsubscribe(); },
     };
   }, { overlay: true, overlayOptions: { anchor: "center", width: "96%", minWidth: 60, maxHeight: "96%", margin: 1 } });
+}
+
+/** One member in the triage: the stall rules that hold for it, every member that waits on it, and where it stands. */
+export type TriageMember = { key: string; name: string; status: string; active: boolean; rules: readonly string[]; waiters: readonly string[]; usage?: WorkerUsage; contextPercent?: number; lastReadSeq: number; unread: number; lastPost?: Pick<PaneMessage, "seq" | "text" | "timestamp"> };
+/** `stall`: the open stall, the member it is about and since when; `members`: the coordinator, then each live worker. */
+export type TriageView = { stall?: { subject: string; text: string; since: string }; members: TriageMember[] };
+/** What the triage reads and does; each action resolves to a short result for its note. */
+export type TriageSource = Pick<PaneSource, "subscribe" | "watchTranscript" | "stop"> & {
+  load(): Promise<TriageView>;
+  /** Hands the member its unread posts that name it, as one input. */
+  deliver(key: string): Promise<string>;
+  /** Posts a `[stall]` reminder naming the member, as `monitor`. */
+  nudge(key: string): Promise<string>;
+  /** Starts a compaction of the member's context. */
+  compact(key: string): Promise<string>;
+};
+/** The members in triage order: the stall's subject, then those with a rule that holds, then the rest, each in view order. */
+export function triageOrder<T extends Pick<TriageMember, "name" | "rules">>(members: readonly T[], subject?: string): T[] {
+  const rank = (member: T) => member.name.toLowerCase() === subject?.toLowerCase() ? 0 : member.rules.length ? 1 : 2;
+  return [...members].sort((a, b) => rank(a) - rank(b));
+}
+
+/**
+ * The stall triage: the open stall and how long it has held, then each member with the rules that fired for it, how
+ * many wait on it, its context, read cursor and last post. On the selected member u delivers its unread posts, n nudges
+ * it, c compacts its context, x then y stops a worker, t shows a worker's transcript.
+ */
+export async function openTriagePane(ctx: ExtensionContext, source: TriageSource) {
+  if (ctx.mode !== "tui") {
+    ctx.ui.notify("The stall triage requires interactive mode; use /swarm status.", "error");
+    return;
+  }
+  let view = await source.load();
+  await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
+    const fg: Fg = (color, text) => theme.fg(color as never, text);
+    let selectedKey = triageOrder(view.members, view.stall?.subject)[0]?.key, note = "", closed = false, confirming: string | undefined;
+    let transcriptOn = false, transcript: string[] | undefined, stopTranscript: (() => void) | undefined, watchedKey: string | undefined;
+    const ordered = () => triageOrder(view.members, view.stall?.subject);
+    const selected = () => view.members.find((member) => member.key === selectedKey) ?? ordered()[0];
+    const syncTranscript = () => {
+      const member = selected(), want = !closed && transcriptOn && member && member.key !== COORDINATOR ? member.key : undefined;
+      if (want === watchedKey) return;
+      stopTranscript?.(); stopTranscript = undefined; transcript = undefined; watchedKey = want;
+      if (want === undefined) return;
+      stopTranscript = source.watchTranscript(want, (update) => {
+        if (watchedKey !== want) return;
+        transcript = "lines" in update ? update.lines.flatMap((line) => line.split("\n")) : [`Could not load the transcript: ${update.error instanceof Error ? update.error.message : String(update.error)}`];
+        tui.requestRender();
+      });
+    };
+    let reloading = false, reloadAgain = false;
+    const reload = () => {
+      if (reloading) { reloadAgain = true; return; }
+      reloading = true;
+      void source.load().then((next) => {
+        if (closed) return;
+        view = next;
+        if (!view.members.some((member) => member.key === selectedKey)) selectedKey = ordered()[0]?.key;
+        if (confirming && !view.members.find((member) => member.key === confirming)?.active) confirming = undefined;
+        syncTranscript();
+        tui.requestRender();
+      }).catch((error) => { if (!closed) { note = `Reload failed: ${error instanceof Error ? error.message : String(error)}`; tui.requestRender(); } })
+        .finally(() => { reloading = false; if (reloadAgain && !closed) { reloadAgain = false; reload(); } });
+    };
+    const unsubscribe = source.subscribe(reload);
+    const act = (label: string, run: () => Promise<string | void>) => {
+      note = `${label}...`;
+      void run().then((result) => { note = result ? `${label}: ${result}` : label; }, (error) => { note = `${label} failed: ${error instanceof Error ? error.message : String(error)}`; }).finally(() => { reload(); tui.requestRender(); });
+    };
+    const memberLines = (member: TriageMember, chosen: boolean): string[] => {
+      const percent = member.usage ? contextPercent(member.usage) : member.contextPercent;
+      const post = member.lastPost ? `last #${member.lastPost.seq}${member.lastPost.timestamp ? ` ${formatRelativeAge(member.lastPost.timestamp)}` : ""}: ${flat(member.lastPost.text)}` : "no posts yet";
+      const head = `${chosen ? "▸" : " "} ${flat(member.name)} · ${member.status} · ctx ${contextBar(percent, fg)} · read #${member.lastReadSeq}${member.unread ? fg("warning", ` (${member.unread} unread)`) : ""} · ${fg("dim", post)}`;
+      const why = member.rules.length ? fg("warning", member.rules.map(flat).join(" · ")) : fg("dim", "no rule fired");
+      const waiters = member.waiters.length ? fg("accent", ` · ${member.waiters.length} waiting on it: ${member.waiters.map(flat).join(", ")}`) : "";
+      return [chosen ? fg("accent", head) : head, `    ${why}${waiters}`];
+    };
+    return {
+      render(width: number): string[] {
+        const inner = Math.max(1, width - 4);
+        const border = (text: string) => fg("borderAccent", text);
+        const row = (text: string) => `${border("│")} ${clip(text, inner)} ${border("│")}`;
+        const rule = () => border(`├${"─".repeat(inner + 2)}┤`);
+        const height = Math.max(12, Math.floor(tui.terminal.rows * 0.9) - 2);
+        const stall = view.stall, member = selected();
+        const heading = stall ? fg("warning", `⚠ stall @${flat(stall.subject)} for ${formatElapsed(Date.now() - Date.parse(stall.since))}: ${flat(stall.text)}`) : fg("success", "No open stall.");
+        const top = [border(`╭${"─".repeat(inner + 2)}╮`), row(fg("accent", "Stall triage")), row(heading), rule()];
+        const keyHints = ["↑/↓ select", "u deliver unread", "n nudge", "c compact", member?.active ? "x stop" : "", member && member.key !== COORDINATOR ? (transcriptOn ? "t members" : "t transcript") : "", `${keys(keybindings, "tui.select.cancel")} close`].filter(Boolean).join(" · ");
+        const hint = confirming && confirming === member?.key ? fg("warning", `Stop worker ${flat(member.name)}? y/n`) : fg("dim", keyHints);
+        const bottom = [rule(), ...(note ? [row(fg("dim", flat(note)))] : []), ...wrapTextWithAnsi(hint, inner).map(row), border(`╰${"─".repeat(inner + 2)}╯`)];
+        const room = Math.max(4, height - top.length - bottom.length);
+        let body: string[];
+        if (transcriptOn && member && member.key !== COORDINATOR) {
+          const lines = transcript ? transcript.flatMap((line) => linesOf(line).flatMap((part) => wrap(highlight(part, fg), inner - 2))) : [fg("dim", "Loading...")];
+          body = [fg("accent", `Transcript · ${flat(member.name)}`), ...lines.slice(-(room - 1)).map((line) => "  " + line)];
+        } else body = ordered().flatMap((item) => memberLines(item, item.key === member?.key));
+        return [...top, ...[...body.slice(0, room), ...Array.from({ length: Math.max(0, room - body.length) }, () => "")].map(row), ...bottom];
+      },
+      handleInput(data: string): void {
+        const member = selected();
+        if (confirming) {
+          const key = confirming;
+          confirming = undefined;
+          if (matchesKey(data, "y") && member?.key === key && member.active) act(`Stopping ${flat(member.name)}`, () => source.stop(key));
+          tui.requestRender();
+          return;
+        }
+        const list = ordered(), at = list.findIndex((item) => item.key === member?.key);
+        if (keybindings.matches(data, "tui.select.cancel")) { done(); return; }
+        else if (keybindings.matches(data, "tui.select.up") || keybindings.matches(data, "tui.select.down")) {
+          const next = list[Math.max(0, Math.min(list.length - 1, at + (keybindings.matches(data, "tui.select.up") ? -1 : 1)))];
+          if (next) selectedKey = next.key;
+          syncTranscript();
+        } else if (!member) return;
+        else if (matchesKey(data, "u")) act(`Delivered to ${flat(member.name)}`, () => source.deliver(member.key));
+        else if (matchesKey(data, "n")) act(`Nudged ${flat(member.name)}`, () => source.nudge(member.key));
+        else if (matchesKey(data, "c")) act(`Compacting ${flat(member.name)}`, () => source.compact(member.key));
+        else if (matchesKey(data, "x") && member.active) confirming = member.key;
+        else if (matchesKey(data, "t") && member.key !== COORDINATOR) { transcriptOn = !transcriptOn; syncTranscript(); }
+        else return;
+        tui.requestRender();
+      },
+      invalidate() {},
+      dispose() { closed = true; transcriptOn = false; syncTranscript(); unsubscribe(); },
+    };
+  }, { overlay: true, overlayOptions: { anchor: "center", width: "90%", minWidth: 60, maxHeight: "90%", margin: 1 } });
 }

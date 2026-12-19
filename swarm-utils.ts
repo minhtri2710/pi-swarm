@@ -114,28 +114,84 @@ export function coordinatorDigest(entries: readonly { type?: string; message?: {
   return kept.join("\n\n");
 }
 
-type StallInput = { workers: readonly { name: string; status: WorkerSubmission["status"]; lastError?: string; joined?: number; lastPostSeq?: number }[]; messages: readonly BoardMessage[]; sequence: number; coordinatorLastReadSeq: number; coordinatorSeen: readonly number[]; coordinatorBusy: boolean; waiting: ReadonlySet<string> };
-/** `escalate`: the coordinator's note for when the member a ping names was reminded once and still has not answered. */
-export type Stall = { target: string; sig: string; text: string; escalate?: string };
+/** The same tool call failing again and again at the end of a worker's transcript: its tool, how many times, and the entry of the first. */
+export type Loop = { tool: string; count: number; from: number };
+/** One tool result of a transcript, oldest first; `args` is the call's arguments as JSON, unknown when the call is out of view. */
+export type ToolOutcome = { entry: number; name: string; args?: string; error: boolean };
+/** How many times in a row the same call must fail before the worker counts as looping. */
+export const LOOP_REPEATS = 3;
+/** A transcript entry as `toolOutcomes` reads it: its id and the model messages it holds. */
+type TranscriptEntry = { id: number; model?: readonly { role?: string; content?: unknown; toolCallId?: string; toolName?: string; isError?: boolean }[] };
+/** Every tool result of `entries` (oldest first), each with its call's arguments when the call is among them. */
+export function toolOutcomes(entries: readonly TranscriptEntry[]): ToolOutcome[] {
+  const args = new Map<string, string>(), out: ToolOutcome[] = [];
+  for (const entry of entries) for (const message of entry.model ?? []) {
+    if (message.role === "assistant" && Array.isArray(message.content)) {
+      for (const part of message.content as { type?: string; id?: string; arguments?: unknown }[]) if (part?.type === "toolCall" && part.id) args.set(part.id, JSON.stringify(part.arguments ?? {}));
+    } else if (message.role === "toolResult" && message.toolName) out.push({ entry: entry.id, name: message.toolName, args: message.toolCallId === undefined ? undefined : args.get(message.toolCallId), error: message.isError === true });
+  }
+  return out;
+}
+/** The run of identical failing calls that ends `results`, when it is at least `LOOP_REPEATS` long. */
+export function loopOf(results: readonly ToolOutcome[]): Loop | undefined {
+  const last = results.at(-1);
+  if (!last?.error || last.args === undefined) return undefined;
+  let count = 0, from = last.entry;
+  for (const result of [...results].reverse()) {
+    if (!result.error || result.name !== last.name || result.args !== last.args) break;
+    count += 1; from = result.entry;
+  }
+  return count >= LOOP_REPEATS ? { tool: last.name, count, from } : undefined;
+}
+
+type StallInput = { workers: readonly { name: string; status: WorkerSubmission["status"]; lastError?: string; joined?: number; lastPostSeq?: number; loop?: Loop }[]; messages: readonly BoardMessage[]; sequence: number; coordinatorLastReadSeq: number; coordinatorSeen: readonly number[]; coordinatorBusy: boolean; waiting: ReadonlySet<string> };
+/** `subject`: the member that is stuck; `escalate`: the coordinator's note for when the member a ping names was reminded once and still has not answered. */
+export type Stall = { target: string; subject: string; sig: string; text: string; escalate?: string };
+/** Worker posts the coordinator has neither read nor been shown. */
+export const unreadByCoordinator = (input: Pick<StallInput, "messages" | "coordinatorLastReadSeq" | "coordinatorSeen">) => {
+  const seen = new Set(input.coordinatorSeen);
+  return input.messages.filter((message) => message.seq > input.coordinatorLastReadSeq && !seen.has(message.seq) && message.workerId !== "coordinator" && message.workerId !== "monitor");
+};
+/** The newest post naming `worker` since its own last post, which it never answered; the monitor's notes do not count. */
+const unansweredPing = (worker: StallInput["workers"][number], messages: readonly BoardMessage[]) => messages.findLast((message) => message.seq > (worker.lastPostSeq ?? worker.joined ?? 0) && message.workerId !== "monitor" && message.workerId.toLowerCase() !== worker.name.toLowerCase() && mentions(message, worker.name));
 /**
- * Whether the swarm is stuck: nobody works (a worker in a board wait is idle), and either the coordinator has unread
- * posts, a member was named and never answered, or everyone is just quiet. `dormant`: nothing left to watch (no live
- * worker, or the coordinator posted [done]). A member's answer is judged by its last post, not by its wait.
- * shortcut: workers waiting on each other in a cycle are reported as the general idle case, not named.
+ * Each stall rule that holds for a member, by lowercased name, as the triage panel lists them: the coordinator's unread
+ * posts, and a live worker's loop, failure or pause, and unanswered mention.
  */
+export function stallRules(input: StallInput): Map<string, string[]> {
+  const rules = new Map<string, string[]>();
+  const add = (name: string, rule: string) => rules.set(name.toLowerCase(), [...rules.get(name.toLowerCase()) ?? [], rule]);
+  const unread = unreadByCoordinator(input).length;
+  if (unread) add("coordinator", `unread: ${unread} post${unread === 1 ? "" : "s"}`);
+  for (const worker of input.workers.filter((item) => item.status !== "stopped")) {
+    if (worker.loop) add(worker.name, `looping: ${oneLine(worker.loop.tool, 64)} failed ${worker.loop.count}× in a row`);
+    if (worker.status === "failed") add(worker.name, isPaused(worker) ? "paused" : "failed");
+    const ping = unansweredPing(worker, input.messages);
+    if (ping) add(worker.name, `unanswered: #${ping.seq}`);
+  }
+  return rules;
+}
 /** The most post numbers one [stall] note names: the whole list could pass the board's 8000-character limit and the note would never post. */
 const MAX_STALL_SEQS = 20;
+/**
+ * Whether the swarm is stuck: a worker repeats the same failing tool call (`loop`, even while it works), or nobody works
+ * (a worker in a board wait is idle), and either the coordinator has unread posts, a member was named and never answered,
+ * or everyone is just quiet. `dormant`: nothing left to watch (no live worker, or the coordinator posted [done]). A
+ * member's answer is judged by its last post, not by its wait.
+ * shortcut: workers waiting on each other in a cycle are reported as the general idle case, not named.
+ */
 export function evaluateStall(input: StallInput): Stall | "dormant" | undefined {
   const live = input.workers.filter((worker) => worker.status !== "stopped");
   // A [done] ends the watch only if it came after the newest live worker joined: an earlier one belongs to earlier work.
   const joined = Math.max(0, ...live.map((worker) => worker.joined ?? 0));
   if (!live.length || input.messages.some((message) => message.seq > joined && message.workerId === "coordinator" && /\[done\]/i.test(message.text))) return "dormant";
+  const looping = live.find((worker) => worker.loop);
+  if (looping) return { target: "coordinator", subject: looping.name, sig: `looping:${looping.name.toLowerCase()}:${looping.loop!.from}`, text: `@coordinator [stall] ${looping.name} is looping: ${oneLine(looping.loop!.tool, 64)} failed ${looping.loop!.count} times in a row with the same arguments; steer it (swarm post) or stop it.` };
   if (input.coordinatorBusy || live.some((worker) => worker.status === "working" && !input.waiting.has(worker.name.toLowerCase()))) return undefined;
-  const seen = new Set(input.coordinatorSeen);
-  const unread = input.messages.filter((message) => message.seq > input.coordinatorLastReadSeq && !seen.has(message.seq) && message.workerId !== "coordinator" && message.workerId !== "monitor");
-  if (unread.length) return { target: "coordinator", sig: `unread:${unread.at(-1)!.seq}`, text: `@coordinator [stall] unread board posts: ${unread.length > MAX_STALL_SEQS ? `${unread.length} posts, the newest #${unread.slice(-MAX_STALL_SEQS).map((message) => message.seq).join(", #")}` : `#${unread.map((message) => message.seq).join(", #")}`}.` };
+  const unread = unreadByCoordinator(input);
+  if (unread.length) return { target: "coordinator", subject: "coordinator", sig: `unread:${unread.at(-1)!.seq}`, text: `@coordinator [stall] unread board posts: ${unread.length > MAX_STALL_SEQS ? `${unread.length} posts, the newest #${unread.slice(-MAX_STALL_SEQS).map((message) => message.seq).join(", #")}` : `#${unread.map((message) => message.seq).join(", #")}`}.` };
   const pings = live.flatMap((worker) => {
-    const ping = input.messages.findLast((message) => message.seq > (worker.lastPostSeq ?? worker.joined ?? 0) && message.workerId !== "monitor" && message.workerId.toLowerCase() !== worker.name.toLowerCase() && mentions(message, worker.name));
+    const ping = unansweredPing(worker, input.messages);
     return ping ? [{ worker, ping }] : [];
   });
   // A failed or paused worker cannot answer, and a steer to it would only repeat the failure: the coordinator must act,
@@ -143,13 +199,13 @@ export function evaluateStall(input: StallInput): Stall | "dormant" | undefined 
   const failed = pings.find(({ worker }) => worker.status === "failed");
   if (failed) {
     const paused = isPaused(failed.worker), name = failed.worker.name;
-    return { target: "coordinator", sig: `${paused ? "paused" : "failed"}:${name.toLowerCase()}:${failed.ping.seq}`, text: `@coordinator [stall] ${name} ${paused ? `is paused (${QUOTA_LABEL})` : "failed"} and never answered #${failed.ping.seq}; switch its model (swarm model) or stop it.` };
+    return { target: "coordinator", subject: name, sig: `${paused ? "paused" : "failed"}:${name.toLowerCase()}:${failed.ping.seq}`, text: `@coordinator [stall] ${name} ${paused ? `is paused (${QUOTA_LABEL})` : "failed"} and never answered #${failed.ping.seq}; switch its model (swarm model) or stop it.` };
   }
   if (pings.length) {
     const { worker, ping } = pings[0];
-    return { target: worker.name, sig: `mention:${worker.name.toLowerCase()}:${ping.seq}`, text: `@${worker.name} [stall] #${ping.seq} names you and has no answer.`, escalate: `@coordinator [stall] ${worker.name} was reminded of #${ping.seq} and still has not answered; steer it (swarm post) or stop it.` };
+    return { target: worker.name, subject: worker.name, sig: `mention:${worker.name.toLowerCase()}:${ping.seq}`, text: `@${worker.name} [stall] #${ping.seq} names you and has no answer.`, escalate: `@coordinator [stall] ${worker.name} was reminded of #${ping.seq} and still has not answered; steer it (swarm post) or stop it.` };
   }
-  return { target: "coordinator", sig: `idle:${input.sequence}`, text: `@coordinator [stall] no one is working at #${input.sequence}: ${live.map((worker) => `${worker.name} ${displayStatus(worker)}${input.waiting.has(worker.name.toLowerCase()) ? " (waiting)" : ""}`).join(", ")}.` };
+  return { target: "coordinator", subject: "coordinator", sig: `idle:${input.sequence}`, text: `@coordinator [stall] no one is working at #${input.sequence}: ${live.map((worker) => `${worker.name} ${displayStatus(worker)}${input.waiting.has(worker.name.toLowerCase()) ? " (waiting)" : ""}`).join(", ")}.` };
 }
 
 export const STALL_REPEAT_TICKS = 3, STALL_MAX_ALERTS = 3, STALL_DORMANT_TICKS = 5;
@@ -169,8 +225,36 @@ export function stallStep(history: StallHistory, verdict: Stall | "dormant" | un
   if (!verdict) return { history: next };
   const seen = history.posted[verdict.sig];
   if (seen && (seen.count >= STALL_MAX_ALERTS || tick - seen.tick < STALL_REPEAT_TICKS)) return { history: next };
-  const post = seen && verdict.escalate ? { target: "coordinator", sig: verdict.sig, text: verdict.escalate } : verdict;
+  const post = seen && verdict.escalate ? { target: "coordinator", subject: verdict.subject, sig: verdict.sig, text: verdict.escalate } : verdict;
   return { history: { ...next, posted: { ...history.posted, [verdict.sig]: { count: (seen?.count ?? 0) + 1, tick } } }, post };
+}
+
+/**
+ * Who waits on whom: a member whose newest post names others (directly or by @group, not @all) waits on each of them
+ * that has not posted since. Keyed by lowercased name.
+ */
+export function waitEdges(members: readonly { name: string; joined?: number }[], messages: readonly Pick<BoardMessage, "seq" | "workerId" | "mentions">[]): Map<string, string[]> {
+  const last = new Map(members.map((member) => [member.name.toLowerCase(), messages.findLast((message) => message.seq > (member.joined ?? 0) && message.workerId.toLowerCase() === member.name.toLowerCase())] as const));
+  const edges = new Map<string, string[]>();
+  for (const [name, post] of last) {
+    if (!post) continue;
+    const named = { mentions: post.mentions.filter((mention) => mention !== "all") };
+    const on = [...last.keys()].filter((other) => other !== name && mentions(named, other) && (last.get(other)?.seq ?? 0) < post.seq);
+    if (on.length) edges.set(name, on);
+  }
+  return edges;
+}
+/**
+ * Every member that waits on `target`, directly or through a chain of waits, by name. A wait points at a member whose
+ * last post is older, so the waits hold no cycle.
+ */
+export function waitersOn(target: string, edges: ReadonlyMap<string, readonly string[]>): string[] {
+  const goal = target.toLowerCase(), found = new Set<string>(), queue = [goal];
+  while (queue.length) {
+    const next = queue.shift()!;
+    for (const [from, to] of edges) if (!found.has(from) && to.includes(next)) { found.add(from); queue.push(from); }
+  }
+  return [...found].sort();
 }
 
 /** What every brief names, in the words the coordinator is told to use: the same four parts the worker's rules refer to. */
@@ -257,11 +341,11 @@ const usageCell = (usage: WorkerUsage) => {
  * state, its context and cost once `usage` has them, and latest post, working ones first, then the whole swarm's spend.
  * `approval` names the workers whose call pi-guards parked.
  */
-export function widgetLines(state: { title?: string; workers: readonly (OverviewWorker & { lastError?: string; startedAt?: string })[]; messages: readonly BoardMessage[]; usage?: Readonly<Record<string, WorkerUsage>> }, approval: ReadonlySet<string> = new Set(), nowMs = Date.now(), paint: (kind: WidgetKind, text: string) => string = (_kind, text) => text): string[] {
+export function widgetLines(state: { title?: string; stall?: string; workers: readonly (OverviewWorker & { lastError?: string; startedAt?: string })[]; messages: readonly BoardMessage[]; usage?: Readonly<Record<string, WorkerUsage>> }, approval: ReadonlySet<string> = new Set(), nowMs = Date.now(), paint: (kind: WidgetKind, text: string) => string = (_kind, text) => text): string[] {
   const live = state.workers.filter((worker) => worker.status !== "stopped");
   if (!live.length) return [];
   const latest = state.messages.at(-1);
-  const head = [`● Swarm(${oneLine(state.title ?? "swarm", 60)})`, ...(latest ? [`${latest.workerId}: ${oneLine(latest.text, 80)}`] : []), `${state.messages.length} posts`, "alt+s board · alt+x dismiss"].join(" · ");
+  const head = [`● Swarm(${oneLine(state.title ?? "swarm", 60)})`, ...(state.stall ? [stallBadge(state.stall)] : []), ...(latest ? [`${latest.workerId}: ${oneLine(latest.text, 80)}`] : []), `${state.messages.length} posts`, "alt+s board · alt+x dismiss"].join(" · ");
   const stateOf = (worker: OverviewWorker) => worker.status === "working" && approval.has(worker.id) ? "approval" : displayStatus(worker);
   const rows = [...live].sort((a, b) => ORDER.indexOf(stateOf(a)) - ORDER.indexOf(stateOf(b))).map((worker) => {
     const label = stateOf(worker) as Exclude<ReturnType<typeof stateOf>, "stopped">, post = postOf(worker, state.messages);
@@ -277,13 +361,15 @@ export function widgetLines(state: { title?: string; workers: readonly (Overview
   const total = state.usage && state.workers.some((worker) => state.usage![worker.id]) ? [paint("usage", `  Σ ${usageText(sumUsage(state.workers.map((worker) => state.usage![worker.id])))}`)] : [];
   return [paint("header", head), ...(hidden > 0 ? [...rows.slice(0, MAX_WIDGET_WORKERS - 1), paint("more", `  … ${hidden + 1} more`)] : rows), ...total];
 }
-/** The status bar text for live workers and `approvals` parked calls; a quota pause counts apart from a failure. */
-export function statusBar(workers: readonly Pick<WorkerSubmission, "status" | "lastError">[], approvals = 0): string | undefined {
+/** What the widget and the status bar show while a stall of `subject` is open. */
+const stallBadge = (subject: string) => `⚠ stall @${oneLine(subject, 48)} · alt+t`;
+/** The status bar text for live workers, `approvals` parked calls and the open stall's subject; a quota pause counts apart from a failure. */
+export function statusBar(workers: readonly Pick<WorkerSubmission, "status" | "lastError">[], approvals = 0, stall?: string): string | undefined {
   const live = workers.filter((worker) => worker.status !== "stopped");
   if (!live.length) return undefined;
   const count = (status: string) => live.filter((worker) => displayStatus(worker) === status).length;
   const paused = count("paused"), failed = count("failed");
-  return `swarm ${[approvals ? `${approvals} approval` : "", `${count("working")} working`, paused ? `${paused} paused` : "", failed ? `${failed} failed` : ""].filter(Boolean).join(" · ")} · /swarm`;
+  return `swarm ${[approvals ? `${approvals} approval` : "", `${count("working")} working`, paused ? `${paused} paused` : "", failed ? `${failed} failed` : "", stall ? stallBadge(stall) : ""].filter(Boolean).join(" · ")} · /swarm`;
 }
 /**
  * The board's overview: how many workers are in each state, then each worker with its state and latest board post,

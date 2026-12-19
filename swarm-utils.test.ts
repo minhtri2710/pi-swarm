@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isPaused, displayStatus, statusBar, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, BRIEF_DISCIPLINE, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, widgetLines, formatTokens, formatCost, contextPercent, contextLevel, usageText } from "./swarm-utils.ts";
+import { isPaused, displayStatus, statusBar, loopOf, stallRules, toolOutcomes, waitEdges, waitersOn, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, BRIEF_DISCIPLINE, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, widgetLines, formatTokens, formatCost, contextPercent, contextLevel, usageText } from "./swarm-utils.ts";
 
 const rows = [
   { seq: 1, id: "a", workerId: "lead", text: "hello", mentions: ["worker"], timestamp: "now" },
@@ -107,20 +107,20 @@ test("a stall names unread posts, then an unanswered mention judged by the membe
   assert.equal(stall({ coordinatorBusy: true }), undefined);
   assert.equal(stall({ workers: [{ name: "builder", status: "working" }] }), undefined, "a worker that works is not stuck");
   assert.equal((stall({ workers: [{ name: "builder", status: "working" }], waiting: new Set(["builder"]) }) as Stall).sig, "idle:0", "a worker parked in a board wait is idle");
-  assert.deepEqual(stall({ messages: board([1, "builder", "done with parser"]), sequence: 1 }), { target: "coordinator", sig: "unread:1", text: "@coordinator [stall] unread board posts: #1." });
+  assert.deepEqual(stall({ messages: board([1, "builder", "done with parser"]), sequence: 1 }), { target: "coordinator", subject: "coordinator", sig: "unread:1", text: "@coordinator [stall] unread board posts: #1." });
   // Read by the coordinator, but verifier was asked and never answered: its own last post decides, not its wait.
   const asked = board([1, "builder", "@verifier please check"], [2, "builder", "ok"]);
-  assert.deepEqual(stall({ messages: asked, sequence: 2, coordinatorLastReadSeq: 2 }), { target: "verifier", sig: "mention:verifier:1", text: "@verifier [stall] #1 names you and has no answer.", escalate: "@coordinator [stall] verifier was reminded of #1 and still has not answered; steer it (swarm post) or stop it." });
+  assert.deepEqual(stall({ messages: asked, sequence: 2, coordinatorLastReadSeq: 2 }), { target: "verifier", subject: "verifier", sig: "mention:verifier:1", text: "@verifier [stall] #1 names you and has no answer.", escalate: "@coordinator [stall] verifier was reminded of #1 and still has not answered; steer it (swarm post) or stop it." });
   const answered = board([1, "builder", "@verifier please check"], [2, "verifier", "checked"]);
   // The board records each author's last post on its worker, as the monitor reads it.
   const workers = [{ name: "builder", status: "waiting" as const, lastPostSeq: 1 }, { name: "verifier", status: "waiting" as const, lastPostSeq: 2 }];
   assert.equal((stall({ workers, messages: answered, sequence: 2, coordinatorLastReadSeq: 2 }) as Stall).sig, "idle:2");
   // A failed worker cannot answer a mention: the coordinator is told, not the worker.
   const failedWorkers = [{ name: "builder", status: "waiting" as const }, { name: "verifier", status: "failed" as const }];
-  assert.deepEqual(stall({ workers: failedWorkers, messages: asked, sequence: 2, coordinatorLastReadSeq: 2 }), { target: "coordinator", sig: "failed:verifier:1", text: "@coordinator [stall] verifier failed and never answered #1; switch its model (swarm model) or stop it." });
+  assert.deepEqual(stall({ workers: failedWorkers, messages: asked, sequence: 2, coordinatorLastReadSeq: 2 }), { target: "coordinator", subject: "verifier", sig: "failed:verifier:1", text: "@coordinator [stall] verifier failed and never answered #1; switch its model (swarm model) or stop it." });
   // A quota-paused worker is not pinged either: the coordinator hears it is paused.
   const pausedWorkers = [{ name: "builder", status: "waiting" as const }, { name: "verifier", status: "failed" as const, lastError: "quota or rate limit: 429" }];
-  assert.deepEqual(stall({ workers: pausedWorkers, messages: asked, sequence: 2, coordinatorLastReadSeq: 2 }), { target: "coordinator", sig: "paused:verifier:1", text: "@coordinator [stall] verifier is paused (quota or rate limit) and never answered #1; switch its model (swarm model) or stop it." });
+  assert.deepEqual(stall({ workers: pausedWorkers, messages: asked, sequence: 2, coordinatorLastReadSeq: 2 }), { target: "coordinator", subject: "verifier", sig: "paused:verifier:1", text: "@coordinator [stall] verifier is paused (quota or rate limit) and never answered #1; switch its model (swarm model) or stop it." });
   assert.match((stall({ workers: pausedWorkers, sequence: 2 }) as Stall).text, /verifier paused\.$/);
   // A live member's unanswered ping earlier in the list does not hide the failed one.
   const both = board([1, "coordinator", "@builder build"], [2, "coordinator", "@verifier check"]);
@@ -148,14 +148,14 @@ test("only the coordinator's lines lack the peer prefix, and a batch with a peer
 });
 
 test("ticks with a worker working do not count toward dormancy", () => {
-  const verdict: Stall = { target: "coordinator", sig: "idle:5", text: "t" };
+  const verdict: Stall = { target: "coordinator", subject: "coordinator", sig: "idle:5", text: "t" };
   let history: StallHistory = { tick: 0, posted: {}, unchanged: 0, sequence: 5 };
   for (let tick = 1; tick <= STALL_DORMANT_TICKS + 2; tick++) { const step = stallStep(history, verdict, 5, true); history = step.history; assert.equal(step.dormant, undefined); }
   assert.equal(stallStep(history, verdict, 5, false).history.unchanged, 1);
 });
 
 test("a stall is not repeated on consecutive ticks, at most three times, and the watch ends when the board stands still", () => {
-  const verdict: Stall = { target: "coordinator", sig: "idle:5", text: "t" };
+  const verdict: Stall = { target: "coordinator", subject: "coordinator", sig: "idle:5", text: "t" };
   // The board does not move, as in a real stall: tick 1 posts, 2 and 3 fall inside the repeat window, 4 repeats.
   let history: StallHistory = { tick: 0, posted: {}, unchanged: 0, sequence: 4 };
   const outcome: string[] = [];
@@ -177,7 +177,7 @@ test("a stall is not repeated on consecutive ticks, at most three times, and the
   for (let i = 1; i <= 12; i++) { const step = stallStep(capped, verdict, i); capped = step.history; if (step.post) count++; }
   assert.equal(count, 3);
   // A reminded member that still does not answer goes to the coordinator on the repeat, before the board goes dormant.
-  const ping: Stall = { target: "verifier", sig: "mention:verifier:1", text: "@verifier remind", escalate: "@coordinator escalate" };
+  const ping: Stall = { target: "verifier", subject: "verifier", sig: "mention:verifier:1", text: "@verifier remind", escalate: "@coordinator escalate" };
   let quiet: StallHistory = { tick: 0, posted: {}, unchanged: 0, sequence: 1 };
   const posts: (string | undefined)[] = [];
   for (let tick = 1; tick <= STALL_DORMANT_TICKS; tick++) { const step = stallStep(quiet, ping, 1); quiet = step.history; posts.push(step.dormant ? "dormant" : step.post && `${step.post.target}:${step.post.text}`); }
@@ -354,4 +354,42 @@ test("a post naming @coordinator does not stall-ping a worker named coordinator-
 
 test("every worker that has not been stopped can be stopped, a failed one included", () => {
   assert.deepEqual((["working", "waiting", "failed", "stopped"] as const).filter(isStoppable), ["working", "waiting", "failed"]);
+});
+
+test("a worker repeating the same failing tool call three times is looping, which the stall names before anything else", () => {
+  const call = (id: string, args: object) => ({ role: "assistant", content: [{ type: "toolCall", id, name: "bash", arguments: args }] });
+  const result = (id: string, isError: boolean) => ({ role: "toolResult", toolCallId: id, toolName: "bash", isError });
+  const entries = [1, 2, 3, 4].flatMap((n) => [{ id: n * 2, model: [call(`c${n}`, { command: n === 1 ? "ls" : "npm test" })] }, { id: n * 2 + 1, model: [result(`c${n}`, true)] }]);
+  const outcomes = toolOutcomes(entries);
+  assert.deepEqual(outcomes.map((item) => [item.entry, item.args, item.error]), [[3, '{"command":"ls"}', true], [5, '{"command":"npm test"}', true], [7, '{"command":"npm test"}', true], [9, '{"command":"npm test"}', true]]);
+  assert.deepEqual(loopOf(outcomes), { tool: "bash", count: 3, from: 5 });
+  assert.equal(loopOf(outcomes.slice(0, 3)), undefined, "two repeats are not a loop");
+  assert.equal(loopOf([...outcomes, { entry: 10, name: "bash", args: '{"command":"npm test"}', error: false }]), undefined, "a success ends it");
+  assert.equal(loopOf(toolOutcomes(entries.slice(3))), undefined, "a result whose call is out of view is not taken for the same call");
+  const loop = loopOf(outcomes)!;
+  // Even while the worker works, and before unread posts.
+  const verdict = stall({ workers: [{ name: "builder", status: "working", joined: 0, loop }], messages: board([1, "builder", "progress"]), sequence: 1 });
+  assert.deepEqual(verdict, { target: "coordinator", subject: "builder", sig: "looping:builder:5", text: "@coordinator [stall] builder is looping: bash failed 3 times in a row with the same arguments; steer it (swarm post) or stop it." });
+  assert.deepEqual(stallRules({ workers: [{ name: "builder", status: "working", joined: 0, loop }, { name: "verifier", status: "failed", joined: 0 }], messages: board([1, "builder", "@verifier check"]), sequence: 1, coordinatorLastReadSeq: 0, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set() }), new Map([["coordinator", ["unread: 1 post"]], ["builder", ["looping: bash failed 3× in a row"]], ["verifier", ["failed", "unanswered: #1"]]]));
+});
+
+test("waitersOn follows waits through chains: a member whose newest post names another that has not posted since waits on it", () => {
+  const members = ["coordinator", "api", "ui", "docs", "lone"].map((name) => ({ name }));
+  // docs waits on ui, ui on api, api on coordinator; lone's @all post waits on no one, and the coordinator's post to docs
+  // is answered by docs' later post.
+  const messages = board([1, "coordinator", "@docs write"], [2, "lone", "@all fyi"], [3, "api", "@coordinator which schema?"], [4, "ui", "@api blocked on schema"], [5, "docs", "@ui need screenshots"]);
+  const edges = waitEdges(members, messages);
+  assert.deepEqual(Object.fromEntries(edges), { api: ["coordinator"], ui: ["api"], docs: ["ui"] });
+  assert.deepEqual(waitersOn("coordinator", edges), ["api", "docs", "ui"]);
+  assert.deepEqual(waitersOn("API", edges), ["docs", "ui"]);
+  assert.deepEqual(waitersOn("docs", edges), []);
+  // A group mention waits on each member of the batch.
+  assert.deepEqual(Object.fromEntries(waitEdges([{ name: "lead" }, { name: "fix-1" }, { name: "fix-2" }], board([1, "lead", "@fix go"]))), { lead: ["fix-1", "fix-2"] });
+});
+
+test("an open stall shows in the widget and the status bar with the triage key", () => {
+  const workers = [{ name: "api", id: "a", status: "working" as const }];
+  assert.equal(widgetLines({ title: "Perf", stall: "api", workers, messages: [] })[0], "● Swarm(Perf) · ⚠ stall @api · alt+t · 0 posts · alt+s board · alt+x dismiss");
+  assert.equal(statusBar(workers, 0, "api"), "swarm 1 working · ⚠ stall @api · alt+t · /swarm");
+  assert.equal(statusBar(workers), "swarm 1 working · /swarm");
 });

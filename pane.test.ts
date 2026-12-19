@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
-import { boardRows, mentionGraph, openSwarmPane, rosterOrder, searchPosts, unreadIndex, usageLine, type PaneView } from "./pane.ts";
+import { boardRows, mentionGraph, openSwarmPane, openTriagePane, rosterOrder, searchPosts, triageOrder, unreadIndex, usageLine, type PaneView, type TriageSource, type TriageView } from "./pane.ts";
 import { formatClock } from "./swarm-utils.ts";
 
 const PAGE_DOWN = "\u001b[6~", PAGE_UP = "\u001b[5~", UP = "\u001b[A", DOWN = "\u001b[B", RIGHT = "\u001b[C", LEFT = "\u001b[D", ESC = "\u001b", TAB = "\t", ENTER = "\r";
@@ -585,3 +585,94 @@ test("space in the graph of an empty board starts no replay: the graph stays liv
   });
 });
 
+
+function triageHarness(initial: TriageView) {
+  let view = initial;
+  const calls: string[] = [];
+  let changed: (() => void) | undefined;
+  const source: TriageSource = {
+    load: async () => view,
+    subscribe: (listener) => { changed = listener; return () => {}; },
+    watchTranscript: (id, show) => { calls.push(`watch:${id}`); queueMicrotask(() => show({ lines: [`${id} ran npm test`] })); return () => calls.push(`unwatch:${id}`); },
+    stop: async (id) => { calls.push(`stop:${id}`); },
+    deliver: async (key) => { calls.push(`deliver:${key}`); return "2 posts"; },
+    nudge: async (key) => { calls.push(`nudge:${key}`); return "#9"; },
+    compact: async (key) => { calls.push(`compact:${key}`); return "started"; },
+  };
+  const run = async (body: (pane: any) => Promise<void>) => {
+    const ui = { notify: (message: string) => calls.push(`notify:${message}`), custom: async (factory: Function) => {
+      const pane = factory({ terminal: { rows: 40 }, requestRender: () => {} }, { fg: (_color: string, text: string) => text }, new KeybindingsManager(TUI_KEYBINDINGS), () => calls.push("closed"));
+      await tick();
+      try { await body(pane); } finally { pane.dispose(); }
+    } };
+    await openTriagePane({ mode: "tui", ui } as any, source);
+  };
+  return { run, calls, set: (next: TriageView) => { view = next; changed?.(); } };
+}
+const triageView = (): TriageView => ({
+  stall: { subject: "api", text: "@coordinator [stall] api is looping: bash failed 3 times in a row with the same arguments; steer it (swarm post) or stop it.", since: new Date(Date.now() - 125_000).toISOString() },
+  members: [
+    { key: "coordinator", name: "coordinator", status: "waiting", active: false, rules: [], waiters: [], contextPercent: 40, lastReadSeq: 4, unread: 0 },
+    { key: "w2", name: "ui", status: "waiting", active: true, rules: ["unanswered: #3"], waiters: [], usage: { input: 1, output: 1, cost: 0, context: 10, contextWindow: 100 }, lastReadSeq: 2, unread: 1, lastPost: { seq: 4, text: "@api blocked on schema", timestamp: at(4) } },
+    { key: "w1", name: "api", status: "working", active: true, rules: ["looping: bash failed 3× in a row"], waiters: ["docs", "ui"], usage: { input: 1, output: 1, cost: 0, context: 90, contextWindow: 100 }, lastReadSeq: 3, unread: 0 },
+  ],
+});
+
+test("triage puts the stall's subject first with its rules, waiters, context, cursor and last post, and the stall's age", async () => {
+  assert.deepEqual(triageOrder(triageView().members, "api").map((member) => member.name), ["api", "ui", "coordinator"]);
+  const h = triageHarness(triageView());
+  await h.run(async (pane) => {
+    for (const width of [100, 60]) for (const line of pane.render(width)) assert.ok(visibleWidth(line) <= width, `${width}: ${line}`);
+    const screen = plain(pane.render(160));
+    assert.match(screen, /⚠ stall @api for 2m0[5-9]s: @coordinator \[stall\] api is looping/);
+    assert.match(screen, /▸ api · working · ctx ███90% · read #3 · no posts yet/);
+    assert.match(screen, /looping: bash failed 3× in a row · 2 waiting on it: docs, ui/);
+    assert.match(screen, /  ui · waiting · ctx ░░░10% · read #2 \(1 unread\) · last #4 .*: @api blocked on schema/);
+    assert.match(screen, /unanswered: #3/);
+    assert.match(screen, /coordinator · waiting · ctx █░░40% · read #4 · no posts yet/);
+    assert.match(screen, /no rule fired/);
+    assert.ok(screen.indexOf("▸ api") < screen.indexOf("  ui ·") && screen.indexOf("  ui ·") < screen.indexOf("  coordinator ·"));
+  });
+});
+
+test("triage keys act on the selected member: u delivers, n nudges, c compacts, x then y stops, t shows the transcript, esc closes", async () => {
+  const h = triageHarness(triageView());
+  await h.run(async (pane) => {
+    for (const key of ["u", "n", "c"]) pane.handleInput(key);
+    await tick();
+    assert.deepEqual(h.calls, ["deliver:w1", "nudge:w1", "compact:w1"]);
+    assert.match(plain(pane.render(120)), /Compacting api: started/);
+    pane.handleInput("x");
+    assert.match(plain(pane.render(120)), /Stop worker api\? y\/n/);
+    pane.handleInput("n");
+    pane.handleInput("x"); pane.handleInput("y");
+    await tick();
+    assert.ok(h.calls.includes("stop:w1"));
+    pane.handleInput("t");
+    await tick();
+    assert.match(plain(pane.render(120)), /Transcript · api[\s\S]*w1 ran npm test/);
+    pane.handleInput(DOWN);
+    await tick();
+    assert.ok(h.calls.includes("unwatch:w1") && h.calls.includes("watch:w2"), "the transcript follows the selection");
+    pane.handleInput("t");
+    pane.handleInput(DOWN);
+    // The coordinator has no transcript and cannot be stopped; u, n and c still reach it.
+    pane.handleInput("t"); pane.handleInput("x");
+    const screen = plain(pane.render(120));
+    assert.doesNotMatch(screen, /Transcript|Stop worker/);
+    assert.doesNotMatch(screen, /x stop|t transcript/);
+    pane.handleInput("u");
+    await tick();
+    assert.equal(h.calls.at(-1), "deliver:coordinator");
+    pane.handleInput(ESC);
+    assert.equal(h.calls.at(-1), "closed");
+  });
+});
+
+test("triage with no open stall says so, and a non-interactive session is told to use /swarm status", async () => {
+  const h = triageHarness({ members: triageView().members.map((member) => ({ ...member, rules: [] })) });
+  await h.run(async (pane) => { assert.match(plain(pane.render(120)), /No open stall\./); });
+  const notes: string[] = [];
+  await openTriagePane({ mode: "print", ui: { notify: (text: string) => notes.push(text) } } as any, {} as TriageSource);
+  assert.deepEqual(notes, ["The stall triage requires interactive mode; use /swarm status."]);
+});

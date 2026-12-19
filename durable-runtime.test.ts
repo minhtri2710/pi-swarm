@@ -1100,9 +1100,11 @@ test("/swarm status and /swarm board open no runtime when the session has none",
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), hasUI: false, ui: { setStatus: () => {}, notify: (text: string) => notes.push(text) } };
   await commands.swarm.handler("status", ctx);
   await commands.swarm.handler("board", ctx);
+  await commands.swarm.handler("triage", ctx);
   await shortcuts["alt+s"].handler(ctx);
-  assert.deepEqual(notes, ["No swarm workers.", "Board is empty.", "No swarm workers."]);
-  assert.deepEqual(Object.keys(shortcuts).sort(), ["alt+s", "alt+x"]);
+  await shortcuts["alt+t"].handler(ctx);
+  assert.deepEqual(notes, ["No swarm workers.", "Board is empty.", "No swarm workers.", "No swarm workers.", "No swarm workers."]);
+  assert.deepEqual(Object.keys(shortcuts).sort(), ["alt+s", "alt+t", "alt+x"]);
   assert.equal(await hasDurableRuntime(ctx, "pi-swarm"), false, "looking started nothing");
 });
 
@@ -1505,4 +1507,42 @@ test("a worker whose run fails on its model with a transient error goes on in th
     assert.deepEqual(seen.slice(2), ["m2", "m1"]);
     assert.deepEqual(fallbacks.slice(1).map((event) => [event.from, event.to, event.tried]), [[`${provider}/m2`, `${provider}/m1`, undefined], [`${provider}/m1`, undefined, [`${provider}/m2`, `${provider}/m1`]]], "and of running out of models");
   } finally { stopFallbacks(); unregister(); await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
+test("a worker repeating a failing tool call is reported as looping, opens the stall, and the triage lists it and nudges it", async () => {
+  const { default: swarm, Swarm, refFor, stallTick, triageSource } = await import("./index.ts");
+  const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel();
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [], redraws: string[] = [];
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} } };
+  await tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm"), ref = refFor(ctx);
+  try {
+    runtime.models.setProvider(faux.provider);
+    const board = runtime.registry.snapshot().extension("swarm")!;
+    const worker = await runtime.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [board] } }, BACKGROUND_CONTEXT);
+    await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting", joined: 0 }); }, BACKGROUND_CONTEXT);
+    // An empty post fails the same way each time.
+    const failing = () => fauxAssistantMessage(fauxToolCall("swarm", { action: "post", text: " " }), { stopReason: "toolUse" });
+    faux.setResponses([failing(), failing(), failing(), fauxAssistantMessage("stuck")]);
+    await (await worker.submit({ type: "input", content: "go" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+    // Still on its turn as the board records it: the loop is read from its transcript.
+    await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers[0]!.status = "working"; }, BACKGROUND_CONTEXT);
+    ref.redrawStatus = () => redraws.push(ref.openStall?.subject ?? "-");
+    await stallTick(ref);
+    await ref.flushing;
+    assert.equal(ref.openStall?.subject, "Scout");
+    assert.deepEqual(redraws, ["Scout"]);
+    assert.match(sent.join("\n"), /@coordinator \[stall\] Scout is looping: swarm failed 3 times in a row with the same arguments/);
+    const triage = triageSource(runtime, ctx as any), view = await triage.load();
+    const scout = view.members.find((member) => member.name === "Scout")!;
+    assert.deepEqual([view.stall?.subject, scout.rules, view.members[0]!.name], ["Scout", ["looping: swarm failed 3× in a row"], "coordinator"]);
+    faux.setResponses([fauxAssistantMessage("ok")]);
+    assert.match(await triage.nudge("w1"), /^#\d+$/);
+    const nudge = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.messages.at(-1)!;
+    assert.deepEqual([nudge.workerId, nudge.mentions], ["monitor", ["scout"]]);
+    await assert.rejects(triage.compact("gone"), /no longer active/);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });
