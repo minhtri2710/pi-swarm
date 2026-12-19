@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
-import { boardRows, mentionGraph, openSwarmPane, openTriagePane, rosterOrder, searchPosts, triageOrder, unreadIndex, usageLine, type PaneView, type TriageSource, type TriageView } from "./pane.ts";
+import { boardRows, mentionGraph, openSwarmPane, openTriagePane, rosterOrder, searchPosts, triageOrder, unreadIndex, usageLine, verificationLine, type PaneView, type TriageSource, type TriageView } from "./pane.ts";
 import { formatClock } from "./swarm-utils.ts";
 
 const BACKSPACE = "\x7f", PAGE_DOWN = "\u001b[6~", PAGE_UP = "\u001b[5~", UP = "\u001b[A", DOWN = "\u001b[B", RIGHT = "\u001b[C", LEFT = "\u001b[D", ESC = "\u001b", TAB = "\t", ENTER = "\r";
@@ -20,6 +20,52 @@ test("boardRows keeps what a worker wrote or was named in, and every row without
   ];
   assert.deepEqual(boardRows(messages, { name: "Scout" }).map((row) => row.seq), [1, 2]);
   assert.equal(boardRows(messages).length, 3);
+});
+
+test("boardRows includes @group and @all for non-blind workers, respects reserved prefixes, and restricts blind workers to own and direct posts", () => {
+  const messages = [
+    { seq: 1, workerId: "api-1", text: "progress", mentions: [] },
+    { seq: 2, workerId: "coordinator", text: "@api status?", mentions: ["api"] },
+    { seq: 3, workerId: "coordinator", text: "@all sync", mentions: ["all"] },
+    { seq: 4, workerId: "coordinator", text: "@api-1 only you", mentions: ["api-1"] },
+    { seq: 5, workerId: "coordinator", text: "@api-2 other shard", mentions: ["api-2"] },
+    { seq: 6, workerId: "coordinator", text: "@coordinator note", mentions: ["coordinator"] },
+  ];
+  assert.deepEqual(boardRows(messages, { name: "api-1" }).map((row) => row.seq), [1, 2, 3, 4]);
+  assert.deepEqual(boardRows(messages, { name: "api-1", blind: true }).map((row) => row.seq), [1, 4]);
+  assert.deepEqual(boardRows(messages, { name: "coordinator-1" }).map((row) => row.seq), [3]);
+});
+
+test("roster filter in the board uses @group/@all for normal workers and keeps blind workers isolated, preferring the active worker on reused names", async () => {
+  const view: PaneView = {
+    ...board(),
+    workers: [
+      worker("w0", "api-1", { status: "stopped", active: false, blind: false }),
+      worker("w1", "api-1", { status: "working", active: true, blind: true }),
+      worker("w2", "api-2", { status: "working", active: true }),
+    ],
+    messages: [
+      { seq: 1, workerId: "coordinator", text: "@api group ping", mentions: ["api"], timestamp: at(1) },
+      { seq: 2, workerId: "coordinator", text: "@all everyone", mentions: ["all"], timestamp: at(2) },
+      { seq: 3, workerId: "coordinator", text: "@api-1 direct", mentions: ["api-1"], timestamp: at(3) },
+      { seq: 4, workerId: "api-1", text: "verdict", mentions: [], timestamp: at(4) },
+    ],
+  };
+  await harness(view).run(async (pane) => {
+    pane.handleInput(TAB); pane.handleInput(TAB);
+    pane.handleInput(RIGHT);
+    pane.handleInput(ENTER);
+    let screen = plain(pane.render(120));
+    assert.match(screen, /Posts · 2 of 4 · by or for api-1/);
+    assert.doesNotMatch(screen, /group ping|everyone/);
+    pane.handleInput(ENTER);
+    pane.handleInput(RIGHT);
+    pane.handleInput(ENTER);
+    screen = plain(pane.render(120));
+    assert.match(screen, /Posts · 2 of 4 · by or for api-2/);
+    assert.match(screen, /group ping/);
+    assert.match(screen, /everyone/);
+  });
 });
 
 test("unreadIndex finds the first post after the cursor that the reader did not write", () => {
@@ -589,24 +635,25 @@ test("space in the graph of an empty board starts no replay: the graph stays liv
 });
 
 
-function triageHarness(initial: TriageView) {
+function triageHarness(initial: TriageView, watchTranscript?: TriageSource["watchTranscript"]) {
   let view = initial;
   const calls: string[] = [];
   let changed: (() => void) | undefined;
   const source: TriageSource = {
     load: async () => view,
     subscribe: (listener) => { changed = listener; return () => {}; },
-    watchTranscript: (id, show) => { calls.push(`watch:${id}`); queueMicrotask(() => show({ lines: [`${id} ran npm test`] })); return () => calls.push(`unwatch:${id}`); },
+    watchTranscript: watchTranscript ?? ((id, show) => { calls.push(`watch:${id}`); queueMicrotask(() => show({ lines: [`${id} ran npm test`] })); return () => calls.push(`unwatch:${id}`); }),
     stop: async (id) => { calls.push(`stop:${id}`); },
     deliver: async (key) => { calls.push(`deliver:${key}`); return "2 posts"; },
     nudge: async (key) => { calls.push(`nudge:${key}`); return "#9"; },
     compact: async (key) => { calls.push(`compact:${key}`); return "started"; },
   };
-  const run = async (body: (pane: any) => Promise<void>) => {
+  const run = async (body: (pane: any, tui: { terminal: { rows: number } }) => Promise<void>) => {
     const ui = { notify: (message: string) => calls.push(`notify:${message}`), custom: async (factory: Function) => {
-      const pane = factory({ terminal: { rows: 40 }, requestRender: () => {} }, { fg: (_color: string, text: string) => text }, new KeybindingsManager(TUI_KEYBINDINGS), () => calls.push("closed"));
+      const tui = { terminal: { rows: 40 }, requestRender: () => {} };
+      const pane = factory(tui, { fg: (_color: string, text: string) => text }, new KeybindingsManager(TUI_KEYBINDINGS), () => calls.push("closed"));
       await tick();
-      try { await body(pane); } finally { pane.dispose(); }
+      try { await body(pane, tui); } finally { pane.dispose(); }
     } };
     await openTriagePane({ mode: "tui", ui } as any, source);
   };
@@ -680,6 +727,113 @@ test("triage with no open stall says so, and a non-interactive session is told t
   assert.deepEqual(notes, ["The stall triage requires interactive mode; use /swarm status."]);
 });
 
+test("triage scrolls a 16-member list on a 24-row terminal keeping both lines of the selection visible and clamping on resize/reload", async () => {
+  const makeMembers = (count: number) => Array.from({ length: count }, (_, index) => ({
+    key: `w${index}`,
+    name: `worker-${String(index + 1).padStart(2, "0")}`,
+    status: "waiting",
+    active: true,
+    rules: [`rule-${index + 1}`],
+    waiters: [],
+    contextPercent: 20,
+    lastReadSeq: index,
+    unread: 0,
+  }));
+  const h = triageHarness({ members: makeMembers(16) });
+  await h.run(async (pane, tui) => {
+    tui.terminal.rows = 24;
+    for (const width of [100, 60]) for (const line of pane.render(width)) assert.ok(visibleWidth(line) <= width, `${width}: ${line}`);
+    let screen = plain(pane.render(100));
+    assert.match(screen, /Stall triage · 1-\d+\/16/);
+    assert.match(screen, /▸ worker-01 ·/);
+    assert.match(screen, /    rule-1\b/);
+    assert.doesNotMatch(screen, /worker-16 ·/);
+    for (let step = 0; step < 15; step++) pane.handleInput(DOWN);
+    for (const width of [100, 60]) for (const line of pane.render(width)) assert.ok(visibleWidth(line) <= width, `${width}: ${line}`);
+    screen = plain(pane.render(100));
+    assert.match(screen, /Stall triage · \d+-16\/16/);
+    assert.match(screen, /▸ worker-16 ·/);
+    assert.match(screen, /    rule-16\b/);
+    assert.doesNotMatch(screen, /worker-01 ·/);
+    // pageUp moves back cleanly and keeps both lines of the selected member visible.
+    pane.handleInput(PAGE_UP);
+    screen = plain(pane.render(100));
+    const selectedMatch = screen.match(/▸ worker-(\d+) ·/);
+    assert.ok(selectedMatch);
+    const chosen = selectedMatch[1]!;
+    assert.ok(Number(chosen) < 16 && Number(chosen) >= 1);
+    assert.match(screen, new RegExp(`    rule-${Number(chosen)}\\b`));
+    // pageDown returns to the bottom.
+    pane.handleInput(PAGE_DOWN); pane.handleInput(PAGE_DOWN);
+    assert.match(plain(pane.render(100)), /▸ worker-16 ·[\s\S]*    rule-16\b/);
+    // Up scrolls smoothly toward the top.
+    for (let step = 0; step < 15; step++) pane.handleInput(UP);
+    assert.match(plain(pane.render(100)), /▸ worker-01 ·[\s\S]*    rule-1\b/);
+    // Resize taller and shrink the list via reload: scroll clamps without empty gap or crash.
+    for (let step = 0; step < 15; step++) pane.handleInput(DOWN);
+    pane.render(100);
+    tui.terminal.rows = 40;
+    assert.match(plain(pane.render(100)), /▸ worker-16 ·[\s\S]*    rule-16\b/);
+    h.set({ members: makeMembers(3) });
+    await tick();
+    screen = plain(pane.render(100));
+    assert.match(screen, /Stall triage\s+│/);
+    assert.match(screen, /▸ worker-01 ·[\s\S]*    rule-1\b/);
+    assert.match(screen, /worker-03 ·[\s\S]*    rule-3\b/);
+  });
+});
+
+test("triage transcript scrolls with pageUp/pageDown, pauses tail while scrolled up, resets tail on worker switch or toggle, and keeps DOWN switching workers", async () => {
+  const watches = new Map<string, (update: { lines: string[] } | { error: unknown }) => void>();
+  const h = triageHarness(triageView(), (id, show) => {
+    h.calls.push(`watch:${id}`);
+    watches.set(id, show);
+    queueMicrotask(() => show({ lines: Array.from({ length: 60 }, (_, index) => `${id} line ${index + 1}`) }));
+    return () => { h.calls.push(`unwatch:${id}`); if (watches.get(id) === show) watches.delete(id); };
+  });
+  await h.run(async (pane, tui) => {
+    tui.terminal.rows = 24;
+    pane.handleInput("t");
+    await tick();
+    let screen = plain(pane.render(120));
+    assert.match(screen, /Transcript · api · lines \d+-60\/60/);
+    assert.match(screen, /w1 line 60\b/);
+    assert.doesNotMatch(screen, /w1 line 1\b/);
+    assert.match(hintOf(pane.render(120)), /pageUp\/pageDown scroll/);
+    pane.handleInput(PAGE_UP);
+    screen = plain(pane.render(120));
+    assert.doesNotMatch(screen, /w1 line 60\b/);
+    const scrolledRange = screen.match(/lines (\d+)-(\d+)\/60/);
+    assert.ok(scrolledRange);
+    // New lines while scrolled up do not yank back to the tail.
+    watches.get("w1")!({ lines: Array.from({ length: 65 }, (_, index) => `w1 line ${index + 1}`) });
+    screen = plain(pane.render(120));
+    assert.doesNotMatch(screen, /w1 line 65\b/);
+    assert.match(screen, new RegExp(`lines ${scrolledRange[1]}-${scrolledRange[2]}/65`));
+    // pageDown back to the end resumes following the tail.
+    pane.handleInput(PAGE_DOWN); pane.handleInput(PAGE_DOWN);
+    screen = plain(pane.render(120));
+    assert.match(screen, /w1 line 65\b/);
+    assert.match(screen, /lines \d+-65\/65/);
+    // Scrolling up then pressing DOWN switches to the next worker and opens at its tail.
+    pane.handleInput(PAGE_UP);
+    assert.doesNotMatch(plain(pane.render(120)), /w1 line 65\b/);
+    pane.handleInput(DOWN);
+    await tick();
+    assert.ok(h.calls.includes("unwatch:w1") && h.calls.includes("watch:w2"));
+    screen = plain(pane.render(120));
+    assert.match(screen, /Transcript · ui · lines \d+-60\/60/);
+    assert.match(screen, /w2 line 60\b/);
+    // Scrolling up then toggling transcript off and on resets to the tail.
+    pane.handleInput(PAGE_UP);
+    assert.doesNotMatch(plain(pane.render(120)), /w2 line 60\b/);
+    pane.handleInput("t");
+    pane.handleInput("t");
+    await tick();
+    assert.match(plain(pane.render(120)), /w2 line 60\b/);
+  });
+});
+
 test("n nudges and c compacts the selected member, @ posts as user with the member prefilled, and the footer hints them", async () => {
   const view = { ...board(), monitor: { lastCheck: new Date().toISOString(), asleep: false } };
   const h = harness(view);
@@ -716,5 +870,87 @@ test("n nudges and c compacts the selected member, @ posts as user with the memb
     await tick();
     assert.equal(h.calls.actions.length, 5);
     assert.doesNotMatch(hintOf(pane.render(120)), /n nudge/);
+  });
+});
+
+test("post list and message view render [kind] (skipping brief), warning-colored [ungrounded], sha and verdict", async () => {
+  const theme = { fg: (color: string, text: string) => `<${color}>${text}</${color}>` };
+  const view: PaneView = {
+    ...board(),
+    messages: [
+      { seq: 1, workerId: "coordinator", text: "@scout brief text", mentions: ["scout"], timestamp: at(1), kind: "brief" },
+      { seq: 2, workerId: "Scout", text: "checked index.ts:12", mentions: [], timestamp: at(2), kind: "evidence" },
+      { seq: 3, workerId: "Verifier", text: "looks good", mentions: ["coordinator"], timestamp: at(3), kind: "review", ungrounded: true, sha: "9d41e07abcdef1234", verdict: "pass" },
+    ],
+  };
+  await harness(view, {}, theme).run(async (pane) => {
+    const rendered = pane.render(200).join("\n");
+    assert.doesNotMatch(rendered, /\[brief\]/);
+    assert.match(rendered, /#2 \d\d:\d\d Scout <muted>\[evidence\]<\/muted> checked index\.ts:12/);
+    // Selected post still keeps [ungrounded] warning-colored.
+    assert.match(rendered, /#3 \d\d:\d\d Verifier<\/accent> <muted>\[review\]<\/muted> <warning>\[ungrounded\]<\/warning> <accent>looks good<\/accent>/);
+    assert.match(rendered, /<muted>\[review\]<\/muted> <warning>\[ungrounded\]<\/warning> · <dim>@9d41e07<\/dim> · <success>pass<\/success> · <dim>→ @coordinator<\/dim>/);
+  });
+  await harness(view).run(async (pane) => {
+    for (const width of [120, 60]) for (const line of pane.render(width)) assert.ok(visibleWidth(line) <= width, `${width}: ${line}`);
+  });
+  // An ungrounded brief still renders `[brief] [ungrounded]`, matching `boardRow`.
+  await harness({ ...board(), messages: [{ seq: 1, workerId: "coordinator", text: "@scout check", mentions: ["scout"], timestamp: at(1), kind: "brief", ungrounded: true }] }, {}, theme).run(async (pane) => {
+    assert.match(pane.render(200).join("\n"), /<muted>\[brief\]<\/muted> <warning>\[ungrounded\]<\/warning>/);
+  });
+});
+
+test("verification banner renders color-coded verified, stale, failed and unverified states in the board header", async () => {
+  const theme = { fg: (color: string, text: string) => `<${color}>${text}</${color}>` };
+  const paint = (color: string, text: string) => `<${color}>${text}</${color}>`;
+  assert.equal(verificationLine({ state: "verified", headSha: "9d41e07abcdef", verifier: "verifier", verdict: "pass" }, paint), "<success>verifier · @9d41e07 · pass</success>");
+  assert.equal(verificationLine({ state: "failed", headSha: "3f2c1ab999999", verifier: "auditor", verdict: "fail" }, paint), "<error>auditor · @3f2c1ab · fail</error>");
+  assert.equal(verificationLine({ state: "stale", headSha: "deadbeef12345", verifiedSha: "9d41e07abcdef", verifier: "verifier", verdict: "pass" }, paint), "<warning>verifier · @9d41e07 · stale → @deadbee</warning>");
+  assert.equal(verificationLine({ state: "unverified", headSha: "abc1234567890", ungrounded: true }, paint), "<dim>verifier · @abc1234 · unverified</dim> <warning>[ungrounded]</warning>");
+
+  for (const [verification, expected] of [
+    [{ state: "verified" as const, headSha: "9d41e07abcdef", verifier: "verifier", verdict: "pass" as const }, /<success>verifier · @9d41e07 · pass<\/success>/],
+    [{ state: "stale" as const, headSha: "deadbeef12345", verifiedSha: "9d41e07abcdef", verifier: "verifier", verdict: "pass" as const }, /<warning>verifier · @9d41e07 · stale → @deadbee<\/warning>/],
+    [{ state: "failed" as const, headSha: "3f2c1ab999999", verifier: "verifier", verdict: "fail" as const }, /<error>verifier · @3f2c1ab · fail<\/error>/],
+  ] as const) {
+    const view: PaneView = { ...board(), verification };
+    await harness(view, {}, theme).run(async (pane) => {
+      const header = pane.render(120).slice(0, 6).join("\n");
+      assert.match(header, expected);
+    });
+    await harness(view).run(async (pane) => {
+      for (const width of [120, 60]) for (const line of pane.render(width)) assert.ok(visibleWidth(line) <= width, `${width}: ${line}`);
+    });
+  }
+});
+
+test("parkedReason places parked workers under Standing by and renders parked: <reason> on board cards and triage rows", async () => {
+  const view: PaneView = {
+    ...board(),
+    workers: [
+      worker("w1", "Scout", { status: "working", parkedReason: "awaiting @api schema" }),
+      worker("w2", "Coder", { status: "working" }),
+    ],
+  };
+  await harness(view).run(async (pane, tui) => {
+    tui.terminal.rows = 50;
+    for (const width of [120, 60]) for (const line of pane.render(width)) assert.ok(visibleWidth(line) <= width, `${width}: ${line}`);
+    const screen = plain(pane.render(120));
+    assert.match(screen, /Standing by · 1/);
+    assert.match(screen, /○ waiting/);
+    assert.match(screen, /parked: awaiting @api s…/);
+    assert.match(screen, /Roster · 3 members, 1 waiting/);
+  });
+
+  const triage: TriageView = {
+    members: [
+      { key: "w1", name: "Scout", status: "working", active: true, parkedReason: "waiting on @api\u0007", rules: [], waiters: [], lastReadSeq: 2, unread: 0 },
+    ],
+  };
+  await triageHarness(triage).run(async (pane) => {
+    for (const width of [120, 60]) for (const line of pane.render(width)) assert.ok(visibleWidth(line) <= width, `${width}: ${line}`);
+    const screen = plain(pane.render(120));
+    assert.match(screen, /▸ Scout · waiting · parked: waiting on @api · ctx /);
+    assert.doesNotMatch(screen, /\u0007/);
   });
 });

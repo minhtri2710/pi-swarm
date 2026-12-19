@@ -1673,3 +1673,562 @@ test("no worker is forked into or from a blind one, and a plan puts a blind veri
     assert.deepEqual((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers.map((worker) => worker.name), ["verifier"]);
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });
+
+test("4.1 plan pins resolved model and thinking for every member so startBatch never re-resolves level or breaks blind diversity", async () => {
+  const { default: swarm, Swarm } = await import("./index.ts");
+  const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
+  const { resetModelLoad, resetDemotedModels } = await import("@minhtri2710/pi-durable-shared/levels");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  resetModelLoad(); resetDemotedModels();
+  const alpha = fauxProvider({ provider: "alpha", models: [{ id: "claude-1" }] });
+  const beta = fauxProvider({ provider: "beta", models: [{ id: "gemini-1" }] });
+  const all = [alpha.getModel("claude-1")!, beta.getModel("gemini-1")!];
+  const unregister = registerLevelsProvider(() => ({
+    hard: [{ model: "alpha/claude-1", thinking: "high" }, { model: "beta/gemini-1", thinking: "medium" }],
+  }));
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = {
+    getAll: () => all,
+    getAvailable: async () => all,
+    getProvider: (p: string) => p === "alpha" ? alpha.provider : beta.provider,
+    find: (p: string, id: string) => all.find((m) => m.provider === p && m.id === id),
+    hasConfiguredAuth: () => true,
+    getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }),
+    stream: (m: any, c: any, o: any) => (m.provider === "alpha" ? alpha : beta).provider.stream(m, c, o),
+    streamSimple: (m: any, c: any, o: any) => (m.provider === "alpha" ? alpha : beta).provider.streamSimple(m, c, o),
+  };
+  const asked: string[] = [];
+  const ui = { setStatus: () => {}, setWidget: () => {}, notify: () => {}, select: async (title: string) => { asked.push(title); return "Start"; }, editor: async () => undefined };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: all[0], thinkingLevel: "off", hasUI: true, ui, modelRegistry: registry };
+  alpha.setResponses([fauxAssistantMessage("ok")]);
+  beta.setResponses([fauxAssistantMessage("ok")]);
+  try {
+    await tools.swarm.execute("id", { action: "plan", goal: "g", members: [{ name: "api", brief: "build", level: "hard" }, { name: "judge", brief: "check", level: "hard", blind: true }] }, undefined, undefined, ctx);
+    // Plan card chose alpha/claude-1:high for api and beta/gemini-1:medium for blind judge.
+    assert.match(asked[0]!, /api · alpha\/claude-1\/high/);
+    assert.match(asked[0]!, /judge · beta\/gemini-1\/medium · repository · blind/);
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    const workers = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers;
+    // Without pinning, startBatch would call resolveLevel a second time (after pick load shifted!) and diverge from the card.
+    assert.deepEqual(workers.map((w) => `${w.name}=${w.model}:${w.thinking}`), ["api=alpha/claude-1:high", "judge=beta/gemini-1:medium"]);
+  } finally { unregister(); resetModelLoad(); resetDemotedModels(); await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
+test("4.2 blind worker ignores pre-join posts (since: 0, omitted since, wait since: 0) and other builders' briefs mentioning it", async () => {
+  const { default: swarm, Swarm, Waiters, appendMessage } = await import("./index.ts");
+  const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel();
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => [model], getAvailable: async () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  await tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  try {
+    const board = runtime.registry.snapshot().extension("swarm")!;
+    // Pre-join post mentioning @verifier (from before the blind worker joined).
+    await appendMessage(runtime, "coordinator", "@verifier old-secret-from-predecessor");
+    const worker = await runtime.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [board] } }, BACKGROUND_CONTEXT);
+    await runtime.harness.commit(async (tx) => {
+      (await tx.doc(Swarm)).workers.push({ id: "v1", name: "verifier", blind: true, model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting", joined: 1 });
+    }, BACKGROUND_CONTEXT);
+    // Another builder's brief mentions @verifier, plus the blind verifier's own brief.
+    await appendMessage(runtime, "coordinator", "@api coordinate with @verifier builder-secret-reasoning", "brief:b1");
+    await appendMessage(runtime, "coordinator", "@verifier own-blind-brief", "brief:v1");
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("swarm", { action: "read", since: 0 }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxToolCall("swarm", { action: "read" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxToolCall("swarm", { action: "wait", since: 0, timeoutMs: 200 }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("done"),
+    ]);
+    await (await worker.submit({ type: "input", content: "inspect" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+    const transcript = JSON.stringify((await worker.context(BACKGROUND_CONTEXT)).messages);
+    assert.match(transcript, /own-blind-brief/);
+    assert.doesNotMatch(transcript, /old-secret-from-predecessor/);
+    assert.doesNotMatch(transcript, /builder-secret-reasoning/);
+    assert.equal((await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT))?.waiters.filter((w) => !w.returned).length ?? 0, 0);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
+test("4.2 blind provider/family selection respects existing builders, level search, fallback thinking, and switchWorkerModel exclusion", async () => {
+  const { default: swarm, Swarm } = await import("./index.ts");
+  const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
+  const { resetModelLoad, resetDemotedModels } = await import("@minhtri2710/pi-durable-shared/levels");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  resetModelLoad(); resetDemotedModels();
+  const price = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const openrouter = fauxProvider({ provider: "openrouter", models: [{ id: "anthropic/claude-3.7-sonnet" }, { id: "google/gemini-2.5-pro" }] });
+  const anthropic = fauxProvider({ provider: "anthropic", models: [{ id: "claude-sonnet-4" }] });
+  const openai = fauxProvider({ provider: "openai", models: [{ id: "gpt-5" }] });
+  const models = [
+    { ...anthropic.getModel("claude-sonnet-4"), cost: price },
+    { ...openrouter.getModel("anthropic/claude-3.7-sonnet"), cost: price },
+    { ...openai.getModel("gpt-5"), cost: price },
+    { ...openrouter.getModel("google/gemini-2.5-pro"), cost: price },
+  ];
+  const providers: Record<string, any> = { anthropic: anthropic.provider, openrouter: openrouter.provider, openai: openai.provider };
+  let available = models;
+  const registry = {
+    getAll: () => models,
+    getAvailable: async () => available,
+    getProvider: (p: string) => providers[p],
+    find: (p: string, id: string) => models.find((m) => m.provider === p && m.id === id),
+    hasConfiguredAuth: () => true,
+    getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }),
+    stream: (m: any, c: any, o: any) => providers[m.provider].stream(m, c, o),
+    streamSimple: (m: any, c: any, o: any) => providers[m.provider].streamSimple(m, c, o),
+  };
+  let levels: Record<string, any[]> = {
+    hard: [{ model: "anthropic/claude-sonnet-4", thinking: "high" }, { model: "openrouter/anthropic/claude-3.7-sonnet", thinking: "high" }],
+    medium: [{ model: "openrouter/google/gemini-2.5-pro", thinking: "low" }],
+  };
+  const unregister = registerLevelsProvider(() => levels);
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const asked: string[] = [];
+  const ui = { setStatus: () => {}, setWidget: () => {}, notify: () => {}, select: async (title: string) => { asked.push(title); return "Cancel"; }, editor: async () => undefined };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: models[0], thinkingLevel: "off", hasUI: true, ui, modelRegistry: registry };
+  try {
+    await tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    // Existing active builder on anthropic/claude-sonnet-4: blind member must avoid BOTH anthropic provider and claude family.
+    await runtime.harness.commit(async (tx) => {
+      (await tx.doc(Swarm)).workers.push({ id: "b1", name: "builder", model: "anthropic/claude-sonnet-4", thinking: "off", brief: "build", conversationId: 900, submissionId: 0, status: "waiting", joined: 0 });
+    }, BACKGROUND_CONTEXT);
+    // Level search skips openrouter/anthropic/claude-3.7-sonnet (same family!) and picks medium entry openrouter/google/gemini-2.5-pro with its thinking "low".
+    await tools.swarm.execute("id", { action: "plan", goal: "g", members: [{ name: "judge", brief: "check", level: "hard", blind: true }] }, undefined, undefined, ctx);
+    assert.match(asked.at(-1)!, /judge · openrouter\/google\/gemini-2\.5-pro\/low · repository · blind/);
+    assert.doesNotMatch(asked.at(-1)!, /⚠/);
+    // Without level matches, getAvailable() fallback must use ctx.thinkingLevel ("off"), NOT the previous level's "high".
+    levels = { hard: [{ model: "anthropic/claude-sonnet-4", thinking: "high" }] };
+    available = [models[0]!, models[1]!, models[2]!];
+    await tools.swarm.execute("id", { action: "plan", goal: "g", members: [{ name: "judge", brief: "check", level: "hard", blind: true }] }, undefined, undefined, ctx);
+    assert.match(asked.at(-1)!, /judge · openai\/gpt-5\/off · repository · blind/);
+    // Only same-family model on different provider available -> warns about model family.
+    available = [models[1]!];
+    await tools.swarm.execute("id", { action: "plan", goal: "g", members: [{ name: "judge", brief: "check", model: "openrouter/anthropic/claude-3.7-sonnet", blind: true }] }, undefined, undefined, ctx);
+    assert.match(asked.at(-1)!, /⚠ blind judge uses claude, a builder's model family, and may share their blind spots/);
+    // switchWorkerModel on a blind worker skips builder provider/family while keeping attemptedModels clean.
+    levels = { hard: [{ model: "openai/gpt-5" }, { model: "openrouter/anthropic/claude-3.7-sonnet" }, { model: "anthropic/claude-sonnet-4" }, { model: "openrouter/google/gemini-2.5-pro" }] };
+    const conv = await runtime.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: "openai", modelId: "gpt-5" }, extensions: [] } }, BACKGROUND_CONTEXT);
+    await runtime.harness.commit(async (tx) => {
+      (await tx.doc(Swarm)).workers.push({ id: "v2", name: "blindv", blind: true, model: "openai/gpt-5", thinking: "off", brief: "verify", conversationId: conv.id, submissionId: 0, status: "waiting", joined: 0 });
+    }, BACKGROUND_CONTEXT);
+    openai.setResponses([() => fauxAssistantMessage("", { stopReason: "error", errorMessage: "insufficient_quota: quota exceeded" })] as never);
+    openrouter.setResponses([fauxAssistantMessage("verified")] as never);
+    await tools.swarm.execute("id", { action: "post", text: "@blindv check commit" }, undefined, undefined, ctx);
+    const deadline = Date.now() + 5000;
+    let blindv: any;
+    while (Date.now() < deadline) {
+      blindv = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers.find((w) => w.id === "v2");
+      if (blindv?.status === "waiting" && blindv.model !== "openai/gpt-5") break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(blindv.model, "openrouter/google/gemini-2.5-pro", "blind fallback skipped anthropic provider and claude family");
+    assert.equal(blindv.attemptedModels, undefined, "attemptedModels cleared on success and never polluted by excluded builder models");
+  } finally { unregister(); resetModelLoad(); resetDemotedModels(); await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
+test("intra-batch checkGroupClash rejects ambiguous base and <base>-k names in the same batch in either order", async () => {
+  const { default: swarm } = await import("./index.ts");
+  const { fauxProvider } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => [model], getAvailable: async () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ui = { setStatus: () => {}, setWidget: () => {}, notify: () => {}, select: async () => "Start", editor: async () => undefined };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: true, ui, modelRegistry: registry };
+  try {
+    await assert.rejects(tools.swarm.execute("id", { action: "plan", goal: "g", members: [{ name: "api", brief: "a", model: spec }, { name: "api-1", brief: "b", model: spec }] }, undefined, undefined, ctx), /collides with worker api/);
+    await assert.rejects(tools.swarm.execute("id", { action: "plan", goal: "g", members: [{ name: "api-1", brief: "a", model: spec }, { name: "api", brief: "b", model: spec }] }, undefined, undefined, ctx), /collides with worker api-1/);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
+test("4.3 & 4.4 plan gate blocks add after /swarm <goal> in UI sessions without opening runtime, persists on cancel, clears on start, bypasses without UI, and View a brief notifies without mutating", async () => {
+  const { default: swarm, Swarm, refFor } = await import("./index.ts");
+  const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
+  const tools: Record<string, any> = {}, commands: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: (name: string, cmd: any) => { commands[name] = cmd; }, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {}, sendUserMessage: (text: string) => { sent.push(text); } } as any);
+  const registry = { getAll: () => [model], getAvailable: async () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const answers: (string | undefined)[] = [], notes: string[] = [];
+  const ui = { setStatus: () => {}, setWidget: () => {}, notify: (msg: string) => { notes.push(msg); }, select: async () => answers.shift(), editor: async () => undefined };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: true, ui, modelRegistry: registry };
+  faux.setResponses(Array.from({ length: 6 }, () => fauxAssistantMessage("ok")));
+  try {
+    // /swarm <goal> sets pending gate and clarifies coordinator + blind verifier rules, without opening runtime.
+    await commands.swarm.handler("build feature X", ctx);
+    assert.equal(await hasDurableRuntime(ctx, "pi-swarm"), false);
+    assert.match(sent[0]!, /do not edit repository code yourself/);
+    assert.match(sent[0]!, /builders report to @coordinator and must not reply to @verifier with their reasoning/);
+    // add is blocked while plan is pending in UI mode.
+    await assert.rejects(tools.swarm.execute("id", { action: "add", name: "rogue", brief: "b", model: spec }, undefined, undefined, ctx), /plan must be approved first/);
+    // Cancelling plan persists doc.planPending = true across simulated restart (clearing ref.planPending).
+    answers.push("Cancel");
+    await tools.swarm.execute("id", { action: "plan", goal: "g", members: [{ name: "api", brief: "full brief details", model: spec }] }, undefined, undefined, ctx);
+    refFor(ctx).planPending = false;
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    assert.equal((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.planPending, true);
+    await assert.rejects(tools.swarm.execute("id", { action: "add", name: "rogue", brief: "b", model: spec }, undefined, undefined, ctx), /plan must be approved first/);
+    // Without UI, add bypasses the gate (headless/evals/tests).
+    await tools.swarm.execute("id", { action: "add", name: "headless", brief: "b", model: spec }, undefined, undefined, { ...ctx, hasUI: false });
+    // Re-running /swarm <goal> with existing runtime commits doc.planPending = true.
+    await commands.swarm.handler("next goal", ctx);
+    assert.equal((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.planPending, true);
+    // "View a brief" displays full brief without mutating, loops back, and "Start" clears both flags.
+    answers.push("View a brief", "api", "Start");
+    await tools.swarm.execute("id", { action: "plan", goal: "g2", members: [{ name: "api", brief: "full brief details", model: spec }] }, undefined, undefined, ctx);
+    assert.ok(notes.some((n) => n.includes("Brief for api") && n.includes("full brief details")));
+    assert.equal(refFor(ctx).planPending, false);
+    assert.equal((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.planPending, false);
+    // Subsequent add now succeeds.
+    await tools.swarm.execute("id", { action: "add", name: "followup", brief: "b", model: spec }, undefined, undefined, ctx);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
+test("4.5 reusing a stopped worker name keeps the old record, transcript by id, active lookup by name, total usage and stoppedUsage cache", async () => {
+  const { default: swarm, Swarm, refFor } = await import("./index.ts");
+  const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => [model], getAvailable: async () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  faux.setResponses([fauxAssistantMessage("first-run-answer"), fauxAssistantMessage("second-run-answer"), fauxAssistantMessage("third-run-answer")]);
+  try {
+    const first = await tools.swarm.execute("id", { action: "add", name: "api", brief: "first brief", model: spec }, undefined, undefined, ctx);
+    const firstId = first.details.id as string;
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    const waitStatus = async (id: string, status: string) => {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const w = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers.find((item) => item.id === id);
+        if (w?.status === status) return w;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.fail(`worker ${id} did not reach ${status}`);
+    };
+    await waitStatus(firstId, "waiting");
+    await tools.swarm.execute("id", { action: "stop", name: "api" }, undefined, undefined, ctx);
+    const second = await tools.swarm.execute("id", { action: "add", name: "api", brief: "second brief", model: spec }, undefined, undefined, ctx);
+    const secondId = second.details.id as string;
+    assert.notEqual(secondId, firstId);
+    await waitStatus(secondId, "waiting");
+    // Both records remain in Swarm.workers.
+    const workers = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers;
+    assert.deepEqual(workers.map((w) => [w.id, w.name, w.status]), [[firstId, "api", "stopped"], [secondId, "api", "waiting"]]);
+    // Transcript by old id returns first worker's answer; transcript by name returns active second worker's answer.
+    const oldTr = (await tools.swarm_read.execute("id", { action: "transcript", name: firstId }, undefined, undefined, ctx)).content[0].text;
+    const activeTr = (await tools.swarm_read.execute("id", { action: "transcript", name: "api" }, undefined, undefined, ctx)).content[0].text;
+    assert.match(oldTr, /first-run-answer/);
+    assert.match(activeTr, /second-run-answer/);
+    // model action by name targets the active second worker instead of failing on the stopped predecessor.
+    await tools.swarm.execute("id", { action: "model", name: "api", model: spec, thinking: "low" }, undefined, undefined, ctx);
+    // status includes both workers and caches stopped worker usage.
+    const status = await tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
+    assert.equal(status.details.workers.length, 2);
+    assert.ok(status.details.usage[firstId] && status.details.usage[secondId]);
+    assert.ok(refFor(ctx).stoppedUsage?.has(firstId), "stopped worker usage is cached on RuntimeRef");
+    // A failed batch rollback reusing a stopped name preserves the predecessor too.
+    await tools.swarm.execute("id", { action: "stop", name: "api" }, undefined, undefined, ctx);
+    const ui = { setStatus: () => {}, setWidget: () => {}, notify: () => {}, select: async () => "Start", editor: async () => undefined };
+    const create = runtime.harness.createConversation.bind(runtime.harness);
+    let calls = 0;
+    runtime.harness.createConversation = async (options: any, c: any) => { if (++calls === 2) throw new Error("boom"); return create(options, c); };
+    await assert.rejects(tools.swarm.execute("id", { action: "plan", goal: "g", members: [{ name: "api", brief: "third", model: spec }, { name: "other", brief: "fails", model: spec }] }, undefined, undefined, { ...ctx, hasUI: true, ui }), /boom/);
+    runtime.harness.createConversation = create;
+    const after = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers;
+    assert.ok(after.some((w) => w.id === firstId && w.status === "stopped"));
+    assert.ok(after.some((w) => w.id === secondId && w.status === "stopped"));
+    assert.equal(after.filter((w) => w.name === "api").length, 3, "third aborted attempt did not overwrite predecessors");
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
+test("triageSource.deliver('coordinator') serializes through ref.flushing and never duplicates a follow-up", async () => {
+  const { default: swarm, appendMessage, triageSource, refFor } = await import("./index.ts");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} } };
+  try {
+    await tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
+    const runtime = await getDurableRuntime(ctx, "pi-swarm"), ref = refFor(ctx);
+    await appendMessage(runtime, "worker", "@coordinator ready");
+    // Race agent_settled (flushToCoordinator) against triageSource.deliver("coordinator").
+    const [delivered] = await Promise.all([
+      triageSource(runtime, ctx as any).deliver("coordinator"),
+      on.agent_settled({}, ctx),
+    ]);
+    await ref.flushing;
+    assert.equal(sent.length, 1, "post must be delivered exactly once");
+    assert.ok(delivered === "1 posts" || delivered === "nothing unread", `unexpected deliver result: ${delivered}`);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
+test("P1.1 structured evidence posts infer kinds, flag ungrounded claims, tag briefs, and filter read by kinds without skipping unread posts", async () => {
+  const { default: swarm, Swarm, appendMessage, paneSource } = await import("./index.ts");
+  const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => [model], getAvailable: async () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("swarm", { action: "read", since: 0, kinds: ["contract"] }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("checked contracts"),
+  ]);
+  try {
+    await tools.swarm.execute("id", { action: "add", name: "builder", brief: "build it", model: spec }, undefined, undefined, ctx);
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    const deadline = Date.now() + 5000;
+    while ((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers[0]!.status === "working" && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    const brief = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.messages[0]!;
+    assert.equal(brief.kind, "brief");
+    assert.equal(brief.ungrounded, undefined);
+
+    const ungroundedEv = await appendMessage(runtime, "builder", "[evidence] everything looks fine");
+    const groundedEv = await appendMessage(runtime, "builder", "fixed parser", undefined, { kind: "evidence", sources: [{ file: "src/parser.ts", line: 42 }] });
+    const ungroundedResult = await appendMessage(runtime, "builder", "[result] all done");
+    const ungroundedReviewPass = await appendMessage(runtime, "builder", "looks good", undefined, { kind: "review", sha: "1234567", verdict: "pass" });
+    const contract = await appendMessage(runtime, "coordinator", "[contract] v2 API");
+    assert.equal(ungroundedEv.message.kind, "evidence");
+    assert.equal(ungroundedEv.message.ungrounded, true);
+    assert.equal(groundedEv.message.kind, "evidence");
+    assert.equal(groundedEv.message.ungrounded, undefined);
+    assert.equal(ungroundedResult.message.kind, "result");
+    assert.equal(ungroundedResult.message.ungrounded, true);
+    assert.equal(ungroundedReviewPass.message.ungrounded, true);
+    assert.equal(contract.message.kind, "contract");
+
+    // Coordinator read filtered by kinds returns only matching messages.
+    const filtered = await tools.swarm.execute("id", { action: "read", since: 0, kinds: ["evidence"] }, undefined, undefined, ctx);
+    assert.match(filtered.content[0].text, /\[evidence\] \[ungrounded\]: \[evidence\] everything looks fine/);
+    assert.match(filtered.content[0].text, /\[evidence\]: fixed parser/);
+    assert.doesNotMatch(filtered.content[0].text, /\[contract\]/);
+    assert.doesNotMatch(filtered.content[0].text, /build it/);
+
+    // Worker read with kinds must not advance lastReadSeq past earlier posts of other kinds.
+    const conv = (await runtime.harness.conversation((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers[0]!.conversationId as never, BACKGROUND_CONTEXT))!;
+    const beforeSeq = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers[0]!.lastReadSeq ?? 0;
+    faux.appendResponses([
+      fauxAssistantMessage(fauxToolCall("swarm", { action: "read", since: 0, kinds: ["contract"] }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("done"),
+    ]);
+    await (await conv.submit({ type: "input", content: "read contracts" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+    const afterSeq = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers[0]!.lastReadSeq ?? 0;
+    assert.equal(afterSeq, beforeSeq, "filtered read with kinds must not skip unread posts of other kinds");
+
+    // paneSource exposes optional kind, ungrounded, sha, verdict on PaneMessage.
+    const view = await paneSource(runtime, ctx as any).load();
+    const msgMap = new Map(view.messages.map((m) => [m.seq, m]));
+    assert.equal(msgMap.get(ungroundedEv.message.seq)?.kind, "evidence");
+    assert.equal(msgMap.get(ungroundedEv.message.seq)?.ungrounded, true);
+    assert.equal(msgMap.get(ungroundedReviewPass.message.seq)?.sha, "1234567");
+    assert.equal(msgMap.get(ungroundedReviewPass.message.seq)?.verdict, "pass");
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
+test("P1.2 integrate uses isolated worktree, aborts conflicts cleanly, checks out detached SHA with cleanup, verifies pass/fail, and flips stale on new commit", async () => {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const { mkdtemp, rm, stat, writeFile, readFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { default: swarm, Swarm, paneSource } = await import("./index.ts");
+  const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const exec = promisify(execFile);
+  const repo = await mkdtemp(join(tmpdir(), "pi-swarm-git-"));
+  const worktreesDir = `${repo}.swarm-worktrees`;
+  const git = async (cwd: string, ...args: string[]) => (await exec("git", args, { cwd })).stdout.trim();
+  await git(repo, "init", "-b", "main");
+  await git(repo, "config", "user.email", "test@example.com");
+  await git(repo, "config", "user.name", "Test User");
+  await writeFile(join(repo, "app.txt"), "base\n");
+  await git(repo, "add", "app.txt");
+  await git(repo, "commit", "-m", "feat: initial");
+  const baseSha = await git(repo, "rev-parse", "HEAD");
+  // Non-conflicting branch feat-a.
+  await git(repo, "checkout", "-b", "feat-a");
+  await writeFile(join(repo, "app.txt"), "from-a\n");
+  await git(repo, "add", "app.txt");
+  await git(repo, "commit", "-m", "feat: branch a");
+  // Conflicting branch feat-b from base.
+  await git(repo, "checkout", "-b", "feat-b", baseSha);
+  await writeFile(join(repo, "app.txt"), "from-b\n");
+  await git(repo, "add", "app.txt");
+  await git(repo, "commit", "-m", "feat: branch b");
+  await git(repo, "checkout", "main");
+
+  const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => [model], getAvailable: async () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), cwd: repo, model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("ok")));
+  try {
+    // 1. Integrate feat-a into swarm/integration inside isolated worktree.
+    const integrated = await tools.swarm.execute("id", { action: "integrate", branches: ["feat-a"] }, undefined, undefined, ctx);
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    const integration = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.integration!;
+    const realSha = await git(repo, "rev-parse", "swarm/integration");
+    assert.equal(integration.branch, "swarm/integration");
+    assert.equal(integration.headSha, realSha);
+    assert.notEqual(integration.headSha, baseSha);
+    assert.equal(await readFile(join(repo, "app.txt"), "utf8"), "base\n", "main working copy must stay untouched");
+    assert.equal(await git(repo, "status", "--porcelain"), "", "main working copy must stay clean");
+    assert.match(integrated.content[0].text, /verification: unverified/);
+    const contractMsg = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.messages.at(-1)!;
+    assert.equal(contractMsg.kind, "contract");
+    assert.match(contractMsg.text, new RegExp(realSha));
+    const intWt = integrated.details.worktree as string;
+    assert.equal(await readFile(join(intWt, "app.txt"), "utf8"), "from-a\n");
+
+    // 2. Conflicting branch feat-b aborts cleanly and keeps swarm/integration at realSha.
+    await assert.rejects(tools.swarm.execute("id", { action: "integrate", branches: ["feat-b"] }, undefined, undefined, ctx), /Merge conflict integrating feat-b/);
+    assert.equal(await git(repo, "rev-parse", "swarm/integration"), realSha);
+    assert.equal(await git(intWt, "status", "--porcelain"), "");
+
+    // 3. Detached SHA checkout validations and verifyIntegration + stop cleanup.
+    await assert.rejects(tools.swarm.execute("id", { action: "add", name: "bad1", brief: "b", model: spec, verifySha: "deadbeef00000000000000000000000000000000" }, undefined, undefined, ctx), /Commit not found/);
+    await assert.rejects(tools.swarm.execute("id", { action: "add", name: "bad2", brief: "b", model: spec, worktree: true, verifyIntegration: true }, undefined, undefined, ctx), /cannot combine worktree/);
+    const added = await tools.swarm.execute("id", { action: "add", name: "judge", brief: "check integration", model: spec, verifyIntegration: true }, undefined, undefined, ctx);
+    assert.equal(added.details.verifiedSha, realSha);
+    assert.equal(added.details.branch, undefined);
+    const judgeCwd = added.details.cwd as string;
+    assert.equal(await git(judgeCwd, "rev-parse", "HEAD"), realSha);
+    assert.equal(await git(judgeCwd, "branch", "--show-current"), "", "verifier worktree must be detached");
+    const deadline = Date.now() + 5000;
+    while ((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers[0]!.status === "working" && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    const stopped = await tools.swarm.execute("id", { action: "stop", name: "judge", cleanup: true }, undefined, undefined, ctx);
+    assert.match(stopped.content[0].text, /Removed /);
+    await assert.rejects(stat(judgeCwd), /ENOENT/);
+
+    // 4. Ungrounded verify pass stays unverified; grounded verify pass marks verified; review fail marks failed.
+    await tools.swarm.execute("id", { action: "verify", sha: realSha, verdict: "pass", summary: "looks great" }, undefined, undefined, ctx);
+    let statusRes = await tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
+    assert.equal(statusRes.details.verification.state, "unverified");
+    assert.equal(statusRes.details.verification.ungrounded, true);
+
+    await tools.swarm.execute("id", { action: "verify", sha: realSha.slice(0, 7), verdict: "pass", summary: "npm test passed", sources: [{ check: "npm test", exitCode: 0 }], checks: ["npm test"] }, undefined, undefined, ctx);
+    statusRes = await tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
+    assert.equal(statusRes.details.verification.state, "verified");
+    assert.match(statusRes.content[0].text, /verification: verified @/);
+    assert.equal((await paneSource(runtime, ctx as any).load()).verification?.state, "verified");
+
+    // Review post with sha + verdict automatically records VerificationRecord.
+    await tools.swarm.execute("id", { action: "post", kind: "review", sha: realSha, verdict: "fail", text: "app.txt:1 regression found" }, undefined, undefined, ctx);
+    assert.equal((await paneSource(runtime, ctx as any).load()).verification?.state, "failed");
+
+    // Re-verify pass, then advance swarm/integration directly in git -> refreshIntegration flips to stale!
+    await tools.swarm.execute("id", { action: "verify", sha: realSha, verdict: "pass", summary: "app.txt:1 verified ok" }, undefined, undefined, ctx);
+    assert.equal((await paneSource(runtime, ctx as any).load()).verification?.state, "verified");
+
+    await writeFile(join(intWt, "extra.txt"), "direct commit\n");
+    await git(intWt, "add", "extra.txt");
+    await git(intWt, "commit", "-m", "feat: advance integration");
+    const newSha = await git(intWt, "rev-parse", "HEAD");
+    statusRes = await tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
+    assert.equal(statusRes.details.verification.state, "stale");
+    assert.equal(statusRes.details.verification.verifiedSha, realSha);
+    assert.equal(statusRes.details.verification.headSha, newSha);
+    assert.match(statusRes.content[0].text, /verification: stale/);
+    assert.equal((await paneSource(runtime, ctx as any).load()).verification?.state, "stale");
+  } finally {
+    await on.session_shutdown({ reason: "quit" }, ctx);
+    await rm(worktreesDir, { recursive: true, force: true });
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("P1.3 park sleeps indefinitely on signal (mentionsOnly default true), survives restart, surfaces parkedReason across views, and blind status redacts peers", async () => {
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { Harness, createRegistry } = await import("@earendil-works/pi-durable");
+  const { openNodeSqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite/node");
+  const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const { appendMessage, createSwarmExtension, paneSource, triageSource, refFor, Swarm, Waiters } = await import("./index.ts");
+  const dir = await mkdtemp(join(tmpdir(), "pi-swarm-park-"));
+  const faux = fauxProvider(), models = createModels();
+  models.setProvider(faux.provider);
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("swarm", { action: "park", reason: "waiting on schema" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("resumed after mention"),
+  ]);
+  const ref: any = {};
+  const board = createSwarmExtension(ref);
+  const open = async () => {
+    const registry = createRegistry();
+    registry.install(board);
+    const harness = await Harness.open(await openNodeSqliteStorage(join(dir, "swarm.sqlite")), { models: () => models, registry }, BACKGROUND_CONTEXT);
+    ref.value = { harness, registry, models, settling: new Set() };
+    harness.resume();
+    return harness;
+  };
+  try {
+    let harness = await open();
+    const model = faux.getModel();
+    const scout = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [board] } }, BACKGROUND_CONTEXT);
+    const blind = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [board] } }, BACKGROUND_CONTEXT);
+    await harness.commit(async (tx) => {
+      (await tx.doc(Swarm)).workers.push(
+        { id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: scout.id, submissionId: 0, status: "working", joined: 0 },
+        { id: "v1", name: "Judge", blind: true, model: "m", thinking: "off", brief: "b", conversationId: blind.id, submissionId: 0, status: "waiting", joined: 0 },
+      );
+    }, BACKGROUND_CONTEXT);
+    const submissionId = (await scout.submit({ type: "input", content: "park now" }, BACKGROUND_CONTEXT)).id;
+    while (!(await harness.inspect(BACKGROUND_CONTEXT)).tasks.some((task) => task.record.state.status === "sleeping")) await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // Verify indefinite signal-only waiter metadata (mentionsOnly defaults to true).
+    const waiter = (await harness.snapshot(Waiters, BACKGROUND_CONTEXT))!.waiters.find((w) => !w.returned)!;
+    assert.equal(waiter.indefinite, true);
+    assert.equal(waiter.mentionsOnly, true);
+    assert.equal(waiter.reason, "waiting on schema");
+    const sleepingTask = (await harness.inspect(BACKGROUND_CONTEXT)).tasks.find((task) => task.record.id === waiter.taskId)!;
+    assert.equal(sleepingTask.record.state.status, "sleeping");
+    assert.equal((sleepingTask.record.state as any).until, undefined, "park must register signal-only sleep with no timeout deadline");
+
+    // Verify parkedReason + waiting displayStatus in paneSource and triageSource.
+    const ctx = { ...context(`park-${crypto.randomUUID()}`), model: undefined, modelRegistry: { find: () => undefined } } as any;
+    const sharedRef = refFor(ctx);
+    sharedRef.value = ref.value;
+    const pane = await paneSource(ref.value, ctx).load();
+    const scoutPane = pane.workers.find((w) => w.id === "w1")!;
+    assert.equal(scoutPane.status, "waiting");
+    assert.equal(scoutPane.parkedReason, "waiting on schema");
+    const triage = await triageSource(ref.value, ctx).load();
+    const scoutTriage = triage.members.find((m) => m.key === "w1")!;
+    assert.equal(scoutTriage.status, "waiting");
+    assert.equal(scoutTriage.parkedReason, "waiting on schema");
+
+    // Blind verifier status redacts peers (names, statuses, lastPostSeq).
+    const tool = board.tools![0] as any;
+    const blindStatus = await tool.execute({ action: "status" }, { conversationId: blind.id, taskId: -1 }, BACKGROUND_CONTEXT);
+    assert.match(blindStatus.structuredOutput.result, /Peers: hidden \(blind verifier\)/);
+    assert.doesNotMatch(blindStatus.structuredOutput.result, /Scout/);
+
+    // Restart: park survives close + reopen; non-mention post does not wake it (mentionsOnly default true).
+    await harness.close(BACKGROUND_CONTEXT);
+    harness = await open();
+    await appendMessage(ref.value, "coordinator", "unrelated chatter");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.ok((await harness.snapshot(Waiters, BACKGROUND_CONTEXT))!.waiters.some((w) => !w.returned && w.name === "Scout"), "non-mention post must not wake default-mentionsOnly park");
+
+    // Mention wakes it after restart.
+    await appendMessage(ref.value, "coordinator", "@scout schema is ready");
+    const submission = await harness.submission(submissionId, BACKGROUND_CONTEXT);
+    assert.equal((await submission!.wait(BACKGROUND_CONTEXT)).status, "done");
+    const resumed = (await harness.conversation(scout.id, BACKGROUND_CONTEXT))!;
+    assert.match(JSON.stringify((await resumed.context(BACKGROUND_CONTEXT)).messages), /schema is ready/);
+    await harness.close(BACKGROUND_CONTEXT);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

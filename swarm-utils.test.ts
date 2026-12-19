@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isPaused, displayStatus, statusBar, loopOf, stallRules, toolOutcomes, waitEdges, waitersOn, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, overview, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, BRIEF_DISCIPLINE, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, widgetLines, formatTokens, formatCost, contextPercent, contextLevel, usageText } from "./swarm-utils.ts";
+import { POST_KINDS, inferPostKind, hasEvidenceSource, verificationStatus, verificationBadge, boardRow, isPaused, displayStatus, statusBar, loopOf, stallRules, toolOutcomes, waitEdges, waitersOn, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, modelFamily, overview, planCard, reaches, boardView, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, BRIEF_DISCIPLINE, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, widgetLines, formatTokens, formatCost, contextPercent, contextLevel, usageText } from "./swarm-utils.ts";
 
 const rows = [
   { seq: 1, id: "a", workerId: "lead", text: "hello", mentions: ["worker"], timestamp: "now" },
@@ -393,4 +393,199 @@ test("an open stall shows in the widget and the status bar with the triage key",
   assert.equal(widgetLines({ title: "Perf", stall: "api", workers, messages: [] })[0], "● Swarm(Perf) · ⚠ stall @api · alt+t · 0 posts · alt+s board · alt+x dismiss");
   assert.equal(statusBar(workers, 0, "api"), "swarm 1 working · ⚠ stall @api · alt+t · /swarm");
   assert.equal(statusBar(workers), "swarm 1 working · /swarm");
+});
+
+test("modelFamily maps known families across providers and falls back to provider", () => {
+  assert.equal(modelFamily("anthropic/claude-sonnet-4-5"), "claude");
+  assert.equal(modelFamily("openrouter/anthropic/claude-3.7-sonnet"), "claude");
+  assert.equal(modelFamily("vertex/gemini-2.5-pro"), "gemini");
+  assert.equal(modelFamily("openai/gpt-5"), "openai");
+  assert.equal(modelFamily("azure/gpt4o"), "openai");
+  assert.equal(modelFamily("openrouter/openai/o3-mini"), "openai");
+  assert.equal(modelFamily("azure/o1"), "openai");
+  assert.equal(modelFamily("azure/o4-mini"), "openai");
+  assert.equal(modelFamily("github/codex-mini"), "openai");
+  assert.equal(modelFamily("openrouter/deepseek/deepseek-r1"), "deepseek");
+  assert.equal(modelFamily("fireworks/qwen3-coder"), "qwen");
+  assert.equal(modelFamily("meta/llama-3.3-70b"), "llama");
+  assert.equal(modelFamily("xai/grok-3"), "grok");
+  assert.equal(modelFamily("mistral/mistral-large"), "mistral");
+  assert.equal(modelFamily("alpha/a1"), "alpha");
+  assert.equal(modelFamily("alpha/foo-o30"), "alpha");
+});
+
+test("blind boardView, selectMessages, reaches, unansweredPing and waitEdges isolate pre-join posts and other workers' briefs", () => {
+  const blind = { name: "check-1", id: "v1", blind: true, joined: 2 };
+  const view = boardView(blind, false);
+  assert.deepEqual(view, { directOf: "check-1", minSeq: 2, ownWorkerId: "v1" });
+  const msgs: BoardMessage[] = [
+    { seq: 1, id: "m1", workerId: "coordinator", text: "@check-1 old", mentions: ["check-1"], timestamp: "t" },
+    { seq: 2, id: "m2", workerId: "coordinator", text: "@check-1 joined boundary", mentions: ["check-1"], timestamp: "t" },
+    { seq: 3, id: "m3", workerId: "coordinator", text: "@api @check-1 builder brief", mentions: ["api", "check-1"], timestamp: "t", requestId: "brief:b1" },
+    { seq: 4, id: "m4", workerId: "coordinator", text: "@check-1 own brief", mentions: ["check-1"], timestamp: "t", requestId: "brief:v1" },
+    { seq: 5, id: "m5", workerId: "coordinator", text: "@check group post", mentions: ["check"], timestamp: "t" },
+    { seq: 6, id: "m6", workerId: "coordinator", text: "@all broadcast", mentions: ["all"], timestamp: "t" },
+  ];
+  assert.deepEqual(selectMessages(msgs, 0, undefined, view).map((row) => row.seq), [4]);
+  assert.equal(reaches(msgs[2]!, blind), false, "another worker's brief must not reach blind verifier");
+  assert.equal(reaches(msgs[3]!, blind), true, "own brief reaches blind verifier");
+  assert.equal(reaches(msgs[4]!, blind), false, "group mention must not reach blind verifier");
+  assert.equal(reaches(msgs[5]!, blind), false, "@all must not reach blind verifier");
+  // Stall monitor must not ping blind verifier for a builder's brief mentioning @check-1.
+  const verdict = evaluateStall({ workers: [{ id: "v1", name: "check-1", blind: true, status: "waiting", joined: 2 }], messages: [msgs[2]!], sequence: 3, coordinatorLastReadSeq: 3, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set() }) as Stall;
+  assert.doesNotMatch(verdict.sig, /^mention:/);
+  // waitEdges uses reaches: coordinator posting builder brief or @check group does not wait on blind check-1.
+  assert.deepEqual(Object.fromEntries(waitEdges([{ name: "coordinator" }, blind], [msgs[2]!])), {});
+  assert.deepEqual(Object.fromEntries(waitEdges([{ name: "coordinator" }, blind], [msgs[4]!])), {});
+  assert.deepEqual(Object.fromEntries(waitEdges([{ name: "coordinator" }, blind], [msgs[3]!])), { coordinator: ["check-1"] });
+});
+
+test("planCard warns on matching model family across different providers and on existingBuilders, and keeps DONE MEANS when truncated", () => {
+  const familyCard = planCard({
+    goal: "Ship",
+    members: [
+      { name: "api", brief: "build", model: "anthropic/claude-sonnet-4", thinking: "medium", worktree: true },
+      { name: "judge", brief: "check", model: "openrouter/anthropic/claude-3.7-sonnet", thinking: "medium", worktree: false, blind: true },
+    ],
+  }).join("\n");
+  assert.match(familyCard, /⚠ blind judge uses claude, a builder's model family, and may share their blind spots/);
+  const existingCard = planCard({
+    goal: "Verify",
+    existingBuilders: ["alpha/a1"],
+    members: [{ name: "judge", brief: "check", model: "alpha/a2", thinking: "off", worktree: false, blind: true }],
+  }).join("\n");
+  assert.match(existingCard, /⚠ blind judge uses alpha, a builder's provider, and may share their blind spots/);
+  const longBrief = `PROBLEM: ${"refactor the auth flow carefully ".repeat(14)}DONE MEANS: npm test && npm run typecheck pass`;
+  const truncatedCard = planCard({
+    goal: "Long",
+    members: [{ name: "api", brief: longBrief, model: "alpha/a1", thinking: "off", worktree: true }],
+  });
+  const briefRow = truncatedCard.at(-1)!;
+  assert.ok(briefRow.length <= 302, String(briefRow.length));
+  assert.match(briefRow, /^  PROBLEM: refactor/);
+  assert.match(briefRow, /… DONE MEANS: npm test && npm run typecheck pass$/);
+  const veryLongDone = `PROBLEM: ${"context ".repeat(50)}DONE MEANS: ${"verify every single invariant in the repo ".repeat(12)}`;
+  const veryLongRow = planCard({
+    goal: "VeryLong",
+    members: [{ name: "api", brief: veryLongDone, model: "alpha/a1", thinking: "off", worktree: true }],
+  }).at(-1)!;
+  assert.ok(veryLongRow.length <= 302, String(veryLongRow.length));
+  assert.match(veryLongRow, /^  PROBLEM: context/);
+  assert.match(veryLongRow, /… DONE MEANS: verify/);
+});
+
+test("workerInstructions places shared static rules before worker-specific text and updates Rule 4 for zero-token waiting", () => {
+  const a = workerInstructions("api", "build api", "swarm/api-1", "ctx-a", "SHARED AGENTS RULES", false);
+  const b = workerInstructions("ui", "build ui", "swarm/ui-2", "ctx-b", "SHARED AGENTS RULES", true);
+  assert.ok(a.startsWith("SHARED AGENTS RULES\nUse the swarm tool"));
+  assert.ok(b.startsWith("SHARED AGENTS RULES\nUse the swarm tool"));
+  const workerStartA = a.indexOf("You are swarm worker api.");
+  const workerStartB = b.indexOf("You are swarm worker ui.");
+  assert.equal(workerStartA, workerStartB);
+  assert.equal(a.slice(0, workerStartA), b.slice(0, workerStartB), "shared prefix must be byte-identical across workers");
+  assert.match(a.slice(0, workerStartA), /end your turn.*zero token cost.*mentionsOnly: true/s);
+  assert.match(a.slice(0, workerStartA), /kind\/sources/);
+  assert.match(a.slice(0, workerStartA), /action: "park"/);
+});
+
+test("P1.1 POST_KINDS, inferPostKind, hasEvidenceSource, kinds filter, and backward-compatible boardRow/boardLine formatting", () => {
+  assert.deepEqual(POST_KINDS, ["brief", "evidence", "hypothesis", "contract", "blocker", "review", "fix", "result"]);
+  assert.equal(inferPostKind("[evidence] src/a.ts:12"), "evidence");
+  assert.equal(inferPostKind("@coordinator [REVIEW] looks ok"), "review");
+  assert.equal(inferPostKind("note [Blocker] waiting on schema"), "blocker");
+  assert.equal(inferPostKind("[brief] do it"), "brief");
+  assert.equal(inferPostKind("[hypothesis] maybe cache"), "hypothesis");
+  assert.equal(inferPostKind("[contract] v2"), "contract");
+  assert.equal(inferPostKind("[fix] patched"), "fix");
+  assert.equal(inferPostKind("[result] done"), "result");
+  assert.equal(inferPostKind("[stall] [done] plain update"), undefined);
+
+  assert.equal(hasEvidenceSource("vague claim", [{ file: "src/a.ts", line: 4 }]), true);
+  assert.equal(hasEvidenceSource("vague claim", [{ commit: "abc1234" }]), true);
+  assert.equal(hasEvidenceSource("vague claim", [{ check: "npm test", exitCode: 0 }]), true);
+  assert.equal(hasEvidenceSource("vague claim", [{ file: "  ", check: "" }]), false);
+  assert.equal(hasEvidenceSource("found bug at src/auth/login.ts:42"), true);
+  assert.equal(hasEvidenceSource("checked index.ts:10"), true);
+  assert.equal(hasEvidenceSource("see https://example.com:8080 for docs"), false);
+  assert.equal(hasEvidenceSource("verified commit 0123abcd on branch"), true);
+  assert.equal(hasEvidenceSource("commit deadbeef fixes it"), true);
+  assert.equal(hasEvidenceSource("the defaced and effaced prose stays ungrounded"), false);
+  assert.equal(hasEvidenceSource("npm test passed"), true);
+  assert.equal(hasEvidenceSource("npm run typecheck ok"), true);
+  assert.equal(hasEvidenceSource("42/42 pass"), true);
+  assert.equal(hasEvidenceSource("exit 0"), true);
+  assert.equal(hasEvidenceSource("looks good, tests are fine"), false);
+
+  const msgs: BoardMessage[] = [
+    { seq: 1, id: "1", workerId: "coordinator", text: "@api go", mentions: ["api"], timestamp: "t", kind: "brief" },
+    { seq: 2, id: "2", workerId: "api", text: "src/a.ts:1", mentions: [], timestamp: "t", kind: "evidence" },
+    { seq: 3, id: "3", workerId: "api", text: "done", mentions: [], timestamp: "t", kind: "result", ungrounded: true },
+    { seq: 4, id: "4", workerId: "api", text: "plain", mentions: [], timestamp: "t" },
+  ];
+  assert.deepEqual(selectMessages(msgs, 0, undefined, { kinds: ["evidence", "result"] }).map((row) => row.seq), [2, 3]);
+  assert.deepEqual(boardView({ name: "api" }, false, ["contract"]), { mentionsOf: undefined, kinds: ["contract"] });
+  assert.deepEqual(boardView({ name: "api" }, false), { mentionsOf: undefined });
+
+  // Byte-for-byte unchanged without tags or for grounded brief.
+  assert.equal(boardRow(msgs[3]!), "#4 api: plain");
+  assert.equal(boardRow(msgs[0]!), "#1 coordinator: @api go");
+  assert.equal(boardLine(msgs[3]!), "[swarm peer #4 from api]\n  plain");
+  assert.equal(boardLine(msgs[0]!), "[swarm #1 from coordinator]\n  @api go");
+  // Tagged when kind != brief or ungrounded.
+  assert.equal(boardRow(msgs[1]!), "#2 api [evidence]: src/a.ts:1");
+  assert.equal(boardRow(msgs[2]!), "#3 api [result] [ungrounded]: done");
+  assert.equal(boardLine(msgs[1]!), "[swarm peer #2 from api [evidence]]\n  src/a.ts:1");
+  assert.equal(boardLine(msgs[2]!), "[swarm peer #3 from api [result] [ungrounded]]\n  done");
+  assert.equal(boardRow({ seq: 5, workerId: "coordinator", text: "x", kind: "brief", ungrounded: true }), "#5 coordinator [brief] [ungrounded]: x");
+});
+
+test("P1.2 verificationStatus handles prefix SHAs, ungrounded passes, fails, and stale integration heads", () => {
+  const integration = { branch: "swarm/integration", baseSha: "1111111aaaaaaa", headSha: "2222222bbbbbbb", updatedAt: "t" };
+  assert.deepEqual(verificationStatus(undefined, undefined), { state: "unverified" });
+  assert.deepEqual(verificationStatus(integration, []), { state: "unverified", headSha: integration.headSha });
+
+  const passOld = { id: "v1", sha: "2222222", verifier: "judge", verdict: "pass" as const, summary: "npm test passed", at: "t1" };
+  assert.deepEqual(verificationStatus(integration, [passOld]), { state: "verified", headSha: integration.headSha, verifiedSha: "2222222", verifier: "judge", verdict: "pass" });
+  assert.match(verificationBadge(verificationStatus(integration, [passOld])), /^verification: verified @2222222 \(judge\)$/);
+
+  const ungroundedPass = { id: "v2", sha: integration.headSha, verifier: "judge", verdict: "pass" as const, summary: "lgtm", ungrounded: true as const, at: "t2" };
+  assert.equal(verificationStatus(integration, [ungroundedPass]).state, "unverified");
+  assert.equal(verificationStatus(integration, [ungroundedPass]).ungrounded, true);
+  assert.match(verificationBadge(verificationStatus(integration, [ungroundedPass])), /unverified @2222222 \(ungrounded\)/);
+
+  const failHead = { id: "v3", sha: "2222222BBBBBBB", verifier: "judge", verdict: "fail" as const, summary: "exit 1", at: "t3" };
+  assert.deepEqual(verificationStatus(integration, [passOld, failHead]), { state: "failed", headSha: integration.headSha, verifiedSha: "2222222BBBBBBB", verifier: "judge", verdict: "fail" });
+
+  const advanced = { ...integration, headSha: "3333333ccccccc" };
+  assert.deepEqual(verificationStatus(advanced, [passOld]), { state: "stale", headSha: "3333333ccccccc", verifiedSha: "2222222", verifier: "judge", verdict: "pass" });
+  assert.match(verificationBadge(verificationStatus(advanced, [passOld])), /^verification: stale \(verified @2222222, head @3333333\)$/);
+
+  // Without integration doc, latest record wins.
+  assert.deepEqual(verificationStatus(undefined, [passOld]), { state: "verified", verifiedSha: "2222222", verifier: "judge", verdict: "pass" });
+  assert.deepEqual(verificationStatus(undefined, [passOld, failHead]), { state: "failed", verifiedSha: "2222222BBBBBBB", verifier: "judge", verdict: "fail" });
+});
+
+test("P1.3 parked workers display as waiting across displayStatus, statusBar, widgetLines, and overview without elapsed timer", () => {
+  const now = Date.parse("2026-01-01T01:00:00.000Z");
+  const parked = { name: "ui", id: "u", status: "working" as const, startedAt: "2026-01-01T00:50:00.000Z", parkedReason: "waiting on api schema" };
+  const active = { name: "api", id: "a", status: "working" as const, startedAt: "2026-01-01T00:58:00.000Z" };
+  assert.equal(displayStatus(parked), "waiting");
+  assert.equal(displayStatus(active), "working");
+  assert.equal(statusBar([parked, active]), "swarm 1 working · /swarm");
+  assert.equal(statusBar([parked]), "swarm 0 working · /swarm");
+  const lines = widgetLines({
+    title: "Demo",
+    verification: { state: "stale", headSha: "3333333ccc", verifiedSha: "2222222bbb" },
+    workers: [parked, active],
+    messages: [],
+  }, new Set(), now);
+  assert.equal(lines[0], "● Swarm(Demo) · verification: stale (verified @2222222, head @3333333) · 0 posts · alt+s board · alt+x dismiss");
+  assert.equal(lines[1], "  ● api · working · 2m00s");
+  assert.equal(lines[2], "  ○ ui · waiting · parked: waiting on api schema");
+  assert.doesNotMatch(lines[2]!, /10m00s/);
+  assert.deepEqual(overview([parked, active], []), [
+    "Overview · 2 workers · 1 working · 1 waiting",
+    "  ui · waiting (parked: waiting on api schema)",
+    "  api · working",
+  ]);
 });
