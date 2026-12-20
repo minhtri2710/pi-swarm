@@ -857,15 +857,11 @@ async function switchWorkerModel(runtime: DurableRuntime, registry: NonNullable<
     const levels = readLevels(), slash = current.model.indexOf("/");
     if (slash <= 0 || !TASK_LEVELS.some((level) => levels[level]?.some((entry) => entry.model === current.model))) return undefined;
     const attempted = [...new Set([...(current.attemptedModels ?? []), current.model])];
-    let skipped = attempted;
-    if (current.blind) {
-      const builderSpecs = doc.workers.filter((item) => item.status !== "stopped" && !item.blind).map((item) => item.model);
-      const builderProviders = new Set(builderSpecs.map(providerOfSpec));
-      const builderFamilies = new Set(builderSpecs.map(modelFamily));
-      const excluded = TASK_LEVELS.flatMap((level) => (levels[level] ?? []).map((entry) => entry.model)).filter((spec) => builderProviders.has(providerOfSpec(spec)) || builderFamilies.has(modelFamily(spec)));
-      skipped = [...new Set([...attempted, ...excluded])];
-    }
-    const next = fallbackModel(levels, registry, { provider: current.model.slice(0, slash), modelId: current.model.slice(slash + 1) }, skipped);
+    // A blind worker never moves to a provider or model family an active builder uses.
+    const builderSpecs = current.blind ? doc.workers.filter((item) => item.status !== "stopped" && !item.blind).map((item) => item.model) : [];
+    const builderProviders = new Set(builderSpecs.map(providerOfSpec)), builderFamilies = new Set(builderSpecs.map(modelFamily));
+    const skip = (entry: { model: string }) => builderProviders.has(providerOfSpec(entry.model)) || builderFamilies.has(modelFamily(entry.model));
+    const next = fallbackModel(levels, registry, { provider: current.model.slice(0, slash), modelId: current.model.slice(slash + 1) }, attempted, { skip });
     let admitted: number | undefined;
     // A continue must be the commit's first table write; a run already going on queued posts settles the worker on its own.
     if (next) try { admitted = await conversation.admit(tx, { type: "continue" }); } catch (error) { if (error instanceof ConversationBusy) return undefined; throw error; }
