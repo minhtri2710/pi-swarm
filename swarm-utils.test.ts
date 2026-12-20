@@ -477,8 +477,8 @@ test("planCard warns on matching model family across different providers and on 
 test("workerInstructions places shared static rules before worker-specific text and updates Rule 4 for zero-token waiting", () => {
   const a = workerInstructions("api", "build api", "swarm/api-1", "ctx-a", "SHARED AGENTS RULES", false);
   const b = workerInstructions("ui", "build ui", "swarm/ui-2", "ctx-b", "SHARED AGENTS RULES", true);
-  assert.ok(a.startsWith("SHARED AGENTS RULES\nUse the swarm tool"));
-  assert.ok(b.startsWith("SHARED AGENTS RULES\nUse the swarm tool"));
+  assert.ok(a.startsWith("SHARED AGENTS RULES\n\nUse the swarm tool"));
+  assert.ok(b.startsWith("SHARED AGENTS RULES\n\nUse the swarm tool"));
   const workerStartA = a.indexOf("You are swarm worker api.");
   const workerStartB = b.indexOf("You are swarm worker ui.");
   assert.equal(workerStartA, workerStartB);
