@@ -17,7 +17,7 @@ import { codemodeOf, configureWorkerCodemode, holdWorkerCodemode, releaseWorkerC
 import { processState } from "@minhtri2710/pi-durable-shared/process-state";
 import { guards, type ParkedCall } from "@minhtri2710/pi-durable-shared/guards-host";
 import { resolveModel } from "@minhtri2710/pi-durable-shared/model";
-import { fallbackModel, isTransientModelError, readLevels, reportModelFallback, resolveLevel, TASK_LEVELS, type TaskLevel } from "@minhtri2710/pi-durable-shared/levels";
+import { fallbackModel, isTransientModelError, readLevels, reportModelFallback, reservePick, resolveLevel, TASK_LEVELS, type TaskLevel } from "@minhtri2710/pi-durable-shared/levels";
 import { sessionHolder, stopStatus, trackStatus, type Tracked } from "@minhtri2710/pi-durable-shared/status";
 import { createWorktree } from "@minhtri2710/pi-durable-shared/worktree";
 import { codemodeSection as codemodeSectionFor, entryText, projectRulesBlock, workerAgentOptions } from "@minhtri2710/pi-durable-shared/worker-prompts";
@@ -523,12 +523,13 @@ const coordinatorContext = (ctx: ExtensionContext) => coordinatorDigest(ctx.sess
  */
 /**
  * The model and thinking a new worker gets: a named model over the level's least busy available one over the session's;
- * the record keeps the result, so a restart reuses it. Throws for a model that is unknown or unauthenticated.
+ * the record keeps the result, so a restart reuses it. Throws for a model that is unknown or unauthenticated. A level's
+ * pick counts as load (`reserve`) unless the caller reserves it itself, as a plan does until it starts.
  */
-function workerModel(ctx: ExtensionContext, params: Pick<AddParams, "model" | "level" | "thinking">) {
-  const level = params.model ? undefined : resolveLevel(ctx.modelRegistry, params.level);
+function workerModel(ctx: ExtensionContext, params: Pick<AddParams, "model" | "level" | "thinking">, reserve = true) {
+  const level = params.model ? undefined : resolveLevel(ctx.modelRegistry, params.level, undefined, { reserve });
   const modelSpec = params.model ?? level?.spec ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "");
-  return { modelSpec, model: resolveModel(ctx.modelRegistry, modelSpec), thinking: params.thinking ?? level?.thinking ?? ctx.thinkingLevel ?? "medium" };
+  return { modelSpec, model: resolveModel(ctx.modelRegistry, modelSpec), thinking: params.thinking ?? level?.thinking ?? ctx.thinkingLevel ?? "medium", fromLevel: level !== undefined };
 }
 async function addWorker(runtime: DurableRuntime, ctx: ExtensionContext, compaction: CompactionSettings | undefined, codemode: WorkerCodemode, params: AddParams, name: string, brief: string, state: readonly WorkerRecord[], integration?: IntegrationState) {
   const { modelSpec, model, thinking } = workerModel(ctx, params);
@@ -1388,71 +1389,81 @@ export default function (pi: ExtensionAPI) {
           // Checked before the user is asked, so no one approves a plan that cannot start.
           checkBatch(state.workers, items, state.integration);
           await Promise.all(items.map((item) => item.params.tools ? selectWorkerTools(item.params.tools, getAgentDir()) : undefined));
-          const chosen = params.members.map((member) => workerModel(ctx, member));
-          // A blind member with no model named goes to a provider and model family no builder uses (active or planned), when one has credentials; the card warns otherwise.
-          const activeBuilderSpecs = state.workers.filter((item) => item.status !== "stopped" && !item.blind).map((item) => item.model);
-          const planBuilderSpecs = chosen.filter((_entry, index) => !params.members![index]!.blind).map((entry) => entry.modelSpec);
-          const builderProviders = new Set([...activeBuilderSpecs, ...planBuilderSpecs].map(providerOfSpec));
-          const builderFamilies = new Set([...activeBuilderSpecs, ...planBuilderSpecs].map(modelFamily));
-          const levels = readLevels();
-          for (const [index, member] of params.members.entries()) {
-            if (!member.blind || member.model) continue;
-            const current = chosen[index]!;
-            if (!builderProviders.has(current.model.provider) && !builderFamilies.has(modelFamily(current.modelSpec))) continue;
-            const primary: TaskLevel = member.level ?? "hard";
-            const levelEntries = [...new Set([...(levels[primary] ?? []), ...(levels.medium ?? [])])];
-            const levelMatch = levelEntries.find((entry) => {
-              const slash = entry.model.indexOf("/");
-              if (slash <= 0) return false;
-              const found = ctx.modelRegistry.find(entry.model.slice(0, slash), entry.model.slice(slash + 1));
-              return !!found && ctx.modelRegistry.hasConfiguredAuth(found) && !builderProviders.has(found.provider) && !builderFamilies.has(modelFamily(entry.model));
+          // Each level pick is held as load while the card is open, so members of one level spread; a plan that does not start releases them.
+          const picks = new Map<number, () => void>();
+          const hold = (index: number, spec?: string) => { picks.get(index)?.(); picks.delete(index); if (spec) picks.set(index, reservePick(spec)); };
+          const releasePicks = () => { for (const release of picks.values()) release(); picks.clear(); };
+          try {
+            const chosen = params.members.map((member, index) => { const pick = workerModel(ctx, member, false); if (pick.fromLevel) hold(index, pick.modelSpec); return pick; });
+            // A blind member with no model named goes to a provider and model family no builder uses (active or planned), when one has credentials; the card warns otherwise.
+            const activeBuilderSpecs = state.workers.filter((item) => item.status !== "stopped" && !item.blind).map((item) => item.model);
+            const planBuilderSpecs = chosen.filter((_entry, index) => !params.members![index]!.blind).map((entry) => entry.modelSpec);
+            const builderProviders = new Set([...activeBuilderSpecs, ...planBuilderSpecs].map(providerOfSpec));
+            const builderFamilies = new Set([...activeBuilderSpecs, ...planBuilderSpecs].map(modelFamily));
+            const levels = readLevels();
+            for (const [index, member] of params.members.entries()) {
+              if (!member.blind || member.model) continue;
+              const current = chosen[index]!;
+              if (!builderProviders.has(current.model.provider) && !builderFamilies.has(modelFamily(current.modelSpec))) continue;
+              const primary: TaskLevel = member.level ?? "hard";
+              const levelEntries = [...new Set([...(levels[primary] ?? []), ...(levels.medium ?? [])])];
+              const levelMatch = levelEntries.find((entry) => {
+                const slash = entry.model.indexOf("/");
+                if (slash <= 0) return false;
+                const found = ctx.modelRegistry.find(entry.model.slice(0, slash), entry.model.slice(slash + 1));
+                return !!found && ctx.modelRegistry.hasConfiguredAuth(found) && !builderProviders.has(found.provider) && !builderFamilies.has(modelFamily(entry.model));
+              });
+              if (levelMatch) {
+                chosen[index] = { modelSpec: levelMatch.model, model: resolveModel(ctx.modelRegistry, levelMatch.model), thinking: member.thinking ?? levelMatch.thinking ?? ctx.thinkingLevel ?? "medium", fromLevel: true };
+                hold(index, levelMatch.model);
+                continue;
+              }
+              const other = (await ctx.modelRegistry.getAvailable()).find((candidate) => !builderProviders.has(candidate.provider) && !builderFamilies.has(modelFamily(`${candidate.provider}/${candidate.id}`)));
+              if (!other) continue;
+              const spec = `${other.provider}/${other.id}`;
+              chosen[index] = { modelSpec: spec, model: resolveModel(ctx.modelRegistry, spec), thinking: member.thinking ?? ctx.thinkingLevel ?? "medium", fromLevel: false };
+              hold(index);
+            }
+            // Pin every member's resolved model and thinking so startBatch never re-resolves level or diverges from the approved card.
+            for (let index = 0; index < items.length; index++) {
+              items[index]!.params = { ...items[index]!.params, model: chosen[index]!.modelSpec, thinking: chosen[index]!.thinking as AddParams["thinking"] };
+            }
+            const members: PlanMember[] = params.members.map((member, index) => {
+              const { modelSpec, model, thinking } = chosen[index]!, found = ctx.modelRegistry.find(model.provider, model.modelId);
+              const priced = found && (found.cost.input || found.cost.output) && member.estimatedTokens;
+              return { name: member.name, brief: items[index]!.brief, model: modelSpec, thinking, worktree: member.worktree === true, ...(member.blind ? { blind: true } : {}), ...(member.tools ? { tools: member.tools } : {}), ...(priced ? { cost: (found.cost.input * member.estimatedTokens!.input + found.cost.output * member.estimatedTokens!.output) / 1_000_000 } : {}) };
             });
-            if (levelMatch) {
-              chosen[index] = { modelSpec: levelMatch.model, model: resolveModel(ctx.modelRegistry, levelMatch.model), thinking: member.thinking ?? levelMatch.thinking ?? ctx.thinkingLevel ?? "medium" };
-              continue;
-            }
-            const other = (await ctx.modelRegistry.getAvailable()).find((candidate) => !builderProviders.has(candidate.provider) && !builderFamilies.has(modelFamily(`${candidate.provider}/${candidate.id}`)));
-            if (!other) continue;
-            const spec = `${other.provider}/${other.id}`;
-            chosen[index] = { modelSpec: spec, model: resolveModel(ctx.modelRegistry, spec), thinking: member.thinking ?? ctx.thinkingLevel ?? "medium" };
-          }
-          // Pin every member's resolved model and thinking so startBatch never re-resolves level or diverges from the approved card.
-          for (let index = 0; index < items.length; index++) {
-            items[index]!.params = { ...items[index]!.params, model: chosen[index]!.modelSpec, thinking: chosen[index]!.thinking as AddParams["thinking"] };
-          }
-          const members: PlanMember[] = params.members.map((member, index) => {
-            const { modelSpec, model, thinking } = chosen[index]!, found = ctx.modelRegistry.find(model.provider, model.modelId);
-            const priced = found && (found.cost.input || found.cost.output) && member.estimatedTokens;
-            return { name: member.name, brief: items[index]!.brief, model: modelSpec, thinking, worktree: member.worktree === true, ...(member.blind ? { blind: true } : {}), ...(member.tools ? { tools: member.tools } : {}), ...(priced ? { cost: (found.cost.input * member.estimatedTokens!.input + found.cost.output * member.estimatedTokens!.output) / 1_000_000 } : {}) };
-          });
-          const coordinator = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-          for (;;) {
-            const card = planCard({ goal: params.goal, coordinator, members, existingBuilders: activeBuilderSpecs }).map(replaceControlCharacters).join("\n");
-            const choice = await ctx.ui.select(`Swarm plan\n\n${card}`, ["Start", "View a brief", "Edit a brief", "Cancel"]);
-            if (choice === "Start") break;
-            if (choice === "View a brief") {
-              const which = await ctx.ui.select("View the brief of", members.map((member) => replaceControlCharacters(member.name)));
+            const coordinator = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+            for (;;) {
+              const card = planCard({ goal: params.goal, coordinator, members, existingBuilders: activeBuilderSpecs }).map(replaceControlCharacters).join("\n");
+              const choice = await ctx.ui.select(`Swarm plan\n\n${card}`, ["Start", "View a brief", "Edit a brief", "Cancel"]);
+              if (choice === "Start") break;
+              if (choice === "View a brief") {
+                const which = await ctx.ui.select("View the brief of", members.map((member) => replaceControlCharacters(member.name)));
+                const index = members.findIndex((member) => replaceControlCharacters(member.name) === which);
+                if (index >= 0) ctx.ui.notify(`Brief for ${replaceControlCharacters(members[index]!.name)}\n\n${members[index]!.brief.split("\n").map(replaceControlCharacters).join("\n")}`, "info");
+                continue;
+              }
+              if (choice !== "Edit a brief") {
+                releasePicks();
+                if (ref.planPending) await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).planPending = true; }, BACKGROUND_CONTEXT);
+                return { content: [{ type: "text", text: "The user cancelled the swarm plan; no worker was started. Ask the user how to proceed." }], details: { cancelled: true } };
+              }
+              const which = await ctx.ui.select("Edit the brief of", members.map((member) => replaceControlCharacters(member.name)));
               const index = members.findIndex((member) => replaceControlCharacters(member.name) === which);
-              if (index >= 0) ctx.ui.notify(`Brief for ${replaceControlCharacters(members[index]!.name)}\n\n${members[index]!.brief.split("\n").map(replaceControlCharacters).join("\n")}`, "info");
-              continue;
+              if (index < 0) continue;
+              const edited = (await ctx.ui.editor(`Brief for ${replaceControlCharacters(members[index]!.name)}`, members[index]!.brief))?.trim();
+              if (!edited) continue;
+              if (edited.length > MAX_BRIEF) { ctx.ui.notify(`A brief holds at most ${MAX_BRIEF} characters; the edit was not kept.`, "warning"); continue; }
+              members[index]!.brief = edited; items[index]!.brief = edited;
             }
-            if (choice !== "Edit a brief") {
-              if (ref.planPending) await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).planPending = true; }, BACKGROUND_CONTEXT);
-              return { content: [{ type: "text", text: "The user cancelled the swarm plan; no worker was started. Ask the user how to proceed." }], details: { cancelled: true } };
-            }
-            const which = await ctx.ui.select("Edit the brief of", members.map((member) => replaceControlCharacters(member.name)));
-            const index = members.findIndex((member) => replaceControlCharacters(member.name) === which);
-            if (index < 0) continue;
-            const edited = (await ctx.ui.editor(`Brief for ${replaceControlCharacters(members[index]!.name)}`, members[index]!.brief))?.trim();
-            if (!edited) continue;
-            if (edited.length > MAX_BRIEF) { ctx.ui.notify(`A brief holds at most ${MAX_BRIEF} characters; the edit was not kept.`, "warning"); continue; }
-            members[index]!.brief = edited; items[index]!.brief = edited;
-          }
-          const started = await startBatch(runtime, ctx, batchSettings(), items);
-          ref.planPending = false;
-          await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).planPending = false; }, BACKGROUND_CONTEXT);
-          // The card stays in the approval dialog; the call's result is one line, with the started workers in details.
-          return { content: [{ type: "text", text: `${planLine(members)}\n${started.map(({ record, tree }) => `Started durable swarm worker ${record.name} (${record.id}) using ${record.model}${tree ? (record.verifiedSha ? ` detached at ${record.verifiedSha.slice(0, 7)} at ${tree.cwd}` : ` on branch ${tree.branch} at ${tree.cwd}`) : ""}.`).join("\n")}` }], details: { ids: started.map(({ record }) => record.id), members } };
+            const started = await startBatch(runtime, ctx, batchSettings(), items);
+            picks.clear();
+            ref.planPending = false;
+            await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).planPending = false; }, BACKGROUND_CONTEXT);
+            // The card stays in the approval dialog; the call's result is one line, with the started workers in details.
+            return { content: [{ type: "text", text: `${planLine(members)}\n${started.map(({ record, tree }) => `Started durable swarm worker ${record.name} (${record.id}) using ${record.model}${tree ? (record.verifiedSha ? ` detached at ${record.verifiedSha.slice(0, 7)} at ${tree.cwd}` : ` on branch ${tree.branch} at ${tree.cwd}`) : ""}.`).join("\n")}` }], details: { ids: started.map(({ record }) => record.id), members } };
+          } catch (error) { releasePicks(); throw error; }
         }
         case "add": {
           if (ctx.hasUI && (ref.planPending || state.planPending)) throw new Error("A swarm plan must be approved first for this goal (use action: 'plan' before 'add')");
@@ -1462,8 +1473,9 @@ export default function (pi: ExtensionAPI) {
           return { content: [{ type: "text", text: started.map(({ record, tree }) => `Started durable swarm worker ${record.name} (${record.id}) using ${record.model}${tree ? (record.verifiedSha ? ` detached at ${record.verifiedSha.slice(0, 7)} at ${tree.cwd}` : ` on branch ${tree.branch} at ${tree.cwd}`) : ""}.`).join("\n") }], details: { id: started[0].record.id, ids: started.map(({ record }) => record.id), model: started[0].record.model, ...(started[0].tree?.branch ? { branch: started[0].tree.branch } : {}), ...(started[0].record.verifiedSha ? { verifiedSha: started[0].record.verifiedSha } : {}), ...(started[0].tree ? { cwd: started[0].tree.cwd } : {}) } };
         }
         case "model": {
-          // A switch names its target: a level with no available model is an error, not the session's model.
-          const level = params.model || !params.level ? undefined : resolveLevel(ctx.modelRegistry, params.level);
+          // A switch names its target: a level with no available model is an error, not the session's model. No worker starts,
+          // so nothing is reserved: the conversation's own requests count as load on the new model.
+          const level = params.model || !params.level ? undefined : resolveLevel(ctx.modelRegistry, params.level, undefined, { reserve: false });
           if (params.level && !params.model && !level) throw new Error(`Level ${params.level} has no available model; set one with /utils level ${params.level} add provider/id`);
           const spec = params.model ?? level?.spec, thinking = params.thinking ?? level?.thinking;
           if (!spec) throw new Error("model requires provider/id or level");

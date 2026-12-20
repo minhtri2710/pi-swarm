@@ -2306,3 +2306,39 @@ test("Wave 4: startBatch rollback deletes verifiedSha on failed detached verifie
     await rm(repo, { recursive: true, force: true });
   }
 });
+
+test("a plan holds its members' level picks only while it may start: they spread members of one level, a cancelled plan releases them, and a model switch reserves nothing", async () => {
+  const { default: swarm } = await import("./index.ts");
+  const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
+  const { modelLoad, resetModelLoad, resetDemotedModels } = await import("@minhtri2710/pi-durable-shared/levels");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  resetModelLoad(); resetDemotedModels();
+  const alpha = fauxProvider({ provider: "alpha", models: [{ id: "a-1" }] }), beta = fauxProvider({ provider: "beta", models: [{ id: "b-1" }] });
+  const all = [alpha.getModel("a-1")!, beta.getModel("b-1")!];
+  const unregister = registerLevelsProvider(() => ({ hard: [{ model: "alpha/a-1" }, { model: "beta/b-1" }] }));
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {}, setModel: async () => true, setThinkingLevel: () => {} } as any);
+  const registry = {
+    getAll: () => all, getAvailable: async () => all, getProvider: (p: string) => (p === "alpha" ? alpha : beta).provider,
+    find: (p: string, id: string) => all.find((m) => m.provider === p && m.id === id), hasConfiguredAuth: () => true,
+    getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }),
+    stream: (m: any, c: any, o: any) => (m.provider === "alpha" ? alpha : beta).provider.stream(m, c, o),
+    streamSimple: (m: any, c: any, o: any) => (m.provider === "alpha" ? alpha : beta).provider.streamSimple(m, c, o),
+  };
+  const asked: string[] = [], answers: string[] = [];
+  const ui = { setStatus: () => {}, setWidget: () => {}, notify: () => {}, select: async (title: string) => { asked.push(title); return answers.shift(); }, editor: async () => undefined };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: all[0], thinkingLevel: "off", hasUI: true, ui, modelRegistry: registry };
+  const plan = () => tools.swarm.execute("id", { action: "plan", goal: "g", members: [{ name: "one", brief: "b", level: "hard" }, { name: "two", brief: "b", level: "hard" }] }, undefined, undefined, ctx);
+  try {
+    answers.push("Cancel");
+    await plan();
+    assert.match(asked.at(-1)!, /one · alpha\/a-1\/off[\s\S]*two · beta\/b-1\/off/, "held picks spread the members of one level");
+    assert.equal(modelLoad().size, 0, "a cancelled plan leaves no pick behind");
+    await tools.swarm.execute("id", { action: "model", level: "hard" }, undefined, undefined, ctx);
+    assert.equal(modelLoad().size, 0, "switching the coordinator's model by level reserves no pick");
+    alpha.setResponses([fauxAssistantMessage("ok")]); beta.setResponses([fauxAssistantMessage("ok")]);
+    answers.push("Start");
+    await plan();
+    assert.deepEqual([...modelLoad()].sort(), [["alpha/a-1", 1], ["beta/b-1", 1]], "a started plan's picks count until its workers' requests take over");
+  } finally { unregister(); resetModelLoad(); resetDemotedModels(); await on.session_shutdown({ reason: "quit" }, ctx); }
+});
