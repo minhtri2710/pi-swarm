@@ -11,22 +11,22 @@ import { AssistantEntry, configure, ConversationBusy, defineDoc, defineExtension
 import { calculateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { searchTools } from "@minhtri2710/pi-durable-shared/search-tools";
 import { replaceControlCharacters, truncateToWidth } from "@earendil-works/pi-tui";
-import { holdWorkerMcp, invalidateWorkerMcp, releaseWorkerMcp, workerMcp } from "@minhtri2710/pi-durable-shared/mcp-tools";
+import { workerMcp } from "@minhtri2710/pi-durable-shared/mcp-tools";
+import { closeWorkerHost, configureWorkerHost, holdWorkers, releaseWorkers } from "@minhtri2710/pi-durable-shared/worker-host";
 import { selectWorkerTools, WORKER_TOOLS_DESCRIPTION } from "@minhtri2710/pi-durable-shared/worker-tools";
-import { codemodeOf, configureWorkerCodemode, holdWorkerCodemode, releaseWorkerCodemode, workerCodemode, type WorkerCodemode } from "@minhtri2710/pi-durable-shared/worker-codemode";
+import { codemodeOf, workerCodemode, type WorkerCodemode } from "@minhtri2710/pi-durable-shared/worker-codemode";
 import { processState } from "@minhtri2710/pi-durable-shared/process-state";
 import { guards, type ParkedCall } from "@minhtri2710/pi-durable-shared/guards-host";
 import { resolveModel } from "@minhtri2710/pi-durable-shared/model";
 import { fallbackModel, isTransientModelError, readLevels, reportModelFallback, reservePick, resolveLevel, TASK_LEVELS, type TaskLevel } from "@minhtri2710/pi-durable-shared/levels";
-import { sessionHolder, stopStatus, trackStatus, type Tracked } from "@minhtri2710/pi-durable-shared/status";
+import { stopStatus, trackStatus, type Tracked } from "@minhtri2710/pi-durable-shared/status";
 import { createWorktree } from "@minhtri2710/pi-durable-shared/worktree";
 import { codemodeSection as codemodeSectionFor, entryText, projectRulesBlock, workerAgentOptions } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { DELEGATION_ROUTING } from "@minhtri2710/pi-durable-shared/delegation-routing";
 import { MODEL_THINKING_LEVELS } from "@earendil-works/pi-ai/providers/model-schema";
 import { parseJsonStringArguments } from "@minhtri2710/pi-durable-shared/tool-arguments";
-import { closeDurableRuntime, flushDurableUsage, getDurableRuntime, hasDurableRuntime, isOpen, syncRuntimeModels, workerCodingTools, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
+import { flushDurableUsage, getDurableRuntime, hasDurableRuntime, isOpen, syncRuntimeModels, workerCodingTools, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { durableTraces } from "@minhtri2710/pi-durable-shared/session-store";
-import { configureWorkerWarming, normalizeCacheWarmingSetting } from "@minhtri2710/pi-durable-shared/worker-warming";
 import { BRIEF_DISCIPLINE, PEER_PREFIX, POST_KINDS, boardBatch, boardLine, boardRow, boardView, checkWorkerName, coordinatorDigest, reaches, describeFailure, displayStatus, evaluateStall, expandBatch, hasEvidenceSource, inferPostKind, loopOf, modelFamily, stallRules, toolOutcomes, unreadByCoordinator, verificationBadge, verificationStatus, waitEdges, waitersOn, groupOf, isStoppable, mentions, mentionsIn, normalizeOverview, overview, planCard, planLine, type PlanMember, selectMessages, statusBar, widgetLines, settleWorkerSubmission, setWorkerSubmission, stallStep, sumUsage, usageText, workerInstructions, type BoardMessage, type IntegrationState, type Loop, type PostKind, type PostMeta, type PostSource, type Stall, type StallHistory, type SwarmOverview, type VerificationRecord, type WidgetKind, type WorkerUsage } from "./swarm-utils.ts";
 import { openSwarmPane, openTriagePane, type PaneSource, type PaneView, type TriageMember, type TriageSource, type TriageView } from "./pane.ts";
 
@@ -918,12 +918,12 @@ async function ensureRuntime(ctx: ExtensionContext, ref: RuntimeRef) {
   // name no extensions, so each selects every installed one, these guards too, even when created before them. The board
   // stays the first one installed, whose posts reach the live instance through `ref`.
   // Held before connecting, so another session letting go meanwhile cannot close the set this one is about to use.
-  holdWorkerMcp(sessionHolder("pi-swarm", ctx)); holdWorkerCodemode(sessionHolder("pi-swarm", ctx));
+  holdWorkers("pi-swarm", ctx);
   try {
     const runtime = await openRuntime(ctx, ref);
     if (ctx.hasUI) void trackStatus(ref, ctx.ui, runtime, statusView(ref, ctx.ui)).catch(() => {});
     return runtime;
-  } catch (error) { if (!ref.value) { await releaseWorkerMcp(sessionHolder("pi-swarm", ctx)); await releaseWorkerCodemode(sessionHolder("pi-swarm", ctx)); } throw error; }
+  } catch (error) { if (!ref.value) await releaseWorkers("pi-swarm", ctx); throw error; }
 }
 async function openRuntime(ctx: ExtensionContext, ref: RuntimeRef) {
   const [mcpResult, coding] = await Promise.all([workerMcp(getAgentDir()), workerCodingTools()]);
@@ -1317,8 +1317,8 @@ async function recoverWorkers(ctx: ExtensionContext, ref: RuntimeRef) {
 }
 
 export default function (pi: ExtensionAPI) {
-  // The session's cacheWarming setting decides how durable workers' prompt caches are kept warm; read at each use.
-  configureWorkerWarming(() => normalizeCacheWarmingSetting(pi.getSettings()?.cacheWarming));
+  // Worker warming and the code mode budget read this instance's Pi settings; Pi's MCP changes reach the worker connections.
+  configureWorkerHost(pi);
   // Each instance takes its session's posts, set wherever it reaches the session, so a reloaded one takes them over.
   const batchSettings = () => ({ compaction: pi.getSettings().compaction as CompactionSettings | undefined, codemode: codemodeOf(pi.getSettings() as CodemodeSettings) });
   const live = (ctx: ExtensionContext) => {
@@ -1626,9 +1626,8 @@ export default function (pi: ExtensionAPI) {
   } });
   pi.on("agent_start", (_event, ctx) => { live(ctx).busy = true; });
   pi.on("agent_settled", async (_event, ctx) => { const ref = live(ctx); ref.busy = false; await flushToCoordinator(ref); });
-  pi.on("mcp_servers_change", () => { invalidateWorkerMcp(); });
   // Posts a quit cut off before their follow-up go out now: the durable cursor still stands before them.
-  pi.on("session_start", (_event, ctx) => { configureWorkerCodemode(codemodeOf(pi.getSettings() as CodemodeSettings)); const ref = live(ctx); void recoverWorkers(ctx, ref).then(() => flushToCoordinator(ref)).catch((error) => { if (ctx.hasUI) ctx.ui.setStatus("pi-swarm", replaceControlCharacters(error instanceof Error ? error.message : String(error))); }); });
+  pi.on("session_start", (_event, ctx) => { const ref = live(ctx); void recoverWorkers(ctx, ref).then(() => flushToCoordinator(ref)).catch((error) => { if (ctx.hasUI) ctx.ui.setStatus("pi-swarm", replaceControlCharacters(error instanceof Error ? error.message : String(error))); }); });
   // The reference is dropped before closing, so nothing reaches a runtime while it closes.
   // The stall timer closes over this module's code: a reload stops it too, and session_start's recoverWorkers starts the new instance's.
   pi.on("session_shutdown", async (event, ctx) => {
@@ -1641,8 +1640,7 @@ export default function (pi: ExtensionAPI) {
       if (monitored) { monitored.value = undefined; refs.delete(id); }
       if (refs.size === 0) guards()?.closed("swarm");
       if (runtimeToFlush) await flushDurableUsage(runtimeToFlush, pi, "swarm").catch(() => {});
-      await Promise.allSettled([closeDurableRuntime(ctx, "pi-swarm")]);
-      await Promise.allSettled([releaseWorkerMcp(sessionHolder("pi-swarm", ctx)), releaseWorkerCodemode(sessionHolder("pi-swarm", ctx))]);
+      await closeWorkerHost(ctx, "pi-swarm").catch(() => {});
     } else if (runtimeToFlush) {
       await flushDurableUsage(runtimeToFlush, pi, "swarm").catch(() => {});
     }
