@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { decodePrintableKey, getTerminalColorMode, matchesKey, replaceControlCharacters, truncateToWidth, visibleWidth, wrapTextWithAnsi, type KeybindingsManager } from "@earendil-works/pi-tui";
+import { getTerminalColorMode, Input, matchesKey, replaceControlCharacters, truncateToWidth, visibleWidth, wrapTextWithAnsi, type KeybindingsManager } from "@earendil-works/pi-tui";
+import { paneFrame } from "@minhtri2710/pi-durable-shared/pane-frame";
 import { DIAGRAM_FALLBACK, drawGraph } from "./graph.ts";
 import { renderHeaderBee, renderMemberBee, tintMember, type MemberBeeState } from "./sprites.ts";
 import { formatElapsed } from "@minhtri2710/pi-durable-shared/status";
@@ -202,12 +203,18 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
     // The parked call whose whole command is shown for a y/n, its worker, its own scroll, and whether its last line has been on screen.
     let approving: number | undefined, approvingKey: string | undefined, seenEnd = false, commandScroll = 0;
     let postsRoom = 1, messageRoom = 1, commandRoom = 1, cardsPerRow = 1;
-    // The search query, whether keys go to it, and whether the mention graph replaces the body below the header.
-    let query = "", typing = false, graphOn = false;
-    // The post being written after @, posted as `user` on enter; undefined while none is.
-    let draft: string | undefined;
-    // The roster's own search, whether keys go to it, and whether the Retired group shows its cards.
-    let memberQuery = "", memberTyping = false, showRetired = false;
+    // The post search, the roster's own search, whether the mention graph replaces the body below the header, and
+    // whether the Retired group shows its cards.
+    let query = "", memberQuery = "", graphOn = false, showRetired = false;
+    // The line keys go to while one is open: the post written after @ (posted as `user` on enter), or the post or
+    // roster search, which filters on every change. Focus goes to it, so its Input marks the cursor for IME.
+    let editing: { kind: "post" | "posts" | "members"; input: Input } | undefined, focused = false;
+    const edit = (kind: "post" | "posts" | "members", prompt: string, value: string) => {
+      const input = new Input({ prompt: fg("accent", prompt) });
+      input.setValue(value);
+      input.focused = focused;
+      editing = { kind, input };
+    };
     // Replay of the mention graph: how many of the first posts it is drawn from (undefined: live, every post), and the play timer.
     let replayAt: number | undefined, player: ReturnType<typeof setInterval> | undefined;
     const pause = () => { if (player) clearInterval(player); player = undefined; };
@@ -492,11 +499,13 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
     const pad = (lines: string[], height: number) => [...lines.slice(0, height), ...Array.from({ length: Math.max(0, height - lines.length) }, () => "")];
 
     return {
+      get focused() { return focused; },
+      set focused(value: boolean) {
+        focused = value;
+        if (editing) editing.input.focused = value;
+      },
       render(width: number): string[] {
-        const inner = Math.max(1, width - 4);
-        const border = (text: string) => fg("borderAccent", text);
-        const row = (text: string) => `${border("│")} ${clip(text, inner)} ${border("│")}`;
-        const rule = () => border(`├${"─".repeat(inner + 2)}┤`);
+        const frame = paneFrame(width, theme), { inner } = frame, row = (text: string) => frame.row(text), rule = () => frame.rule();
         const height = Math.max(16, Math.floor(tui.terminal.rows * 0.96) - 2);
         const all = members(), current = selected(), target = approvalTarget(), next = target?.parked[0];
         const asking = next !== undefined && target !== undefined && approving === next.taskId && approvingKey === target.id;
@@ -505,21 +514,22 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         const list = posts(), at = postIndex(list), post = list[at];
         const bee = renderHeaderBee(mode, all.every((member) => member.state === "waiting" || member.state === "stopped"));
         const heading = `Swarm board${view.title ? ` "${flat(view.title)}"` : ""} · ${view.messages.length} posts · follow: ${follow ? "on" : "off"}`;
-        const text = [fg("accent", heading), waiting ? fg("warning", `${waiting} awaiting approval`) : fg("dim", `coordinator ${all[0]!.state}${view.coordinatorModel ? ` · ${flat(view.coordinatorModel)}` : ""}`), view.verification ? verificationLine(view.verification, fg) : "", ""];
-        const top = [border(`╭${"─".repeat(inner + 2)}╮`), ...bee.map((line, index) => row(`${line}  ${text[index] ?? ""}`)), rule()];
+        const text = [waiting ? fg("warning", `${waiting} awaiting approval`) : fg("dim", `coordinator ${all[0]!.state}${view.coordinatorModel ? ` · ${flat(view.coordinatorModel)}` : ""}`), view.verification ? verificationLine(view.verification, fg) : "", ""];
+        const top = [frame.top(heading), ...bee.map((line, index) => row(`${line}  ${text[index] ?? ""}`)), rule()];
 
         const keyHints = ["tab switch pane", focus === "roster" ? "enter filter posts" : hidden ? "enter show message" : "enter hide message", "space expand", "p filter", "/ search", "f follow", "z zoom", groups().some((entry) => entry.group === "retired") ? `r ${showRetired ? "hide" : "show"} retired` : "", transcriptOn ? "t message" : "t transcript", graphOn ? "←/→ replay · space play · l live · g board" : "g graph", next && source.decide ? "a/d allow/deny" : "", "@ post", current.worker?.active || current.coordinator ? "n nudge · c compact" : "", current.worker?.active ? "x stop" : "", `${keys(keybindings, "tui.select.cancel")} ${zoom ? "back" : "close"}`].filter(Boolean).join(" · ");
         let hint = fg("dim", keyHints);
         if (asking) hint = fg("warning", `Allow swarm:${next.taskId}? The whole command is above: ${keys(keybindings, "tui.select.pageDown")} to its end, then y allows · any other key goes back`);
         else if (confirming && confirming === current.key) hint = fg("warning", `Stop worker ${flat(current.name)}? y/n`);
-        else if (draft !== undefined) hint = fg("accent", `post as user: ${flat(draft)}▏ · enter posts · ${keys(keybindings, "tui.select.cancel")} cancels`);
-        else if (typing) hint = fg("accent", `/${flat(query)}▏ · enter keeps · ${keys(keybindings, "tui.select.cancel")} clears`);
-        else if (memberTyping) hint = fg("accent", `members /${flat(memberQuery)}▏ by name or model · enter keeps · ${keys(keybindings, "tui.select.cancel")} clears`);
+        else if (editing?.kind === "post") hint = fg("accent", `enter posts · ${keys(keybindings, "tui.select.cancel")} cancels`);
+        else if (editing?.kind === "posts") hint = fg("accent", `enter keeps · ${keys(keybindings, "tui.select.cancel")} clears`);
+        else if (editing?.kind === "members") hint = fg("accent", `by name or model · enter keeps · ${keys(keybindings, "tui.select.cancel")} clears`);
         const bottom = [rule()];
         if (note) bottom.push(row(fg("dim", flat(note))));
         if (next && source.decide) bottom.push(row(fg("warning", `swarm:${next.taskId} waits: ${flat(next.command)}`)));
         bottom.push(row(fg("dim", post ? `Post ${at + 1}/${list.length} (seq #${post.seq} by ${flat(post.workerId)}${post.timestamp ? ` at ${formatClock(post.timestamp, true)}, ${formatRelativeAge(post.timestamp)}` : ""})` : "No posts")));
-        bottom.push(...wrapTextWithAnsi(hint, inner).map(row), border(`╰${"─".repeat(inner + 2)}╯`));
+        if (editing) bottom.push(...editing.input.render(inner).map(row));
+        bottom.push(...wrapTextWithAnsi(hint, inner).map(row), frame.bottom());
 
         const room = Math.max(4, height - top.length - bottom.length);
         let middle: string[];
@@ -559,45 +569,23 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
           tui.requestRender();
           return;
         }
-        if (draft !== undefined) {
-          if (keybindings.matches(data, "tui.select.cancel")) draft = undefined;
-          else if (matchesKey(data, "enter")) {
-            const text = draft.trim();
-            draft = undefined;
-            if (text) act("Posted", () => source.post(text));
-          } else if (matchesKey(data, "backspace")) draft = draft.slice(0, -1);
-          else {
-            const text = decodePrintableKey(data) ?? data;
-            if (/[\u0000-\u001f\u007f-\u009f]/.test(text)) return;
-            draft += text;
+        if (editing) {
+          // The pane's own keys end the line; the Input edits it (cursor, words, paste) and rejects control characters.
+          const { kind, input } = editing, cancel = keybindings.matches(data, "tui.select.cancel"), enter = matchesKey(data, "enter");
+          if (cancel || enter) editing = undefined;
+          else input.handleInput(data);
+          const value = cancel ? "" : input.getValue();
+          if (kind === "post") {
+            const text = value.trim();
+            if (enter && text) act("Posted", () => source.post(text));
+          } else if (kind === "posts") {
+            // A key that only moves the cursor leaves the list where it is.
+            if (value !== query) { query = value; follow = true; selectedSeq = undefined; postsScroll = 0; }
+          } else if (value !== memberQuery) {
+            memberQuery = value;
+            rosterScroll = 0;
+            keepSelectionShown();
           }
-          tui.requestRender();
-          return;
-        }
-        if (typing) {
-          if (keybindings.matches(data, "tui.select.cancel")) { query = ""; typing = false; }
-          else if (matchesKey(data, "enter")) typing = false;
-          else if (matchesKey(data, "backspace")) query = query.slice(0, -1);
-          else {
-            const text = decodePrintableKey(data) ?? data;
-            if (/[\u0000-\u001f\u007f-\u009f]/.test(text)) return;
-            query += text;
-          }
-          follow = true; selectedSeq = undefined; postsScroll = 0;
-          tui.requestRender();
-          return;
-        }
-        if (memberTyping) {
-          if (keybindings.matches(data, "tui.select.cancel")) { memberQuery = ""; memberTyping = false; }
-          else if (matchesKey(data, "enter")) memberTyping = false;
-          else if (matchesKey(data, "backspace")) memberQuery = memberQuery.slice(0, -1);
-          else {
-            const text = decodePrintableKey(data) ?? data;
-            if (/[\u0000-\u001f\u007f-\u009f]/.test(text)) return;
-            memberQuery += text;
-          }
-          rosterScroll = 0;
-          keepSelectionShown();
           tui.requestRender();
           return;
         }
@@ -644,7 +632,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
           follow = true; selectedSeq = undefined; messageScroll = 0; postsScroll = 0;
         } else if (matchesKey(data, "f")) { follow = !follow; selectedSeq = follow ? undefined : posts()[postIndex(posts())]?.seq; }
         else if (matchesKey(data, "z")) zoom = !zoom;
-        else if (matchesKey(data, "/")) { if (focus === "roster") memberTyping = true; else typing = true; }
+        else if (matchesKey(data, "/")) { if (focus === "roster") edit("members", "members /", memberQuery); else edit("posts", "/", query); }
         else if (matchesKey(data, "r") && groups().some((entry) => entry.group === "retired")) { showRetired = !showRetired; keepSelectionShown(); }
         else if (matchesKey(data, "g")) { graphOn = !graphOn; live(); if (graphOn) { hidden = false; transcriptOn = false; syncTranscript(); } messageScroll = 0; }
         else if (matchesKey(data, "t")) {
@@ -657,7 +645,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
           if (matchesKey(data, "a")) { approving = taskId; approvingKey = target.id; seenEnd = false; commandScroll = 0; }
           else act(`Denied swarm:${taskId}`, () => source.decide!(taskId, false));
         } else if (matchesKey(data, "x") && current.worker?.active) confirming = current.key;
-        else if (matchesKey(data, "@") || data === "@") draft = current.coordinator ? "@coordinator " : `@${current.name} `;
+        else if (matchesKey(data, "@") || data === "@") edit("post", "post as user: ", current.coordinator ? "@coordinator " : `@${current.name} `);
         else if (matchesKey(data, "n") && (current.worker?.active || current.coordinator)) act(`Nudged ${flat(current.name)}`, () => source.nudge(current.key));
         else if (matchesKey(data, "c") && (current.worker?.active || current.coordinator)) act(`Compacting ${flat(current.name)}`, () => source.compact(current.key));
         else return;
@@ -749,18 +737,15 @@ export async function openTriagePane(ctx: ExtensionContext, source: TriageSource
     };
     return {
       render(width: number): string[] {
-        const inner = Math.max(1, width - 4);
+        const frame = paneFrame(width, theme), { inner } = frame, row = (text: string) => frame.row(text), rule = () => frame.rule();
         lastInner = inner;
-        const border = (text: string) => fg("borderAccent", text);
-        const row = (text: string) => `${border("│")} ${clip(text, inner)} ${border("│")}`;
-        const rule = () => border(`├${"─".repeat(inner + 2)}┤`);
         const height = Math.max(12, Math.floor(tui.terminal.rows * 0.9) - 2);
         const stall = view.stall, member = selected(), viewingTranscript = transcriptOn && !!member && member.key !== COORDINATOR;
         const heading = stall ? fg("warning", `⚠ stall @${flat(stall.subject)} for ${formatElapsed(Date.now() - Date.parse(stall.since))}: ${flat(stall.text)}`) : fg("success", "No open stall.");
         const keyHints = ["↑/↓ select", viewingTranscript ? `${keys(keybindings, "tui.select.pageUp")}/${keys(keybindings, "tui.select.pageDown")} scroll` : "", "u deliver unread", "n nudge", "c compact", member?.active ? "x stop" : "", member && member.key !== COORDINATOR ? (transcriptOn ? "t members" : "t transcript") : "", `${keys(keybindings, "tui.select.cancel")} close`].filter(Boolean).join(" · ");
         const hint = confirming && confirming === member?.key ? fg("warning", `Stop worker ${flat(member.name)}? y/n`) : fg("dim", keyHints);
-        const bottom = [rule(), ...(note ? [row(fg("dim", flat(note)))] : []), ...wrapTextWithAnsi(hint, inner).map(row), border(`╰${"─".repeat(inner + 2)}╯`)];
-        const room = Math.max(4, height - 4 - bottom.length);
+        const bottom = [rule(), ...(note ? [row(fg("dim", flat(note)))] : []), ...wrapTextWithAnsi(hint, inner).map(row), frame.bottom()];
+        const room = Math.max(4, height - 3 - bottom.length);
         let body: string[], title = "Stall triage";
         if (viewingTranscript) {
           const lines = wrapTranscript(inner);
@@ -783,7 +768,7 @@ export async function openTriagePane(ctx: ExtensionContext, source: TriageSource
           if (list.length > memberRoom) title = `Stall triage · ${memberScroll + 1}-${Math.min(list.length, memberScroll + memberRoom)}/${list.length}`;
           body = list.slice(memberScroll, memberScroll + memberRoom).flatMap((item) => memberLines(item, item.key === member?.key));
         }
-        const top = [border(`╭${"─".repeat(inner + 2)}╮`), row(fg("accent", title)), row(heading), rule()];
+        const top = [frame.top(title), row(heading), rule()];
         return [...top, ...[...body.slice(0, room), ...Array.from({ length: Math.max(0, room - body.length) }, () => "")].map(row), ...bottom];
       },
       handleInput(data: string): void {

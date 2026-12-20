@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
 import { boardRows, mentionGraph, openSwarmPane, openTriagePane, rosterOrder, searchPosts, triageOrder, unreadIndex, usageLine, verificationLine, type PaneView, type TriageSource, type TriageView } from "./pane.ts";
 import { formatClock } from "./swarm-utils.ts";
 
@@ -8,7 +8,9 @@ const BACKSPACE = "\x7f", PAGE_DOWN = "\u001b[6~", PAGE_UP = "\u001b[5~", UP = "
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 const at = (minute: number, second = 0) => new Date(2026, 0, 10, 9, minute, second).toISOString();
 const SGR = /\u001b\[[0-9;:]*m/g;
-const plain = (lines: string[]) => lines.join("\n").replace(SGR, "");
+/** Application program commands: the fake and the hardware cursor an Input draws. */
+const APC = /\u001b_[^\u0007]*\u0007/g;
+const plain = (lines: string[]) => lines.join("\n").replace(SGR, "").replace(APC, "");
 /** The screen's footer hint, its wrapped rows joined back into one line. */
 const hintOf = (lines: string[]) => plain(lines.slice(-3, -1)).split("\n").map((line) => line.replace(/│/g, "").trim()).join(" ");
 
@@ -238,7 +240,7 @@ test("/ searches the posts with the author filter, enter keeps the query and esc
     pane.handleInput("/");
     for (const key of "BUILT") pane.handleInput(key);
     let screen = plain(pane.render(120));
-    assert.match(screen, /\/BUILT▏ · enter keeps · \S*escape\S* clears/);
+    assert.match(screen, /│ \/BUILT\s+│\n│ enter keeps · \S*escape\S* clears/);
     assert.match(screen, /Posts · 1 of 3 · matching "BUILT"/);
     // Keys go to the query while typing: g and p are text, not commands.
     pane.handleInput("\x7f"); pane.handleInput("\x7f"); pane.handleInput("\x7f"); pane.handleInput("\x7f"); pane.handleInput("\x7f");
@@ -337,6 +339,30 @@ test("in the graph ←/→ replay it one post at a time, space plays a post ever
   });
 });
 
+test("the search line edits at the cursor, deletes words and takes focus from the pane", async () => {
+  const CTRL_W = "\x17", HOME = "\x01";
+  await harness(board()).run(async (pane) => {
+    pane.focused = true;
+    pane.handleInput("/");
+    assert.ok(pane.render(120).join("\n").includes(CURSOR_MARKER), "the open line has the hardware cursor");
+    for (const key of "BUIT") pane.handleInput(key);
+    pane.handleInput(LEFT); pane.handleInput("L");
+    assert.match(plain(pane.render(120)), /Posts · 1 of 3 · matching "BUILT"/, "typed at the cursor, mid-line");
+    pane.handleInput(RIGHT);
+    for (const key of " zzz") pane.handleInput(key);
+    assert.match(plain(pane.render(120)), /No posts match./);
+    pane.handleInput(CTRL_W);
+    assert.match(plain(pane.render(120)), /Posts · 1 of 3 · matching "BUILT"/, "ctrl+w deleted the last word");
+    pane.handleInput(HOME); pane.handleInput("x");
+    assert.match(plain(pane.render(120)), /matching "xBUILT"/);
+    pane.focused = false;
+    assert.ok(!pane.render(120).join("\n").includes(CURSOR_MARKER));
+    pane.handleInput(ENTER);
+    pane.focused = true;
+    assert.ok(!pane.render(120).join("\n").includes(CURSOR_MARKER), "no cursor once the line is closed");
+  });
+});
+
 test("the roster groups members, r shows the collapsed Retired group, and / in the roster searches members, not posts", async () => {
   const view = { ...board(), workers: [worker("w1", "Scout", { status: "waiting" }), worker("w2", "Coder"), worker("w3", "Old", { status: "stopped", active: false, model: "z/zed" })] };
   const h = harness(view);
@@ -359,7 +385,7 @@ test("the roster groups members, r shows the collapsed Retired group, and / in t
     pane.handleInput("/");
     for (const key of "ZED") pane.handleInput(key);
     let screen = plain(pane.render(120));
-    assert.match(screen, /members \/ZED▏ by name or model/);
+    assert.match(screen, /│ members \/ZED\s+│\n│ by name or model · enter keeps/);
     assert.match(screen, /Roster · 4 members, 1 waiting · [^│]*matching "ZED"/);
     assert.deepEqual(headings(), ["Retired · 1 · r shows"]);
     assert.match(screen, /Posts · 3 total/, "the post search is untouched");
@@ -777,7 +803,7 @@ test("triage scrolls a 16-member list on a 24-row terminal keeping both lines of
     h.set({ members: makeMembers(3) });
     await tick();
     screen = plain(pane.render(100));
-    assert.match(screen, /Stall triage\s+│/);
+    assert.match(screen, /╭─ Stall triage ─+╮/);
     assert.match(screen, /▸ worker-01 ·[\s\S]*    rule-1\b/);
     assert.match(screen, /worker-03 ·[\s\S]*    rule-3\b/);
   });
@@ -850,7 +876,7 @@ test("n nudges and c compacts the selected member, @ posts as user with the memb
     assert.deepEqual(h.calls.actions, ["nudge:coordinator", "compact:coordinator", "nudge:w1", "compact:w1"]);
     assert.match(hintOf(pane.render(120)), /n nudge · c compact · x stop/);
     pane.handleInput("@");
-    assert.match(hintOf(pane.render(120)), /post as user: @Scout▏ · enter posts · escape\/ctrl\+c cancels/);
+    assert.match(hintOf(pane.render(120)), /post as user: @Scout\s+enter posts · escape\/ctrl\+c cancels/);
     for (const key of [..."rebase on main", "\u0007"]) pane.handleInput(key);
     // While writing, keys are text: x, n and c do nothing else.
     pane.handleInput("x"); pane.handleInput(BACKSPACE);
