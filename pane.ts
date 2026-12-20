@@ -231,6 +231,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         if (!step(1) || replayAt === view.messages.length) pause();
         tui.requestRender();
       }, REPLAY_STEP_MS);
+      player.unref?.();
     };
     // Each member's read cursor as the pane opened: the "new" rule stays where it was until the pane closes.
     const readAt = new Map<string, number>([...(view.coordinatorLastReadSeq === undefined ? [] : [[COORDINATOR, view.coordinatorLastReadSeq] as const]), ...view.workers.flatMap((worker) => worker.lastReadSeq === undefined ? [] : [[worker.id, worker.lastReadSeq] as const])]);
