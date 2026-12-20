@@ -4,12 +4,12 @@ import { mkdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { promisify } from "node:util";
 import { Type, type Static } from "typebox";
-import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { AssistantEntry, configure, ConversationBusy, defineDoc, defineExtension, defineSignal, defineTool, type CompactionSettings, type Conversation, type ConversationId, type ConversationWatch, type EntryId, type EntryRecord, type SubmissionId, type TaskId, type Tx, type ToolExecutionApi, type Extension, type ToolPark, type ToolRegistration, UsageDoc } from "@earendil-works/pi-durable";
 import { calculateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
-import { SearchTools } from "@minhtri2710/pi-durable-shared/search-tools";
+import { searchTools } from "@minhtri2710/pi-durable-shared/search-tools";
 import { replaceControlCharacters, truncateToWidth } from "@earendil-works/pi-tui";
 import { holdWorkerMcp, invalidateWorkerMcp, releaseWorkerMcp, workerMcp } from "@minhtri2710/pi-durable-shared/mcp-tools";
 import { selectWorkerTools, WORKER_TOOLS_DESCRIPTION } from "@minhtri2710/pi-durable-shared/worker-tools";
@@ -541,11 +541,11 @@ async function addWorker(runtime: DurableRuntime, ctx: ExtensionContext, compact
   if (tree) { record.cwd = tree.cwd; if (tree.branch) record.branch = tree.branch; }
   if (detached) record.verifiedSha = detached.sha;
   const cwd = tree?.cwd ?? ctx.cwd;
-  const baseInstructions = workerInstructions(name, undefined, detached ? undefined : tree?.branch, params.fork?.toLowerCase() === "coordinator" ? coordinatorContext(ctx) : undefined, projectRulesBlock(cwd), params.blind);
+  const baseInstructions = workerInstructions(name, undefined, detached ? undefined : tree?.branch, params.fork?.toLowerCase() === "coordinator" ? coordinatorContext(ctx) : undefined, projectRulesBlock(cwd, getAgentDir()), params.blind);
   const instructions = detached ? `${baseInstructions}\nYour working directory is a clean detached git worktree at commit ${detached.sha}.` : baseInstructions;
   // Everything after the worktree exists undoes it on failure, so a refused add leaves no checkout behind.
   try {
-    const agent = await workerAgentOptions(runtime, { model, thinkingLevel: thinking, cwd, compaction, codemode, ...(params.tools ? { tools: params.tools, extraTools: refFor(ctx).board!.tools! } : {}), instructions });
+    const agent = await workerAgentOptions(runtime, { model, thinkingLevel: thinking, cwd, agentDir: getAgentDir(), compaction, codemode, ...(params.tools ? { tools: params.tools, extraTools: refFor(ctx).board!.tools! } : {}), instructions });
     const options = { ownership: { kind: "ownerless" as const }, agent, init: async (tx: Tx, conversationId: number) => {
       const doc = await tx.doc(Swarm);
       if (doc.workers.some((item: WorkerRecord) => item.name.toLowerCase() === name.toLowerCase() && item.status !== "stopped")) throw new Error(`Worker ${name} already exists`);
@@ -606,7 +606,7 @@ async function startBatch(runtime: DurableRuntime, ctx: ExtensionContext, settin
     const top = await runGit(await realpath(ctx.cwd), "rev-parse", "--show-toplevel");
     await runGit(top, "rev-parse", "--verify", `${sha}^{commit}`).catch(() => { throw new Error(`Commit not found for ${item.name}: ${sha}`); });
   }
-  const resolved = await Promise.all(items.map(async (item) => ({ ...item, tools: item.params.tools ? await selectWorkerTools(item.params.tools) : undefined })));
+  const resolved = await Promise.all(items.map(async (item) => ({ ...item, tools: item.params.tools ? await selectWorkerTools(item.params.tools, getAgentDir()) : undefined })));
   const started: { record: WorkerRecord; tree?: Awaited<ReturnType<typeof createWorktree>> | Awaited<ReturnType<typeof createDetachedWorktree>> }[] = [];
   try {
     for (const item of resolved) started.push(await addWorker(runtime, ctx, settings.compaction, settings.codemode, { ...item.params, tools: item.tools }, item.name, item.brief, state.workers, state.integration));
@@ -929,12 +929,12 @@ async function ensureRuntime(ctx: ExtensionContext, ref: RuntimeRef) {
   } catch (error) { if (!ref.value) { await releaseWorkerMcp(sessionHolder("pi-swarm", ctx)); await releaseWorkerCodemode(sessionHolder("pi-swarm", ctx)); } throw error; }
 }
 async function openRuntime(ctx: ExtensionContext, ref: RuntimeRef) {
-  const [mcpResult, coding] = await Promise.all([workerMcp(), workerCodingTools()]);
+  const [mcpResult, coding] = await Promise.all([workerMcp(getAgentDir()), workerCodingTools()]);
   const mcp = mcpResult.extensions;
   // A shutdown that ran during the connection dropped the ref: opening now would bring back a runtime that was just closed.
   if (refs.get(ctx.sessionManager.getSessionId()) !== ref) throw new Error("Durable swarm runtime closed");
   // A peer's post starts with PEER_PREFIX, so the guard model never reads it as what the user wants; the coordinator's brief and posts do not.
-  const extensions = [coding, SearchTools, ...mcp, workerCodemode(), ref.board!, ...(guards()?.extensions("swarm", { untrustedPrefixes: [PEER_PREFIX] }) ?? [])] as Extension<ToolRegistration>[];
+  const extensions = [coding, searchTools(getAgentDir()), ...mcp, workerCodemode(), ref.board!, ...(guards()?.extensions("swarm", { untrustedPrefixes: [PEER_PREFIX] }) ?? [])] as Extension<ToolRegistration>[];
   // Every call, not only the first: the cached runtime then takes the session's current models, and an install of an
   // extension it already has publishes nothing.
   // afterFailedRun: a failed run hands the messages queued behind it (peers' posts steered at a busy worker) to the
@@ -1352,7 +1352,7 @@ export default function (pi: ExtensionAPI) {
           const verification = state.integration || state.verifications?.length ? verificationStatus(state.integration, state.verifications) : undefined;
           const badge = verification ? `${verificationBadge(verification)}\n` : "";
           return {
-            content: [{ type: "text", text: `${state.title ? `${state.title}\n` : ""}${badge}${(await workerMcp()).errors.map((error) => `[worker MCP unavailable] ${error}\n`).join("")}${state.workers.length ? usageLines(state.workers, usage, (item) => `${item.name} (${item.id}) · ${workerStatus(item, parkedMap.get(item.conversationId))}${item.blind ? " · blind" : ""} · ${item.model}/${item.thinking}${item.branch ? ` · ${item.branch}` : item.verifiedSha ? ` · @${item.verifiedSha.slice(0, 7)}` : ""}`).join("\n") : "No swarm workers."}`.split("\n").map(replaceControlCharacters).join("\n") }],
+            content: [{ type: "text", text: `${state.title ? `${state.title}\n` : ""}${badge}${(await workerMcp(getAgentDir())).errors.map((error) => `[worker MCP unavailable] ${error}\n`).join("")}${state.workers.length ? usageLines(state.workers, usage, (item) => `${item.name} (${item.id}) · ${workerStatus(item, parkedMap.get(item.conversationId))}${item.blind ? " · blind" : ""} · ${item.model}/${item.thinking}${item.branch ? ` · ${item.branch}` : item.verifiedSha ? ` · @${item.verifiedSha.slice(0, 7)}` : ""}`).join("\n") : "No swarm workers."}`.split("\n").map(replaceControlCharacters).join("\n") }],
             details: { workers: state.workers, usage, ...(state.integration ? { integration: state.integration } : {}), ...(state.verifications?.length ? { verifications: state.verifications } : {}), ...(verification ? { verification } : {}) },
           };
         }
@@ -1387,7 +1387,7 @@ export default function (pi: ExtensionAPI) {
           const items: BatchItem[] = params.members.map(({ name, brief, model, level, thinking, tools, worktree, verifySha, verifyIntegration, blind }) => ({ name, brief, params: { model, level, thinking, tools, worktree, verifySha, verifyIntegration, blind } }));
           // Checked before the user is asked, so no one approves a plan that cannot start.
           checkBatch(state.workers, items, state.integration);
-          await Promise.all(items.map((item) => item.params.tools ? selectWorkerTools(item.params.tools) : undefined));
+          await Promise.all(items.map((item) => item.params.tools ? selectWorkerTools(item.params.tools, getAgentDir()) : undefined));
           const chosen = params.members.map((member) => workerModel(ctx, member));
           // A blind member with no model named goes to a provider and model family no builder uses (active or planned), when one has credentials; the card warns otherwise.
           const activeBuilderSpecs = state.workers.filter((item) => item.status !== "stopped" && !item.blind).map((item) => item.model);
