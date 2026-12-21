@@ -2376,3 +2376,29 @@ test("plan select dialogs forward signal and mark approval as blockedKind permis
     ]);
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });
+
+test("paneSource.compact reports coordinator compaction completion and failure via CompactOptions", async () => {
+  const { default: swarm } = await import("./index.ts");
+  const { paneSource } = await import("./swarm-view.ts");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  let mode: "ok" | "fail" = "ok";
+  const ctx = {
+    ...context(`memory-${crypto.randomUUID()}`),
+    hasUI: false,
+    ui: { setStatus: () => {} },
+    compact(options?: { onComplete?: (r: unknown) => void; onError?: (e: Error) => void }) {
+      if (mode === "ok") queueMicrotask(() => options?.onComplete?.({ summary: "ok" }));
+      else queueMicrotask(() => options?.onError?.(new Error("nothing to compact")));
+    },
+  };
+  await tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  try {
+    const source = paneSource(runtime, ctx as any);
+    assert.equal(await source.compact("coordinator"), "done");
+    mode = "fail";
+    await assert.rejects(source.compact("coordinator"), /nothing to compact/);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
