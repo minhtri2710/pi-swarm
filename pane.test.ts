@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { CURSOR_MARKER, KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
-import { boardRows, mentionGraph, openSwarmPane, rosterOrder, searchPosts, unreadIndex, usageLine, verificationLine, type PaneView } from "./pane.ts";
+import { boardRows, briefLine, liveActivity, mentionGraph, openSwarmPane, progressBar, rosterOrder, searchPosts, unreadIndex, usageLine, verificationLine, type PaneView } from "./pane.ts";
 import { openTriagePane, triageOrder, type TriageSource, type TriageView } from "./triage-pane.ts";
 import { formatClock } from "./swarm-utils.ts";
 
@@ -100,6 +100,42 @@ test("mentionGraph counts posts per author and recipient, @all as all, most firs
   assert.deepEqual(mentionGraph([]), []);
 });
 
+test("briefLine shows the leading addressees and the first PROBLEM line, or the first line of the text without one", () => {
+  assert.equal(briefLine("@swarm-ui @verifier\nPROBLEM: the board hides its overview\nmore\nOWNS: pane.ts"), "brief → @swarm-ui @verifier · the board hides its overview");
+  assert.equal(briefLine("@scout\n\nlook at index.ts\nthen report"), "brief → @scout · look at index.ts");
+  assert.equal(briefLine("no addressee\nsecond"), "brief → ? · no addressee");
+  // The problem may start on a line of its own under the label, and never spills into the next section.
+  assert.equal(briefLine("@audit\nPROBLEM:\n  Investigate stalls\nOWNS: tests"), "brief → @audit · Investigate stalls");
+  assert.equal(briefLine("@audit\nPROBLEM:\n\nOWNS: tests\nDONE MEANS: green"), "brief → @audit");
+  assert.equal(briefLine("@audit\nPROBLEM:\nMUST NOT TOUCH: board.ts"), "brief → @audit");
+  assert.doesNotMatch(briefLine("@x\nPROBLEM:\n  a \u001b[31mred\u001b[0m b"), /\u001b/, "a problem under its label loses its control characters too");
+  assert.doesNotMatch(briefLine("@x\nPROBLEM: a \u001b[31mred\u001b[0m b"), /\u001b/, "untrusted text loses its control characters");
+});
+
+test("liveActivity names the running tool and its nested call, else the model answering, else nothing", () => {
+  assert.equal(liveActivity(undefined), undefined);
+  assert.equal(liveActivity({ tools: [], nestedTools: [] }), undefined);
+  assert.equal(liveActivity({ generation: {} }), "answering");
+  assert.equal(liveActivity({ generation: { retry: { attempt: 1 } } }), "retrying the model");
+  const tools = [{ callId: "a", name: "read", status: "done", taskId: "ta" }, { callId: "b", name: "codemode", status: "running", taskId: "tb" }];
+  assert.equal(liveActivity({ generation: {}, tools }), "codemode");
+  assert.equal(liveActivity({ tools, nestedTools: [{ callId: "b/n", name: "bash", status: "running", taskId: "tn", parentCallId: "b" }] }), "codemode › bash");
+  // A sequential round queues its later calls as pending slots: the started one is current, a queued one never is.
+  const round = [{ callId: "r", name: "read", status: "running", taskId: "t1" }, { callId: "e", name: "edit", status: "pending" }];
+  assert.equal(liveActivity({ tools: round }), "read");
+  assert.equal(liveActivity({ tools: [{ callId: "r", name: "read", status: "pending", taskId: "t1" }, { callId: "e", name: "edit", status: "pending" }] }), undefined, "nothing started yet shows nothing");
+  assert.equal(liveActivity({ tools: round, nestedTools: [{ callId: "r/1", name: "grep", status: "pending", taskId: "t2", parentCallId: "r" }] }), "read", "a queued nested call is not current either");
+  assert.equal(liveActivity({ tools: [{ callId: "e", name: "edit", status: "running" }] }), undefined, "a slot without its tool task has not started");
+});
+
+test("a progress bar at 0/N is an empty track, not a block, and a full one is all done colour", () => {
+  const paint = (color: string, text: string) => text ? `<${color}>${text}</${color}>` : "";
+  assert.equal(progressBar(0, 4, 10, "accent", paint), "<borderMuted>──────────</borderMuted>");
+  assert.equal(progressBar(0, 0, 10, "accent", paint), "<borderMuted>──────────</borderMuted>");
+  assert.equal(progressBar(1, 4, 8, "accent", paint), "<accent>━━</accent><borderMuted>──────</borderMuted>");
+  assert.equal(progressBar(3, 3, 4, "success", paint), "<success>━━━━</success>");
+});
+
 test("rosterOrder: one list, the coordinator then busy, waiting and stopped members, each in order, narrowed by name or model", () => {
   const member = (name: string, state: string, model?: string, coordinator = false) => ({ name, state: state as never, model, coordinator });
   const all = [member("coordinator", "waiting", "a/opus", true), member("Idle", "waiting", "m/x"), member("Gone", "stopped", "m/x"), member("Busy", "working", "m/y"), member("Asks", "approval", "m/y"), member("Held", "paused", "m/y"), member("Broke", "failed", "m/y")];
@@ -159,7 +195,7 @@ const board = (): PaneView => ({
   ],
 });
 
-test("the board spans the width with rules and no side borders, each card shows its own model, and i shows the details", async () => {
+test("the board spans the width with rules and no side borders, shows the overview and each card's own model, and i shows the details", async () => {
   const h = harness(board());
   await h.run(async (pane) => {
     for (const width of [100, 60]) for (const line of pane.render(width)) assert.equal(visibleWidth(line), width, `${width}: ${line}`);
@@ -169,23 +205,21 @@ test("the board spans the width with rules and no side borders, each card shows 
     assert.ok(lines.every((line) => !/^[│╭╰├]|[│╮╯┤]$/.test(line)), "no box border at either side");
     let screen = lines.join("\n");
     assert.match(screen, /Swarm board "Ship it" · 3 posts · follow: on/);
-    // Minimal by default: no overview, no usage, no list of models on the roster title, no "no posts yet".
-    assert.doesNotMatch(screen, /Overview|no posts yet/);
+    // The overview shows by default; no usage, no list of models on the roster title, no "no posts yet".
+    assert.doesNotMatch(screen, /no posts yet|\$\d/);
+    assert.match(screen, /Overview · 4 of 8 tasks done/);
+    assert.match(screen, /Ship the board/);
+    assert.match(screen, /phase one/);
+    assert.match(screen, /✓ Build\s+━{10} 3\/3\s+Scout working/);
+    assert.match(screen, /○ Verify\s+━{2}─{8} 1\/5\s+Coder failed/);
     assert.match(screen, /Roster · 3 members\s*$/m);
     assert.match(screen, /♛ coordinator[^\n]*Scout[^\n]*Coder/);
     assert.match(screen, /^\s+opus\s+off\s+off\s*$/m, "each card shows its member's model without the provider");
     assert.match(hintOf(pane.render(120)), /z zoom · i details/);
     pane.handleInput("i");
-    screen = plain(pane.render(120));
-    assert.match(screen, /Overview · 4 of 8 tasks done/);
-    assert.match(screen, /Ship the board/);
-    assert.match(screen, /phase one/);
-    assert.match(screen, /✓ Build\s+██████████ 3\/3 Scout working/);
-    assert.match(screen, /● Verify\s+██░░░░░░░░ 1\/5 Coder failed/);
-    assert.match(screen, /Roster · 3 members\s*$/m);
     pane.handleInput("i");
     screen = plain(pane.render(120));
-    assert.doesNotMatch(screen, /Overview/);
+    assert.match(screen, /Overview · 4 of 8 tasks done/, "i toggles only the details, never the overview");
     assert.match(screen, /✗ failed/);
     assert.match(screen, /quota or rate limit: 429/);
     assert.match(screen, /posted just now|posted \d+[mhd] ago/);
@@ -225,14 +259,45 @@ test("the roster shows each worker's usage on its card and the swarm's total in 
   });
 });
 
+test("a brief is one compact row until space expands the posts, and a working card shows its activity and elapsed time", async () => {
+  const view: PaneView = {
+    ...board(),
+    workers: [worker("w1", "Scout", { activity: "codemode › bash", startedAt: new Date(Date.now() - 125_000).toISOString() }), worker("w2", "Coder", { status: "waiting" })],
+    messages: [
+      { seq: 1, workerId: "coordinator", text: "@scout\nPROBLEM: the board hides its overview\nOWNS: pane.ts", mentions: ["scout"], timestamp: at(1), kind: "brief" },
+      { seq: 2, workerId: "Scout", text: "on it", mentions: [], timestamp: at(2) },
+    ],
+  };
+  await harness(view).run(async (pane) => {
+    let screen = plain(pane.render(120));
+    assert.ok(screen.includes(`#1 ${formatClock(at(1))} coordinator brief → @scout · the board hides its overview`));
+    assert.doesNotMatch(screen.split("Message ·")[0]!, /OWNS/);
+    assert.match(screen, /● working · 2m/);
+    assert.match(screen, /↳ codemode › bash/);
+    assert.match(screen, /z? waiting(?! ·)/);
+    pane.handleInput(" ");
+    screen = plain(pane.render(120));
+    assert.ok(screen.includes(`#1 ${formatClock(at(1))} coordinator @scout PROBLEM: the board hides its overview OWNS: pane.ts`));
+  });
+});
+
+test("the message fills the height the posts leave, so a long post shows more than 40% of the pane", async () => {
+  const view: PaneView = { ...board(), messages: [{ seq: 1, workerId: "Scout", text: Array.from({ length: 30 }, (_, index) => `line ${index + 1}`).join("\n"), mentions: [], timestamp: at(1) }] };
+  await harness(view).run(async (pane) => {
+    const lines = plain(pane.render(120)).split("\n");
+    const posts = lines.findIndex((line) => line.includes("Posts ·")), message = lines.findIndex((line) => line.includes("Message ·"));
+    assert.ok(message - posts <= 3, `one post takes its own line, not a fixed share: ${message - posts}`);
+    assert.ok(lines.filter((line) => /^\s+line \d+\s*$/.test(line)).length >= 8, "the message takes the lines the posts leave");
+  });
+});
+
 test("a quota-paused worker's card says paused with its reason", async () => {
   const paused = { ...board(), workers: [worker("w1", "Scout", { status: "paused", lastError: "quota or rate limit: 429" })] };
   await harness(paused).run(async (pane) => {
     const screen = plain(pane.render(120));
     assert.match(screen, /‖ paused/);
     assert.match(screen, /quota or rate limit: 429/);
-    pane.handleInput("i");
-    assert.match(plain(pane.render(120)), /Build\s+██████████ 3\/3 Scout paused/);
+    assert.match(plain(pane.render(120)), /Build\s+━{10} 3\/3\s+Scout paused/);
   });
 });
 
@@ -386,7 +451,7 @@ test("the roster is one grid of every member, stopped ones last, and / in the ro
   const h = harness(view);
   await h.run(async (pane) => {
     // The names on the card rows, left to right, top to bottom.
-    const names = () => plain(pane.render(120)).split("\n").flatMap((line) => [...line.matchAll(/(?:▸| )(?:♛ )?(coordinator|Scout|Coder|Old)\b/g)].map((match) => match[1]));
+    const names = () => plain(pane.render(120)).split("\n").slice(plain(pane.render(120)).split("\n").findIndex((line) => line.includes("Roster ·"))).flatMap((line) => [...line.matchAll(/(?:▸| )(?:♛ )?(coordinator|Scout|Coder|Old)\b/g)].map((match) => match[1]));
     assert.deepEqual(names().slice(0, 4), ["coordinator", "Coder", "Scout", "Old"]);
     assert.match(plain(pane.render(120)), /Roster · 4 members, 1 waiting\s*$/m);
     assert.doesNotMatch(plain(pane.render(120)), /Active ·|Standing by ·|Retired ·/);

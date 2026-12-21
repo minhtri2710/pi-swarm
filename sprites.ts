@@ -56,7 +56,6 @@ export function renderHeaderBee(mode: TerminalColorMode, sleeping = false): stri
 
 /** What a member is doing, as its sprite shows it. */
 export type MemberBeeState = "working" | "waiting" | "approval" | "paused" | "failed" | "stopped";
-const WORKER_BODIES: readonly Color[] = [rgb(64, 200, 230), rgb(255, 140, 50), rgb(80, 130, 255), rgb(170, 100, 230), rgb(90, 200, 110), rgb(240, 120, 180)];
 /** Column 0 of the top row stays empty for the `z` of a member that waits; the coordinator wears a crown over its head. */
 const MEMBER_BEE = [
   "..WW.W.",
@@ -73,17 +72,16 @@ const stripeOf = (state: MemberBeeState) => {
   if (state === "paused") return rgb(110, 130, 220);
   return state === "failed" ? rgb(225, 45, 45) : DARK;
 };
-const bodyOf = (hueIndex: number, isCoordinator: boolean) => isCoordinator ? GOLD : WORKER_BODIES[((hueIndex % WORKER_BODIES.length) + WORKER_BODIES.length) % WORKER_BODIES.length];
-/** `text` in a member's body colour, the same tint its bee has. */
-export const tintMember = (text: string, member: { hueIndex: number; isCoordinator: boolean }, mode: TerminalColorMode) => styleText(text, { fg: bodyOf(member.hueIndex, member.isCoordinator) }, mode);
+/** A waiting member's bee is a paler gold, so a busy one stands out without a colour per name. */
+const bodyOf = (state: MemberBeeState) => state === "waiting" ? shade(GOLD) : GOLD;
 /**
- * A member's bee, `MEMBER_BEE_WIDTH` columns by 2 rows: a crowned gold queen for the coordinator, one tint per worker by `hueIndex`,
- * each with a shaded belly. A waiting member shows a `z` in the top left corner. An approval request turns the stripes amber,
- * a quota pause blue, a failure red, a stop gray.
+ * A member's bee, `MEMBER_BEE_WIDTH` columns by 2 rows, coloured by its state alone: gold while busy, a paler gold
+ * with a `z` in the top left corner while it waits, amber stripes for an approval request, blue for a quota pause,
+ * red only for a failure, gray once stopped. The coordinator wears a crown.
  */
-export function renderMemberBee(member: { hueIndex: number; state: MemberBeeState; isCoordinator: boolean }, mode: TerminalColorMode): string[] {
+export function renderMemberBee(member: { state: MemberBeeState; isCoordinator: boolean }, mode: TerminalColorMode): string[] {
   const { state } = member;
-  const body = bodyOf(member.hueIndex, member.isCoordinator);
+  const body = bodyOf(state);
   const stripe = stripeOf(state);
   const palette: Palette = state === "stopped"
     ? { Y: GRAY, S: DIM_GRAY, K: DIM_GRAY, T: DIM_GRAY, W: LIGHT_GRAY, E: LIGHT_GRAY, C: LIGHT_GRAY, J: DIM_GRAY }
