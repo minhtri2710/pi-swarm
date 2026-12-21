@@ -232,29 +232,40 @@ export function loopOf(results: readonly ToolOutcome[]): Loop | undefined {
   return count >= LOOP_REPEATS ? { tool: last.name, count, from } : undefined;
 }
 
-type StallInput = { workers: readonly { id?: string; name: string; blind?: boolean; status: WorkerSubmission["status"]; lastError?: string; joined?: number; lastPostSeq?: number; loop?: Loop }[]; messages: readonly BoardMessage[]; sequence: number; coordinatorLastReadSeq: number; coordinatorSeen: readonly number[]; coordinatorBusy: boolean; waiting: ReadonlySet<string> };
+type StallInput = { workers: readonly { id?: string; name: string; blind?: boolean; status: WorkerSubmission["status"]; lastError?: string; joined?: number; lastPostSeq?: number; loop?: Loop }[]; messages: readonly BoardMessage[]; sequence: number; coordinatorLastReadSeq: number; coordinatorSeen: readonly number[]; coordinatorBusy: boolean; waiting: ReadonlySet<string>; overview?: SwarmOverview; integration?: IntegrationState; verifications?: readonly VerificationRecord[] };
 /** `subject`: the member that is stuck; `escalate`: the coordinator's note for when the member a ping names was reminded once and still has not answered. */
 export type Stall = { target: string; subject: string; sig: string; text: string; escalate?: string };
-/** Worker posts the coordinator has neither read nor been shown. */
+/** True when the swarm's tracked work is finished: every overview group has `done === total` (with at least one task), or the latest verification for the current head is `verified`. */
+const isWorkDone = (input: Pick<StallInput, "overview" | "integration" | "verifications">) => {
+  const groups = input.overview?.groups;
+  if (groups?.length && groups.some((group) => group.total > 0) && groups.every((group) => group.done === group.total)) return true;
+  if (input.verifications?.length && verificationStatus(input.integration, input.verifications).state === "verified") return true;
+  return false;
+};
+/** Worker posts the coordinator has neither read nor been shown; monitor notes never count as unread. */
 export const unreadByCoordinator = (input: Pick<StallInput, "messages" | "coordinatorLastReadSeq" | "coordinatorSeen">) => {
   const seen = new Set(input.coordinatorSeen);
   return input.messages.filter((message) => message.seq > input.coordinatorLastReadSeq && !seen.has(message.seq) && message.workerId !== "coordinator" && message.workerId !== "monitor");
 };
-/** The newest post naming `worker` since its own last post, which it never answered; the monitor's notes do not count. */
-const unansweredPing = (worker: StallInput["workers"][number], messages: readonly BoardMessage[]) => messages.findLast((message) => message.seq > (worker.lastPostSeq ?? worker.joined ?? 0) && message.workerId !== "monitor" && message.workerId.toLowerCase() !== worker.name.toLowerCase() && reaches(message, worker));
+/** The newest post naming `worker` since its own last post, which it never answered; stopped workers and monitor notes do not count. */
+const unansweredPing = (worker: StallInput["workers"][number], messages: readonly BoardMessage[]) => {
+  if (worker.status === "stopped") return undefined;
+  return messages.findLast((message) => message.seq > (worker.lastPostSeq ?? worker.joined ?? 0) && message.workerId !== "monitor" && message.workerId.toLowerCase() !== worker.name.toLowerCase() && reaches(message, worker));
+};
 /**
  * Each stall rule that holds for a member, by lowercased name, as the triage panel lists them: the coordinator's unread
- * posts, and a live worker's loop, failure or pause, and unanswered mention.
+ * posts, and a live worker's loop, failure or pause, and unanswered mention (suppressed once work is done).
  */
 export function stallRules(input: StallInput): Map<string, string[]> {
   const rules = new Map<string, string[]>();
   const add = (name: string, rule: string) => rules.set(name.toLowerCase(), [...rules.get(name.toLowerCase()) ?? [], rule]);
   const unread = unreadByCoordinator(input).length;
   if (unread) add("coordinator", `unread: ${unread} post${unread === 1 ? "" : "s"}`);
+  const done = isWorkDone(input);
   for (const worker of input.workers.filter((item) => item.status !== "stopped")) {
     if (worker.loop) add(worker.name, `looping: ${oneLine(worker.loop.tool, 64)} failed ${worker.loop.count}× in a row`);
     if (worker.status === "failed") add(worker.name, isPaused(worker) ? "paused" : "failed");
-    const ping = unansweredPing(worker, input.messages);
+    const ping = done ? undefined : unansweredPing(worker, input.messages);
     if (ping) add(worker.name, `unanswered: #${ping.seq}`);
   }
   return rules;
@@ -264,8 +275,9 @@ const MAX_STALL_SEQS = 20;
 /**
  * Whether the swarm is stuck: a worker repeats the same failing tool call (`loop`, even while it works), or nobody works
  * (a worker in a board wait is idle), and either the coordinator has unread posts, a member was named and never answered,
- * or everyone is just quiet. `dormant`: nothing left to watch (no live worker, or the coordinator posted [done]). A
- * member's answer is judged by its last post, not by its wait.
+ * or everyone is just quiet. `dormant`: nothing left to watch (no live worker, or the coordinator posted [done]). Once
+ * all overview groups are done (`done === total`) or the latest verification is `verified` for the current head,
+ * unanswered pings are not reported. A member's answer is judged by its last post, not by its wait.
  * shortcut: workers waiting on each other in a cycle are reported as the general idle case, not named.
  */
 export function evaluateStall(input: StallInput): Stall | "dormant" | undefined {
@@ -278,6 +290,7 @@ export function evaluateStall(input: StallInput): Stall | "dormant" | undefined 
   if (input.coordinatorBusy || live.some((worker) => worker.status === "working" && !input.waiting.has(worker.name.toLowerCase()))) return undefined;
   const unread = unreadByCoordinator(input);
   if (unread.length) return { target: "coordinator", subject: "coordinator", sig: `unread:${unread.at(-1)!.seq}`, text: `@coordinator [stall] unread board posts: ${unread.length > MAX_STALL_SEQS ? `${unread.length} posts, the newest #${unread.slice(-MAX_STALL_SEQS).map((message) => message.seq).join(", #")}` : `#${unread.map((message) => message.seq).join(", #")}`}.` };
+  if (isWorkDone(input)) return "dormant";
   const pings = live.flatMap((worker) => {
     const ping = unansweredPing(worker, input.messages);
     return ping ? [{ worker, ping }] : [];
