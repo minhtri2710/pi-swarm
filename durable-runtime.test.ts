@@ -966,8 +966,12 @@ test("a batch add starts every worker or none, the default wake passes only ment
   await assert.rejects(add({ name: "bad", brief: "b", fork: "nobody" }), /fork names no active worker/);
   // Inspection is its own tool, marked read-only so plan mode can offer it; the managing tool no longer takes it.
   assert.deepEqual([tools.swarm_read.annotations, tools.swarm.annotations], [{ readOnlyHint: true }, undefined]);
-  assert.deepEqual(tools.swarm_read.parameters.properties.action.anyOf.map((item: any) => item.const), ["status", "models", "transcript"]);
-  assert.equal(tools.swarm.parameters.properties.action.anyOf.some((item: any) => ["status", "models", "transcript"].includes(item.const)), false);
+  assert.equal(tools.swarm_read.parameters.properties.action.type, "string");
+  assert.equal(tools.swarm_read.parameters.properties.action.anyOf, undefined);
+  assert.deepEqual(tools.swarm_read.parameters.properties.action.enum, ["status", "models", "transcript"]);
+  assert.equal(tools.swarm.parameters.properties.action.type, "string");
+  assert.equal(tools.swarm.parameters.properties.action.anyOf, undefined);
+  assert.equal(tools.swarm.parameters.properties.action.enum.some((item: string) => ["status", "models", "transcript"].includes(item)), false);
   await on.session_shutdown({ reason: "quit" }, ctx);
 });
 
