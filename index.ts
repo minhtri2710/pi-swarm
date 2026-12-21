@@ -200,10 +200,10 @@ export default function (pi: ExtensionAPI) {
             const coordinator = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
             for (;;) {
               const card = planCard({ goal: params.goal, coordinator, members, existingBuilders: activeBuilderSpecs }).map(replaceControlCharacters).join("\n");
-              const choice = await ctx.ui.select(`Swarm plan\n\n${card}`, ["Start", "View a brief", "Edit a brief", "Cancel"]);
+              const choice = await ctx.ui.select(`Swarm plan\n\n${card}`, ["Start", "View a brief", "Edit a brief", "Cancel"], { signal, blockedKind: "permission" });
               if (choice === "Start") break;
               if (choice === "View a brief") {
-                const which = await ctx.ui.select("View the brief of", members.map((member) => replaceControlCharacters(member.name)));
+                const which = await ctx.ui.select("View the brief of", members.map((member) => replaceControlCharacters(member.name)), { signal });
                 const index = members.findIndex((member) => replaceControlCharacters(member.name) === which);
                 if (index >= 0) ctx.ui.notify(`Brief for ${replaceControlCharacters(members[index]!.name)}\n\n${plain(members[index]!.brief)}`, "info");
                 continue;
@@ -213,7 +213,7 @@ export default function (pi: ExtensionAPI) {
                 if (ref.planPending) await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).planPending = true; }, BACKGROUND_CONTEXT);
                 return { content: [{ type: "text", text: "The user cancelled the swarm plan; no worker was started. Ask the user how to proceed." }], details: { cancelled: true } };
               }
-              const which = await ctx.ui.select("Edit the brief of", members.map((member) => replaceControlCharacters(member.name)));
+              const which = await ctx.ui.select("Edit the brief of", members.map((member) => replaceControlCharacters(member.name)), { signal });
               const index = members.findIndex((member) => replaceControlCharacters(member.name) === which);
               if (index < 0) continue;
               const edited = (await ctx.ui.editor(`Brief for ${replaceControlCharacters(members[index]!.name)}`, members[index]!.brief))?.trim();

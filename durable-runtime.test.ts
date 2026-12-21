@@ -2347,3 +2347,32 @@ test("a plan holds its members' level picks only while it may start: they spread
     assert.deepEqual([...modelLoad()].sort(), [["alpha/a-1", 1], ["beta/b-1", 1]], "a started plan's picks count until its workers' requests take over");
   } finally { unregister(); resetModelLoad(); resetDemotedModels(); await on.session_shutdown({ reason: "quit" }, ctx); }
 });
+
+test("plan select dialogs forward signal and mark approval as blockedKind permission", async () => {
+  const { default: swarm } = await import("./index.ts");
+  const { fauxProvider } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const optsSeen: unknown[] = [];
+  const answers = ["View a brief", "api", "Edit a brief", "api", "Cancel"];
+  const ui = {
+    setStatus: () => {}, setWidget: () => {}, notify: () => {},
+    select: async (_title: string, _items: string[], opts?: unknown) => { optsSeen.push(opts); return answers.shift(); },
+    editor: async () => undefined,
+  };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: true, ui, modelRegistry: registry };
+  const controller = new AbortController();
+  try {
+    await tools.swarm.execute("id", { action: "plan", goal: "g", members: [{ name: "api", brief: "b", model: spec }] }, controller.signal, undefined, ctx);
+    assert.deepEqual(optsSeen, [
+      { signal: controller.signal, blockedKind: "permission" },
+      { signal: controller.signal },
+      { signal: controller.signal, blockedKind: "permission" },
+      { signal: controller.signal },
+      { signal: controller.signal, blockedKind: "permission" },
+    ]);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
