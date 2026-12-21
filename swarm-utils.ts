@@ -9,7 +9,7 @@ export type PostSource = { file?: string; line?: number; commit?: string; check?
 /** Optional metadata accepted when appending a structured board post. */
 export type PostMeta = { kind?: PostKind; sources?: PostSource[]; sha?: string; verdict?: "pass" | "fail"; checks?: string[] };
 /** Integration branch state anchored to real git commit SHAs. */
-export type IntegrationState = { branch: string; baseSha: string; headSha: string; updatedAt: string };
+export type IntegrationState = { branch: string; baseSha: string; headSha: string; updatedAt: string; repo?: string };
 /** Recorded verification verdict anchored to a specific commit SHA. */
 export type VerificationRecord = { id: string; sha: string; branch?: string; verifier: string; verdict: "pass" | "fail"; summary: string; checks?: string[]; ungrounded?: true; seq?: number; at: string };
 /** Derived verification status comparing the integration branch head against recorded verdicts. */
@@ -151,9 +151,19 @@ export const boardView = (worker: Reader | undefined, mentionsOnly = false, kind
   const base: BoardView = worker?.blind ? { directOf: worker.name, minSeq: worker.joined ?? 0, ownWorkerId: worker.id } : { mentionsOf: mentionsOnly && worker ? worker.name : undefined };
   return kinds?.length ? { ...base, kinds } : base;
 };
+/**
+ * Recipients addressed by a post: only the leading run of `@name` addressees at the start of the post (after optional
+ * whitespace, separated by whitespace or commas/semicolons/colons). `@all` and `@group` follow the same rule; `@name`
+ * later in the text, emails, parentheses, and backtick code spans are references, not recipients.
+ */
 export function mentionsIn(text: string): string[] {
-  // Only an @ that starts a word, so `foo@scout.com` names no one.
-  return [...new Set((text.match(/(?<!\w)@[a-z0-9_-]+/gi) ?? []).map((value) => value.slice(1).toLowerCase()))];
+  const recipients = new Set<string>();
+  const trimmed = text.trimStart();
+  const leading = /^@[a-z0-9_-]+(?:[\s,;:]+@[a-z0-9_-]+)*(?=$|[\s,;:!?]|\.(?=$|\s))/i.exec(trimmed)?.[0];
+  if (leading) {
+    for (const match of leading.matchAll(/@([a-z0-9_-]+)/gi)) recipients.add(match[1]!.toLowerCase());
+  }
+  return [...recipients];
 }
 /** Throws unless `name` can name a worker: `coordinator`, `monitor`, `user` and `all` are the board's own authors and broadcast. */
 export function checkWorkerName(name: string) {
@@ -222,22 +232,33 @@ export function loopOf(results: readonly ToolOutcome[]): Loop | undefined {
   return count >= LOOP_REPEATS ? { tool: last.name, count, from } : undefined;
 }
 
-type StallInput = { workers: readonly { id?: string; name: string; blind?: boolean; status: WorkerSubmission["status"]; lastError?: string; joined?: number; lastPostSeq?: number; loop?: Loop }[]; messages: readonly BoardMessage[]; sequence: number; coordinatorLastReadSeq: number; coordinatorSeen: readonly number[]; coordinatorBusy: boolean; waiting: ReadonlySet<string> };
+type StallInput = { workers: readonly { id?: string; name: string; blind?: boolean; status: WorkerSubmission["status"]; lastError?: string; joined?: number; lastPostSeq?: number; loop?: Loop }[]; messages: readonly BoardMessage[]; sequence: number; coordinatorLastReadSeq: number; coordinatorSeen: readonly number[]; coordinatorBusy: boolean; waiting: ReadonlySet<string>; overview?: SwarmOverview; integration?: IntegrationState; verifications?: readonly VerificationRecord[] };
 /** `subject`: the member that is stuck; `escalate`: the coordinator's note for when the member a ping names was reminded once and still has not answered. */
 export type Stall = { target: string; subject: string; sig: string; text: string; escalate?: string };
-/** Worker posts the coordinator has neither read nor been shown. */
+/** True when the swarm's tracked work is finished: every overview group has `done === total` (with at least one task), or the current integration head has a passing verification. A pass with no recorded head proves nothing about current work. */
+const isWorkDone = (input: Pick<StallInput, "overview" | "integration" | "verifications">) => {
+  const groups = input.overview?.groups;
+  if (groups?.length && groups.some((group) => group.total > 0) && groups.every((group) => group.done === group.total)) return true;
+  if (input.integration?.headSha && input.verifications?.length && verificationStatus(input.integration, input.verifications).state === "verified") return true;
+  return false;
+};
+/** Worker posts the coordinator has neither read nor been shown; monitor notes never count as unread. */
 export const unreadByCoordinator = (input: Pick<StallInput, "messages" | "coordinatorLastReadSeq" | "coordinatorSeen">) => {
   const seen = new Set(input.coordinatorSeen);
   return input.messages.filter((message) => message.seq > input.coordinatorLastReadSeq && !seen.has(message.seq) && message.workerId !== "coordinator" && message.workerId !== "monitor");
 };
-/** The newest post naming `worker` since its own last post, which it never answered; the monitor's notes do not count. */
-const unansweredPing = (worker: StallInput["workers"][number], messages: readonly BoardMessage[]) => messages.findLast((message) => message.seq > (worker.lastPostSeq ?? worker.joined ?? 0) && message.workerId !== "monitor" && message.workerId.toLowerCase() !== worker.name.toLowerCase() && reaches(message, worker));
+/** The newest post naming `worker` since its own last post, which it never answered; stopped workers and monitor notes do not count. */
+const unansweredPing = (worker: StallInput["workers"][number], messages: readonly BoardMessage[]) => {
+  if (worker.status === "stopped") return undefined;
+  return messages.findLast((message) => message.seq > (worker.lastPostSeq ?? worker.joined ?? 0) && message.workerId !== "monitor" && message.workerId.toLowerCase() !== worker.name.toLowerCase() && reaches(message, worker));
+};
 /**
  * Each stall rule that holds for a member, by lowercased name, as the triage panel lists them: the coordinator's unread
- * posts, and a live worker's loop, failure or pause, and unanswered mention.
+ * posts, and a live worker's loop, failure or pause, and unanswered mention (suppressed once work is done).
  */
 export function stallRules(input: StallInput): Map<string, string[]> {
   const rules = new Map<string, string[]>();
+  if (isWorkDone(input)) return rules;
   const add = (name: string, rule: string) => rules.set(name.toLowerCase(), [...rules.get(name.toLowerCase()) ?? [], rule]);
   const unread = unreadByCoordinator(input).length;
   if (unread) add("coordinator", `unread: ${unread} post${unread === 1 ? "" : "s"}`);
@@ -254,8 +275,9 @@ const MAX_STALL_SEQS = 20;
 /**
  * Whether the swarm is stuck: a worker repeats the same failing tool call (`loop`, even while it works), or nobody works
  * (a worker in a board wait is idle), and either the coordinator has unread posts, a member was named and never answered,
- * or everyone is just quiet. `dormant`: nothing left to watch (no live worker, or the coordinator posted [done]). A
- * member's answer is judged by its last post, not by its wait.
+ * or everyone is just quiet. `dormant`: nothing left to watch (no live worker, or the coordinator posted [done]). Once
+ * all overview groups are done (`done === total`) or the latest verification is `verified` for the current head,
+ * unanswered pings are not reported. A member's answer is judged by its last post, not by its wait.
  * shortcut: workers waiting on each other in a cycle are reported as the general idle case, not named.
  */
 export function evaluateStall(input: StallInput): Stall | "dormant" | undefined {
@@ -263,6 +285,8 @@ export function evaluateStall(input: StallInput): Stall | "dormant" | undefined 
   // A [done] ends the watch only if it came after the newest live worker joined: an earlier one belongs to earlier work.
   const joined = Math.max(0, ...live.map((worker) => worker.joined ?? 0));
   if (!live.length || input.messages.some((message) => message.seq > joined && message.workerId === "coordinator" && /\[done\]/i.test(message.text))) return "dormant";
+  // Finished work is checked before every alert: a loop or unread post then has nothing left to disturb.
+  if (isWorkDone(input)) return "dormant";
   const looping = live.find((worker) => worker.loop);
   if (looping) return { target: "coordinator", subject: looping.name, sig: `looping:${looping.name.toLowerCase()}:${looping.loop!.from}`, text: `@coordinator [stall] ${looping.name} is looping: ${oneLine(looping.loop!.tool, 64)} failed ${looping.loop!.count} times in a row with the same arguments; steer it (swarm post) or stop it.` };
   if (input.coordinatorBusy || live.some((worker) => worker.status === "working" && !input.waiting.has(worker.name.toLowerCase()))) return undefined;
@@ -366,7 +390,7 @@ export function workerInstructions(name: string, brief?: string, branch?: string
   const briefLine = brief?.trim() ? `Your brief: ${brief}` : "Your brief is delivered in the first board message addressed to you.";
   const shared = [
     "Use the swarm tool to post progress and report your final result on the shared board. Rules:",
-    "1. Claim your slice, do it, and post concise conclusions to @coordinator (use kind/sources on post for evidence, result, review, fix, blocker, or contract), each with a one-line reason.",
+    "1. Claim your slice, do it, and post concise conclusions to @coordinator (use kind/sources on post for evidence, result, review, fix, blocker, or contract), each with a one-line reason. Address recipients at the start of the post; @names later in the text are references, not recipients. A post with no leading recipient wakes nobody (non-blind members still see it on read).",
     "2. Never reply only to acknowledge a reply (thanks, got it, noted).",
     "3. Use @all only for a change that breaks the contract every worker relies on.",
     "4. When blocked or waiting on another worker, post once with @<owner> or @coordinator, then end your turn (you park in waiting at zero token cost until mentioned); inside the same turn, use action: \"park\" (indefinite signal wait, mentionsOnly: true by default) or wait with mentionsOnly: true instead of polling.",

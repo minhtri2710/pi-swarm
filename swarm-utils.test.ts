@@ -8,12 +8,51 @@ const rows = [
   { seq: 3, id: "c", workerId: "lead", text: "all", mentions: ["all"], timestamp: "now" },
 ];
 
-test("mentions normalize and deduplicate worker names", () => {
-  assert.deepEqual(mentionsIn("Ping @Coder and @all; again @coder"), ["coder", "all"]);
+test("mentions normalize and deduplicate leading addressees only", () => {
+  assert.deepEqual(mentionsIn("@Coder @all @coder status update"), ["coder", "all"]);
+  assert.deepEqual(mentionsIn("  @a @b text"), ["a", "b"]);
+  assert.deepEqual(mentionsIn("@a, @b: check this"), ["a", "b"]);
+  assert.deepEqual(mentionsIn("text @a"), []);
+  assert.deepEqual(mentionsIn("Ping @Coder and @all; again @coder"), []);
 });
 
-test("an @ inside a word, as in an email address, mentions no one", () => {
-  assert.deepEqual(mentionsIn("mail foo@scout.com, (@lead) and\n@all"), ["lead", "all"]);
+test("emails, parentheses, code spans, and mid-sentence @names mention no one", () => {
+  assert.deepEqual(mentionsIn("foo@scout.com hello"), []);
+  assert.deepEqual(mentionsIn("mail foo@scout.com, (@lead) and\n@all"), []);
+  assert.deepEqual(mentionsIn("(@lead) check"), []);
+  assert.deepEqual(mentionsIn("`@a` check"), []);
+  assert.deepEqual(mentionsIn("```\n@a\n```"), []);
+  assert.deepEqual(mentionsIn("@verifier check branch (and if anything fails, post a fix request naming @copy-i18n)"), ["verifier"]);
+});
+
+test("a post with no leading recipient wakes nobody, and only non-blind members see it on read", () => {
+  const note: BoardMessage = { seq: 1, id: "m1", workerId: "builder", text: "status update mentioning @verifier and @all later", mentions: mentionsIn("status update mentioning @verifier and @all later"), timestamp: "t" };
+  assert.deepEqual(note.mentions, []);
+  const worker = { id: "w1", name: "copy-i18n", joined: 0 };
+  const blind = { id: "v1", name: "verifier", blind: true, joined: 0 };
+  assert.equal(reaches(note, worker), false);
+  assert.equal(reaches(note, blind), false);
+  assert.equal(mentions(note, "coordinator"), false);
+  // On read without mentionsOnly, non-blind members and the coordinator see it; blind workers and mentionsOnly views do not.
+  assert.deepEqual(selectMessages([note], 0, undefined, boardView(worker, false)).map((row) => row.seq), [1]);
+  assert.deepEqual(selectMessages([note], 0, undefined, boardView(worker, true)).map((row) => row.seq), []);
+  assert.deepEqual(selectMessages([note], 0, undefined, boardView(blind, false)).map((row) => row.seq), []);
+  assert.deepEqual(selectMessages([note], 0, undefined, {}).map((row) => row.seq), [1]);
+  assert.deepEqual(selectMessages([note], 0, undefined, { mentionsOf: "coordinator" }).map((row) => row.seq), []);
+});
+
+test("bug report: a post to @verifier ending in 'naming @copy-i18n' does not reach copy-i18n or stall-ping it", () => {
+  const text = "@verifier verify branch fix/778 (and if anything fails, post a fix request naming @copy-i18n)";
+  const post: BoardMessage = { seq: 5, id: "5", workerId: "coordinator", text, mentions: mentionsIn(text), timestamp: "t" };
+  assert.deepEqual(post.mentions, ["verifier"]);
+  const copy = { id: "c1", name: "copy-i18n", status: "waiting" as const, joined: 0, lastPostSeq: 4 };
+  const verifier = { id: "v1", name: "verifier", status: "waiting" as const, joined: 0, lastPostSeq: 6 };
+  assert.equal(reaches(post, copy), false);
+  assert.equal(reaches(post, verifier), true);
+  assert.deepEqual(selectMessages([post], 0, undefined, boardView(copy, true)), []);
+  const reply: BoardMessage = { seq: 6, id: "6", workerId: "verifier", text: "@coordinator PASS", mentions: mentionsIn("@coordinator PASS"), timestamp: "t" };
+  const verdict = evaluateStall({ workers: [copy, verifier], messages: [post, reply], sequence: 6, coordinatorLastReadSeq: 6, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set() }) as Stall;
+  assert.doesNotMatch(verdict.sig, /^mention:copy-i18n/);
 });
 
 test("coordinator and all cannot name a worker, in any case", () => {
@@ -100,7 +139,7 @@ test("a fork's digest keeps the newest messages within the budget", () => {
   assert.equal(coordinatorDigest(entries, 16), "assistant: newes...");
 });
 
-const board = (...rows: [number, string, string][]) => rows.map(([seq, workerId, text]) => ({ seq, id: String(seq), workerId, text, mentions: [...text.matchAll(/@(\w+)/g)].map((match) => match[1].toLowerCase()), timestamp: "t" }));
+const board = (...rows: [number, string, string][]) => rows.map(([seq, workerId, text]) => ({ seq, id: String(seq), workerId, text, mentions: mentionsIn(text), timestamp: "t" }));
 const stall = (over: object) => evaluateStall({ workers: [{ name: "builder", status: "waiting", joined: 0 }, { name: "verifier", status: "waiting", joined: 0 }], messages: [], sequence: 0, coordinatorLastReadSeq: 0, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), ...over });
 
 test("a stall names unread posts, then an unanswered mention judged by the member's last post, then plain idleness", () => {
@@ -131,6 +170,34 @@ test("a stall names unread posts, then an unanswered mention judged by the membe
   assert.equal(stall({ workers: [{ name: "builder", status: "stopped" }] }), "dormant");
   // A [done] from before a worker joined does not silence the watch of that worker.
   assert.notEqual(stall({ workers: [{ name: "late", status: "waiting", joined: 1 }], messages: board([1, "coordinator", "[done] first goal"]), sequence: 1, coordinatorLastReadSeq: 1 }), "dormant");
+});
+
+test("evaluateStall and stallRules stop nagging once stopped, overview done, verified for current head, or monitor-only unread", () => {
+  const ping = board([1, "coordinator", "@verifier please check"]);
+  const baseWorkers = [{ name: "builder", status: "waiting" as const, joined: 0 }, { name: "verifier", status: "waiting" as const, joined: 0 }];
+  // Stopped worker is never reported as having an unanswered ping.
+  const stoppedVerifier = [{ name: "builder", status: "waiting" as const, joined: 0 }, { name: "verifier", status: "stopped" as const, joined: 0 }];
+  assert.equal((stall({ workers: stoppedVerifier, messages: ping, sequence: 1, coordinatorLastReadSeq: 1 }) as Stall).sig, "idle:1");
+  assert.equal(stallRules({ workers: stoppedVerifier, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set() }).get("verifier"), undefined);
+  // Overview groups all done (done === total, total > 0) suppresses unanswered pings and goes dormant once unread posts are read.
+  const doneOverview = { goal: "Ship", groups: [{ id: "g1", title: "Core", done: 2, total: 2 }, { id: "g2", title: "Tests", done: 1, total: 1 }] };
+  assert.equal(stall({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, overview: doneOverview }), "dormant");
+  assert.equal(stallRules({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), overview: doneOverview }).get("verifier"), undefined);
+  // Incomplete overview still reports the unanswered ping.
+  const partialOverview = { goal: "Ship", groups: [{ id: "g1", title: "Core", done: 1, total: 2 }] };
+  assert.equal((stall({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, overview: partialOverview }) as Stall).sig, "mention:verifier:1");
+  // Latest verification is "verified" for the current integration head -> dormant, no unanswered ping.
+  const integration = { branch: "swarm/integration", baseSha: "1111111", headSha: "2222222", updatedAt: "t" };
+  const verifiedPass = [{ id: "v1", sha: "2222222", verifier: "verifier", verdict: "pass" as const, summary: "npm test passed", at: "t" }];
+  assert.equal(stall({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, integration, verifications: verifiedPass }), "dormant");
+  assert.equal(stallRules({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), integration, verifications: verifiedPass }).get("verifier"), undefined);
+  // Stale verification (head moved past verified SHA) still reports the unanswered ping.
+  const movedHead = { ...integration, headSha: "3333333" };
+  assert.equal((stall({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, integration: movedHead, verifications: verifiedPass }) as Stall).sig, "mention:verifier:1");
+  // Monitor posts alone do not trigger an unread stall for the coordinator.
+  const monitorOnly = board([1, "builder", "done"], [2, "monitor", "@verifier [stall] #1 names you"], [3, "monitor", "@coordinator [stall] idle"]);
+  assert.equal((stall({ workers: baseWorkers, messages: monitorOnly, sequence: 1, coordinatorLastReadSeq: 1 }) as Stall).sig, "idle:1");
+  assert.equal(stallRules({ workers: baseWorkers, messages: monitorOnly, sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set() }).get("coordinator"), undefined);
 });
 
 test("a post body cannot forge a board header: every body line is indented", () => {
@@ -597,4 +664,22 @@ test("P1.3 parked workers display as waiting across displayStatus, statusBar, wi
     "  ui · waiting (parked: waiting on api schema)",
     "  api · working",
   ]);
+});
+
+test("work counts as done only for a verified current head or a nonempty finished overview, and done is checked before any alert", () => {
+  const ping = board([1, "coordinator", "@verifier please check"]);
+  const verifiedPass = [{ id: "v1", sha: "2222222", verifier: "verifier", verdict: "pass" as const, summary: "ok", at: "t" }];
+  // A pass with no integration head says nothing about current work: the ping stays.
+  assert.equal((stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, verifications: verifiedPass }) as Stall).sig, "mention:verifier:1");
+  assert.equal(stallRules({ workers: [{ name: "verifier", status: "waiting", joined: 0 }], messages: ping, sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), verifications: verifiedPass }).get("verifier")?.[0], "unanswered: #1");
+  // A valid 0/0 overview is not done.
+  assert.equal((stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, overview: { goal: "g", groups: [{ id: "a", title: "A", done: 0, total: 0 }] } }) as Stall).sig, "mention:verifier:1");
+  // A finished overview wins over unread worker posts and loops.
+  const done = { goal: "g", groups: [{ id: "a", title: "A", done: 1, total: 1 }] };
+  const unread = board([1, "builder", "finished"], [2, "coordinator", "@verifier please check"]);
+  assert.equal(stall({ messages: unread, sequence: 2, overview: done }), "dormant");
+  const looping = [{ name: "builder", status: "working" as const, joined: 0, loop: { tool: "bash", count: 3, from: 1 } }];
+  assert.notEqual(stall({ workers: looping, messages: ping, sequence: 1, coordinatorLastReadSeq: 1 }), "dormant");
+  assert.equal(stall({ workers: looping, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, overview: done }), "dormant");
+  assert.equal(stallRules({ workers: looping, messages: unread, sequence: 2, coordinatorLastReadSeq: 0, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), overview: done }).size, 0);
 });

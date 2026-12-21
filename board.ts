@@ -8,8 +8,8 @@ import { fallbackModel, isTransientModelError, readLevels, reportModelFallback, 
 import { codemodeSection as codemodeSectionFor } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { syncRuntimeModels, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { boardBatch, boardLine, boardRow, boardView, reaches, describeFailure, displayStatus, evaluateStall, hasEvidenceSource, inferPostKind, loopOf, modelFamily, providerOfSpec, toolOutcomes, verificationBadge, verificationStatus, mentions, mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, type BoardMessage, type Loop, type PostMeta, type PostSource, type Stall, type VerificationRecord } from "./swarm-utils.ts";
-import { BoardPosted, MAX_MESSAGES, type RuntimeRef, SHA_RE, Swarm, type SwarmState, type WaitCheckpoint, type Waiter, Waiters, type WorkerRecord, snapshot, stateSchema, waitMs } from "./swarm-state.ts";
-import { refreshIntegration } from "./swarm-git.ts";
+import { BoardPosted, MAX_MESSAGES, MAX_POST_LENGTH, type RuntimeRef, SHA_RE, Swarm, type SwarmState, type WaitCheckpoint, type Waiter, Waiters, type WorkerRecord, snapshot, stateSchema, waitMs } from "./swarm-state.ts";
+import { integrationHead, refreshIntegration } from "./swarm-git.ts";
 
 /** The peer board: posts and their delivery to workers and the coordinator, waits, the stall monitor, worker settling. */
 /**
@@ -130,13 +130,16 @@ export function withParkedReason(workers: readonly WorkerRecord[], parkedMap: Re
 }
 /** What the stall rules weigh: the board, who is parked in a board wait, and each working worker's loop. */
 export async function stallInput(ref: RuntimeRef, runtime: DurableRuntime) {
-  const state = await snapshot(runtime), parked = await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT), loops = await loopsOf(runtime, state.workers);
+  const state = await refreshIntegration(runtime, ref.cwd), parked = await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT), loops = await loopsOf(runtime, state.workers);
   const sequence = Math.max(0, ...state.messages.filter((message) => message.workerId !== "monitor").map((message) => message.seq));
   ref.lastCheck = new Date().toISOString();
+  // Dormancy may rest only on a head git confirms now: a missing branch ref or an unreadable repository leaves the stored integration alone but unconfirmed.
+  const confirmed = await integrationHead(state.integration, ref.cwd);
+  const integration = confirmed && confirmed === state.integration?.headSha ? state.integration : undefined;
   const parkedMap = parkedReasonsMap(parked?.waiters);
   const waiting = new Set((parked?.waiters ?? []).filter((waiter) => !waiter.returned && waiter.name).map((waiter) => waiter.name!.toLowerCase()));
   const workers = state.workers.map((worker) => loops.has(worker.id) ? { ...worker, loop: loops.get(worker.id) } : worker);
-  return { state, parkedMap, input: { workers, messages: state.messages, sequence, coordinatorLastReadSeq: state.coordinatorLastReadSeq, coordinatorSeen: [...state.coordinatorSeen, ...ref.seen ?? []], coordinatorBusy: ref.busy === true, waiting } };
+  return { state, parkedMap, input: { workers, messages: state.messages, sequence, coordinatorLastReadSeq: state.coordinatorLastReadSeq, coordinatorSeen: [...state.coordinatorSeen, ...ref.seen ?? []], coordinatorBusy: ref.busy === true, waiting, overview: state.overview, integration, verifications: state.verifications } };
 }
 /** Starts the monitor's timer if it is not running; a new post or worker calls it, so a dormant monitor wakes. */
 export function ensureMonitor(ref: RuntimeRef) {
@@ -201,7 +204,7 @@ export async function nextBoardRows(ref: RuntimeRef, runtime: DurableRuntime, cu
  */
 export async function appendMessage(runtime: DurableRuntime, workerId: string, text: string, requestId?: string, meta?: PostMeta) {
   if (!text.trim()) throw new Error("post requires non-empty text");
-  if (text.length > 8000) throw new Error("Swarm message exceeds 8000 characters");
+  if (text.length > MAX_POST_LENGTH) throw new Error(`Swarm message exceeds ${MAX_POST_LENGTH} characters (got ${text.length}); split a long report across several posts (e.g. part 1/2, part 2/2) or summarize and cite file:line`);
   if (meta?.sha !== undefined && !SHA_RE.test(meta.sha)) throw new Error(`Invalid commit SHA: ${JSON.stringify(meta.sha)}`);
   const cleanSources = meta?.sources?.map((source): PostSource => ({
     ...(source.file !== undefined ? { file: source.file } : {}),
@@ -465,7 +468,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
 /** Prompt section: the codemode hint, rendered only while the worker's request offers that tool. */
 export const codemodeSection = codemodeSectionFor("swarm_codemode");
 export function createSwarmExtension(ref: RuntimeRef) {
-  const board = defineTool({ name: "swarm", description: "Post, read, or wait for messages on the durable peer board. Posts route by @name, @group (the base name of a batch <base>-1..k) and @all on one shared board, and wake the workers they name with a durable follow-up.", parameters: stateSchema, structuredOutputSchema: Type.Object({ result: Type.String() }), async execute(args, api, context) {
+  const board = defineTool({ name: "swarm", description: "Post, read, or wait for messages on the durable peer board. Address recipients (@name, @group for <base>-1..k, or @all) at the start of the post; @names later in the text are references, not recipients. A post with no leading recipient wakes nobody (non-blind members still see it on read). Addressed workers wake with a durable follow-up.", parameters: stateSchema, structuredOutputSchema: Type.Object({ result: Type.String() }), async execute(args, api, context) {
     const result = await durableTool(ref, api, args, context);
     if ("kind" in result) return result;
     return { output: [{ type: "text", text: result.output }], structuredOutput: { result: result.output } };

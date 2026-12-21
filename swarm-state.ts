@@ -16,7 +16,7 @@ import { type TriageView } from "./triage-pane.ts";
  * `blind`: a verifier reached only by posts naming it itself (see `reaches`), never forked from or into.
  * `attemptedModels`: the models its runs failed on with a transient error since its last answer, each left for the next of its levels.
  */
-export type WorkerRecord = { id: string; name: string; blind?: true; model: string; thinking: string; brief: string; conversationId: number; submissionId: number; status: "working" | "waiting" | "stopped" | "failed"; joined?: number; lastReadSeq?: number; lastPostSeq?: number; lastError?: string; startedAt?: string; cwd?: string; branch?: string; verifiedSha?: string; attemptedModels?: string[] };
+export type WorkerRecord = { id: string; name: string; blind?: true; model: string; thinking: string; brief: string; conversationId: number; submissionId: number; status: "working" | "waiting" | "stopped" | "failed"; joined?: number; lastReadSeq?: number; lastPostSeq?: number; lastError?: string; startedAt?: string; cwd?: string; repo?: string; branch?: string; verifiedSha?: string; attemptedModels?: string[] };
 /**
  * `delivered`: every worker post up to it was handed to the coordinator, by a follow-up turn or a read or wait before one;
  * with `coordinatorWake` `mentions`, a post that names neither it nor @all is passed over, left to a read or the stall
@@ -37,7 +37,9 @@ export const BoardPosted = defineSignal({ name: "swarm.board-posted", version: 1
 export type WaitCheckpoint = { cursor: number };
 export const MAX_WORKERS = 16;
 export const MAX_MESSAGES = 10_000;
-/** A brief is posted as `@<name> <brief>`, which appendMessage caps at 8000: 8000 less the 48-character name, the @ and the space. */
+/** Maximum length of a single board post. Long reports should be split across multiple posts. */
+export const MAX_POST_LENGTH = 8_000;
+/** A brief is posted as `@<name> <brief>`, which appendMessage caps at MAX_POST_LENGTH: 8000 less the 48-character name, the @ and the space. */
 export const MAX_BRIEF = 7_950;
 /** Models ask for longer waits than this; one is shortened rather than refused, which costs a turn to retry. */
 const MAX_WAIT_MS = 120_000;
@@ -50,7 +52,7 @@ export const postSourceSchema = Type.Object({ file: Type.Optional(Type.String({ 
 export const shaSchema = Type.String({ minLength: 7, maxLength: 40, pattern: "^[0-9a-fA-F]{7,40}$" });
 export const verdictSchema = stringEnum(["pass", "fail"]);
 export const mentionsOnly = Type.Optional(Type.Boolean({ description: "read, wait, park: only posts that name you or @all (default true for park)" }));
-export const stateSchema = Type.Object({ mentionsOnly, action: stringEnum(["post", "read", "wait", "park", "status", "verify"]), text: Type.Optional(Type.String({ maxLength: 8000 })), summary: Type.Optional(Type.String({ maxLength: 8000, description: "verify: concise verification summary (alias for text)" })), since: Type.Optional(Type.Integer({ minimum: 0, description: "read: only posts after this number; without it, the posts you have not read, and 0 is the whole board. wait/park: start after this number" })), timeoutMs: Type.Optional(Type.Integer({ minimum: 100, description: "wait: at most 120000; a longer wait ends then" })), reason: Type.Optional(Type.String({ maxLength: 200, description: "park, wait: short reason why the worker is waiting" })), kind: Type.Optional(postKindSchema), kinds: Type.Optional(Type.Array(postKindSchema, { minItems: 1, maxItems: POST_KINDS.length, description: "read: only posts of these kinds" })), sources: Type.Optional(Type.Array(postSourceSchema, { maxItems: 32, description: "post, verify: structured evidence citations" })), sha: Type.Optional(shaSchema), verdict: Type.Optional(verdictSchema), checks: Type.Optional(Type.Array(Type.String({ maxLength: 200 }), { maxItems: 32, description: "verify: checks run" })) });
+export const stateSchema = Type.Object({ mentionsOnly, action: stringEnum(["post", "read", "wait", "park", "status", "verify"]), text: Type.Optional(Type.String({ description: "post: board message text, at most 8000 characters; split longer reports across several posts" })), summary: Type.Optional(Type.String({ description: "verify: concise verification summary (alias for text; at most 8000 characters, split longer reports across several posts)" })), since: Type.Optional(Type.Integer({ minimum: 0, description: "read: only posts after this number; without it, the posts you have not read, and 0 is the whole board. wait/park: start after this number" })), timeoutMs: Type.Optional(Type.Integer({ minimum: 100, description: "wait: at most 120000; a longer wait ends then" })), reason: Type.Optional(Type.String({ maxLength: 200, description: "park, wait: short reason why the worker is waiting" })), kind: Type.Optional(postKindSchema), kinds: Type.Optional(Type.Array(postKindSchema, { minItems: 1, maxItems: POST_KINDS.length, description: "read: only posts of these kinds" })), sources: Type.Optional(Type.Array(postSourceSchema, { maxItems: 32, description: "post, verify: structured evidence citations" })), sha: Type.Optional(shaSchema), verdict: Type.Optional(verdictSchema), checks: Type.Optional(Type.Array(Type.String({ maxLength: 200 }), { maxItems: 32, description: "verify: checks run" })) });
 /**
  * `openStall`: the stall the last check found, and since when it names that member; `lastCheck`: when the stall rules last ran; `redrawStatus`: redraws the status bar and widget.
  * `usage`: each worker's spend and context by id, as the widget last loaded it; `waits`: the coordinator's open board waits; `seen`: posts a read, wait or follow-up showed the coordinator in this
