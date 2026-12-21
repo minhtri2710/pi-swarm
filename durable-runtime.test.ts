@@ -2914,3 +2914,50 @@ test("two repositories verify independently, even at the same commit; a re-integ
   }
 });
 
+test("finish refuses with every unmet condition and, once all hold, posts [done], records finished and rests the monitor", async () => {
+  const { mkdtemp, realpath, rm, writeFile } = await import("node:fs/promises");
+  const { execFileSync } = await import("node:child_process");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { integrateBranch } = await import("./workers.ts");
+  const { finishSwarm, stallInput, verifyCommit } = await import("./board.ts");
+  const { Swarm } = await import("./swarm-state.ts");
+  const { evaluateStall } = await import("./swarm-utils.ts");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-swarm-finish-")));
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...args], { cwd: root, encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main"); await writeFile(join(root, "f.txt"), "x\n"); git("add", "."); git("commit", "-q", "-m", "init"); git("branch", "swarm/integration");
+  const ctx = context(`memory-${crypto.randomUUID()}`);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  const ref: any = { cwd: root, monitor: setInterval(() => {}, 1_000_000) };
+  const edit = (fn: (doc: any) => void) => runtime.harness.commit(async (tx) => { fn(await tx.doc(Swarm)); }, BACKGROUND_CONTEXT);
+  const worker = { id: "w1", name: "coder", model: "m", thinking: "off", brief: "b", conversationId: 999, submissionId: 0, status: "working", joined: 0 };
+  try {
+    // Nothing tracked yet, and a worker is still working.
+    assert.deepEqual(await finishSwarm(ref, runtime), { finished: false, reasons: ["nothing to prove it: no required task and no integration"] });
+    await edit((doc) => { doc.workers = [worker]; doc.overview = { goal: "g", groups: [{ id: "g1", title: "G" }] }; doc.tasks = [{ id: "t1", title: "T", group: "g1", owner: "coder", status: "review", required: true }]; });
+    const { integration } = await integrateBranch(runtime, root, undefined, []);
+    const refused = await finishSwarm(ref, runtime);
+    assert.equal(refused.finished, false);
+    assert.deepEqual((refused as { reasons: string[] }).reasons, ["still working: coder", "1 required task open: t1 (review, coder)", `${root.split("/").at(-1)} swarm/integration is unverified at @${git("rev-parse", "HEAD").slice(0, 7)}`]);
+    assert.equal((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.finished, undefined, "a refusal records nothing");
+    // The worker finishes and the task is done, but the head has only a fail: still refused.
+    await edit((doc) => { doc.workers[0].status = "waiting"; doc.tasks[0].status = "done"; });
+    await verifyCommit(runtime, { verifier: "judge", home: root, args: { sha: git("rev-parse", "HEAD"), verdict: "fail", summary: "broken" } });
+    assert.match((await finishSwarm(ref, runtime) as { reasons: string[] }).reasons.join(), /is failed/);
+    // A pass whose checks the runtime ran; now it finishes.
+    await verifyCommit(runtime, { verifier: "judge", home: root, args: { sha: git("rev-parse", "HEAD"), verdict: "pass", summary: "checked", checks: ["test -f f.txt"] } });
+    const done = await finishSwarm(ref, runtime);
+    assert.equal(done.finished, true);
+    const state = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!;
+    assert.equal(state.finished!.seq, (done as { seq: number }).seq);
+    assert.match(state.messages.at(-1)!.text, /^\[done\] finish: .* swarm\/integration verified @[0-9a-f]{7}; 1 required tasks done\.$/);
+    assert.equal(ref.monitor, undefined, "the monitor timer is stopped");
+    assert.equal(evaluateStall((await stallInput(ref, runtime)).input), "dormant");
+    void integration;
+  } finally {
+    clearInterval(ref.monitor);
+    await closeDurableRuntime(ctx.sessionManager.getSessionId(), "pi-swarm").catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+

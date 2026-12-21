@@ -247,11 +247,19 @@ export function loopOf(results: readonly ToolOutcome[]): Loop | undefined {
 type StallInput = { workers: readonly { id?: string; name: string; blind?: boolean; status: WorkerSubmission["status"]; lastError?: string; joined?: number; lastPostSeq?: number; loop?: Loop }[]; messages: readonly BoardMessage[]; sequence: number; coordinatorLastReadSeq: number; coordinatorSeen: readonly number[]; coordinatorBusy: boolean; waiting: ReadonlySet<string>; tasks?: readonly SwarmTask[]; verification?: readonly VerificationSummary[] };
 /** `subject`: the member that is stuck; `escalate`: the coordinator's note for when the member a ping names was reminded once and still has not answered. */
 export type Stall = { target: string; subject: string; sig: string; text: string; escalate?: string };
-/** True when the swarm's tracked work is finished: it has a required task and none is open, or it has integrations and each one's live head is verified (an `unknown` head is not). */
-const isWorkDone = (input: Pick<StallInput, "tasks" | "verification">) => {
-  if (input.tasks?.some((task) => task.required) && !openRequiredTasks(input).length) return true;
-  return Boolean(input.verification?.length) && input.verification!.every((item) => item.state === "verified");
-};
+/**
+ * Why the swarm's tracked work is not finished, empty when it is; the one rule of the stall monitor and `finish`: no
+ * required task is open, every integration is `verified` at its live head (an `unknown` head is not), and there is
+ * a required task or an integration to prove it (optional tasks alone prove nothing).
+ */
+export function unfinishedWork(input: Pick<StallInput, "tasks" | "verification">): string[] {
+  const reasons: string[] = [], open = openRequiredTasks(input);
+  if (open.length) reasons.push(`${open.length} required task${open.length === 1 ? "" : "s"} open: ${open.map((task) => `${task.id} (${task.status}, ${task.owner})`).join(", ")}`);
+  for (const item of input.verification ?? []) if (item.state !== "verified") reasons.push(`${repoName(item.repo)} ${item.branch} is ${item.state === "unknown" ? "unknown: git cannot read its head" : `${item.state}${item.headSha ? ` at @${item.headSha.slice(0, 7)}` : ""}`}`);
+  if (!input.tasks?.some((task) => task.required) && !input.verification?.length) reasons.push("nothing to prove it: no required task and no integration");
+  return reasons;
+}
+const isWorkDone = (input: Pick<StallInput, "tasks" | "verification">) => !unfinishedWork(input).length;
 /** Worker posts the coordinator has neither read nor been shown; monitor notes never count as unread. */
 export const unreadByCoordinator = (input: Pick<StallInput, "messages" | "coordinatorLastReadSeq" | "coordinatorSeen">) => {
   const seen = new Set(input.coordinatorSeen);
@@ -286,8 +294,7 @@ const MAX_STALL_SEQS = 20;
  * Whether the swarm is stuck: a worker repeats the same failing tool call (`loop`, even while it works), or nobody works
  * (a worker in a board wait is idle), and either the coordinator has unread posts, a member was named and never answered,
  * or everyone is just quiet. `dormant`: nothing left to watch (no live worker, or the coordinator posted [done]). Once
- * all required tasks are done or every integration is `verified` at its live head,
- * unanswered pings are not reported. A member's answer is judged by its last post, not by its wait.
+ * the work is finished (`unfinishedWork` is empty), unanswered pings are not reported. A member's answer is judged by its last post, not by its wait.
  * shortcut: workers waiting on each other in a cycle are reported as the general idle case, not named.
  */
 export function evaluateStall(input: StallInput): Stall | "dormant" | undefined {

@@ -74,7 +74,7 @@ export async function resolveRepoDir(cwd: string, repo: string | undefined, purp
 export async function integrationHeads(integrations: readonly IntegrationState[] | undefined, signal?: AbortSignal): Promise<(string | undefined)[]> {
   return await Promise.all((integrations ?? []).map((item) => runGitWith(item.repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${item.branch}^{commit}`], { signal }).then((sha) => sha || undefined, () => undefined)));
 }
-/** Every integration's verification at its live head: the one reading of git that status, the pane, the widget and the monitor share. */
+/** Every integration's verification at its live head: the one reading of git that status, the pane, the widget, the monitor and finish share. */
 export async function verificationSummaries(state: Pick<SwarmState, "integrations" | "verifications">, signal?: AbortSignal): Promise<VerificationSummary[]> {
   const heads = await integrationHeads(state.integrations, signal);
   return (state.integrations ?? []).map((item, index) => verificationStatus(item, heads[index], state.verifications));

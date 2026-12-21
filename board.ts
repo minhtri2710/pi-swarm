@@ -8,7 +8,7 @@ import { processState } from "@minhtri2710/pi-durable-shared/process-state";
 import { fallbackModel, isTransientModelError, readLevels, reportModelFallback, TASK_LEVELS } from "@minhtri2710/pi-durable-shared/levels";
 import { codemodeSection as codemodeSectionFor } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { syncRuntimeModels, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
-import { taskLine, boardBatch, boardLine, boardRow, boardView, reaches, describeFailure, displayStatus, evaluateStall, hasEvidenceSource, inferPostKind, loopOf, modelFamily, providerOfSpec, repoName, toolOutcomes, verificationBadge, verificationStatus, mentions, mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, type BoardMessage, type Loop, type PostMeta, type PostSource, type Stall, type VerificationRecord } from "./swarm-utils.ts";
+import { taskLine, boardBatch, boardLine, boardRow, boardView, reaches, describeFailure, displayStatus, evaluateStall, hasEvidenceSource, inferPostKind, loopOf, modelFamily, providerOfSpec, repoName, toolOutcomes, unfinishedWork, verificationBadge, verificationStatus, type VerificationSummary, mentions, mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, type BoardMessage, type Loop, type PostMeta, type PostSource, type Stall, type VerificationRecord } from "./swarm-utils.ts";
 import { BoardPosted, MAX_MESSAGES, MAX_POST_LENGTH, type RuntimeRef, SHA_RE, Swarm, type SwarmState, type WaitCheckpoint, type Waiter, Waiters, type WorkerRecord, snapshot, stateSchema, waitMs } from "./swarm-state.ts";
 import { integrationHeads, isAncestor, mainRepoOf, resolveCommit, resolveRepoDir, runChecksAt, verificationSummaries } from "./swarm-git.ts";
 
@@ -141,6 +141,32 @@ export async function stallInput(ref: RuntimeRef, runtime: DurableRuntime) {
   const waiting = new Set((parked?.waiters ?? []).filter((waiter) => !waiter.returned && waiter.name).map((waiter) => waiter.name!.toLowerCase()));
   const workers = state.workers.map((worker) => loops.has(worker.id) ? { ...worker, loop: loops.get(worker.id) } : worker);
   return { state, parkedMap, input: { workers, messages: state.messages, sequence, coordinatorLastReadSeq: state.coordinatorLastReadSeq, coordinatorSeen: [...state.coordinatorSeen, ...ref.seen ?? []], coordinatorBusy: ref.busy === true, waiting, tasks: state.tasks, verification } };
+}
+/**
+ * The coordinator's `finish`: refused, with every unmet condition, unless no worker works (one parked in a board wait
+ * does not), and `unfinishedWork` finds nothing, with each integration's head read from git now. Accepted, it posts
+ * `[done]`, records `finished` and rests the stall monitor. Workers and tasks are checked again in the commit that
+ * records it, so a worker that started meanwhile refuses it; the git heads are the ones just read.
+ */
+export async function finishSwarm(ref: RuntimeRef, runtime: DurableRuntime, signal?: AbortSignal): Promise<{ finished: false; reasons: string[] } | { finished: true; seq: number; verification: VerificationSummary[] }> {
+  const state = await snapshot(runtime), verification = await verificationSummaries(state, signal);
+  const unmet = async (doc: Readonly<SwarmState>) => {
+    const parked = await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT);
+    const waiting = new Set((parked?.waiters ?? []).filter((waiter) => !waiter.returned && waiter.name).map((waiter) => waiter.name!.toLowerCase()));
+    const working = doc.workers.filter((worker) => worker.status === "working" && !waiting.has(worker.name.toLowerCase())).map((worker) => worker.name);
+    return [...working.length ? [`still working: ${working.join(", ")}`] : [], ...unfinishedWork({ tasks: doc.tasks, verification })];
+  };
+  const reasons = await unmet(state);
+  if (reasons.length) return { finished: false, reasons };
+  const text = `[done] finish: ${verification.length ? verification.map((item) => `${repoName(item.repo)} ${item.branch} verified @${item.headSha!.slice(0, 7)}`).join(", ") : "no integration"}; ${state.tasks?.filter((task) => task.required).length ?? 0} required tasks done.`;
+  const recheck = await runtime.harness.commit(async (tx) => unmet(await tx.doc(Swarm)), BACKGROUND_CONTEXT);
+  if (recheck.length) return { finished: false, reasons: recheck };
+  const { message } = await appendMessage(runtime, "coordinator", text);
+  await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).finished = { at: new Date().toISOString(), seq: message.seq }; }, BACKGROUND_CONTEXT);
+  if (ref.monitor) clearInterval(ref.monitor);
+  ref.monitor = undefined;
+  noteStall(ref, "dormant");
+  return { finished: true, seq: message.seq, verification };
 }
 /** Starts the monitor's timer if it is not running; a new post or worker calls it, so a dormant monitor wakes. */
 export function ensureMonitor(ref: RuntimeRef) {

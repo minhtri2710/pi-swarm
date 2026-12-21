@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { POST_KINDS, inferPostKind, hasEvidenceSource, pickIntegration, verificationStatus, verificationBadge, boardRow, isPaused, displayStatus, statusBar, loopOf, stallRules, toolOutcomes, waitEdges, waitersOn, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, modelFamily, overview, planCard, reaches, boardView, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, BRIEF_DISCIPLINE, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type SwarmTask, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, overviewOf, openRequiredTasks, applyTaskItems, taskPosts, widgetLines, formatTokens, formatCost, contextPercent, contextLevel, usageText } from "./swarm-utils.ts";
+import { POST_KINDS, inferPostKind, hasEvidenceSource, unfinishedWork, pickIntegration, verificationStatus, verificationBadge, boardRow, isPaused, displayStatus, statusBar, loopOf, stallRules, toolOutcomes, waitEdges, waitersOn, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, modelFamily, overview, planCard, reaches, boardView, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, BRIEF_DISCIPLINE, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type SwarmTask, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, overviewOf, openRequiredTasks, applyTaskItems, taskPosts, widgetLines, formatTokens, formatCost, contextPercent, contextLevel, usageText } from "./swarm-utils.ts";
 
 const rows = [
   { seq: 1, id: "a", workerId: "lead", text: "hello", mentions: ["worker"], timestamp: "now" },
@@ -739,5 +739,24 @@ test("pickIntegration defaults to the only integration and names the choices whe
   assert.equal(pickIntegration([a, b], "/w/b", "verify"), b);
   assert.throws(() => pickIntegration([a], "/w/c", "verify"), /\/w\/c has no integration branch; integrated: \/w\/a/);
   assert.throws(() => pickIntegration([], undefined, "verify"), /run action: "integrate" first/);
+});
+
+
+test("work is done only when no required task is open and every integration is verified at its live head, with at least one of them to prove it", () => {
+  const ping = board([1, "coordinator", "@verifier please check"]);
+  const repo = (state: "verified" | "stale" | "unknown", name = "/w/app") => ({ repo: name, branch: "swarm/integration", state, headSha: H2 });
+  const done = [task("t1", { status: "done" })], open = [task("t1", { status: "done" }), task("t2", { status: "review", owner: "coder" })];
+  // A verified integration no longer outweighs an open required task, nor done tasks an unverified integration.
+  assert.deepEqual(unfinishedWork({ tasks: open, verification: [repo("verified")] }), ["1 required task open: t2 (review, coder)"]);
+  assert.equal((stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, tasks: open, verification: [repo("verified")] }) as Stall).sig, "mention:verifier:1");
+  assert.deepEqual(unfinishedWork({ tasks: done, verification: [repo("verified"), repo("unknown", "/w/api")] }), ["api swarm/integration is unknown: git cannot read its head"]);
+  assert.equal((stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, tasks: done, verification: [repo("stale")] }) as Stall).sig, "mention:verifier:1");
+  // Either alone proves it when the other is absent; both holding proves it.
+  for (const input of [{ tasks: done }, { verification: [repo("verified")] }, { tasks: done, verification: [repo("verified")] }]) {
+    assert.deepEqual(unfinishedWork(input), []);
+    assert.equal(stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, ...input }), "dormant");
+  }
+  // Nothing to prove it: no task, only optional ones, or no integration.
+  for (const input of [{}, { tasks: [task("t1", { required: false, status: "done" })] }, { tasks: [], verification: [] }]) assert.deepEqual(unfinishedWork(input), ["nothing to prove it: no required task and no integration"]);
 });
 
