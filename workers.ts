@@ -12,8 +12,8 @@ import { createWorktree } from "@minhtri2710/pi-durable-shared/worktree";
 import { projectRulesBlock, workerAgentOptions } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { MODEL_THINKING_LEVELS } from "@earendil-works/pi-ai/providers/model-schema";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
-import { checkWorkerName, coordinatorDigest, groupOf, workerInstructions, type IntegrationState } from "./swarm-utils.ts";
-import { branchExists, checkBranchName, createDetachedWorktree, findWorktreeForBranch, refreshIntegration, resolveRepoDir, runGit, runGitWith } from "./swarm-git.ts";
+import { checkWorkerName, coordinatorDigest, groupOf, pickIntegration, workerInstructions, type IntegrationState } from "./swarm-utils.ts";
+import { branchExists, checkBranchName, createDetachedWorktree, findWorktreeForBranch, integrationHeads, resolveRepoDir, runGit, runGitWith } from "./swarm-git.ts";
 import { MAX_WORKERS, SHA_RE, Swarm, type Waiter, Waiters, type WorkerRecord, snapshot } from "./swarm-state.ts";
 import { admitBrief, appendMessage, applyWaiters, ensureMonitor, refFor, refs, settleWorker } from "./board.ts";
 
@@ -24,22 +24,21 @@ export async function integrateBranch(runtime: DurableRuntime, cwd: string, bran
   checkBranchName(branch);
   const gitAt = (dir: string, ...args: string[]) => runGitWith(dir, args, { signal });
   const { repoTop } = await resolveRepoDir(cwd, repo, "integrate", signal);
-  // Only an explicit repo is stored: replaying it later must pass the same check, and an implicit root is just what cwd resolves to.
-  const storedRepo = repo?.trim() ? { repo: repoTop } : {};
   await gitAt(repoTop, "rev-parse", "--verify", "-q", "HEAD").catch(() => { throw new Error("integrate needs a git repository with at least one commit"); });
-  const prevState = (await snapshot(runtime)).integration;
-  // The base belongs to one branch of one repository; another repository starts its own.
-  const prevTop = prevState ? prevState.repo ?? await resolveRepoDir(cwd, undefined, "integrate", signal).then((found) => found.repoTop, () => undefined) : undefined;
-  const prev = prevState?.branch === branch && prevTop === repoTop ? prevState : undefined;
+  // The base belongs to one branch of one repository; another branch or repository starts its own.
+  const known = (await snapshot(runtime)).integrations?.find((item) => item.repo === repoTop);
+  const prev = known?.branch === branch ? known : undefined;
+  /** Keeps `integration` as its repository's one integration, replacing any earlier one of that repository. */
+  const record = (integration: IntegrationState) => runtime.harness.commit(async (tx) => { const doc = await tx.doc(Swarm); doc.integrations = [...(doc.integrations ?? []).filter((item) => item.repo !== repoTop).map((item) => ({ ...item })), integration]; }, BACKGROUND_CONTEXT);
   const list = (branches ?? []).map((item) => item.trim()).filter(Boolean);
   const exists = await branchExists(repoTop, branch, signal);
   if (!list.length) {
     const headSha = exists ? await gitAt(repoTop, "rev-parse", "--verify", `refs/heads/${branch}^{commit}`) : await gitAt(repoTop, "rev-parse", "HEAD");
     const baseSha = prev?.baseSha ?? headSha;
-    const integration: IntegrationState = { branch, baseSha, headSha, updatedAt: new Date().toISOString(), ...storedRepo };
-    await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).integration = integration; }, BACKGROUND_CONTEXT);
-    const posted = await appendMessage(runtime, "coordinator", `Integration branch ${branch} at ${headSha}`, undefined, { kind: "contract", sha: headSha });
-    return { integration, message: posted.message };
+    const integration: IntegrationState = { repo: repoTop, branch, baseSha, updatedAt: new Date().toISOString() };
+    await record(integration);
+    const posted = await appendMessage(runtime, "coordinator", `Integration branch ${branch} of ${repoTop} at ${headSha}`, undefined, { kind: "contract", sha: headSha });
+    return { integration, headSha, message: posted.message };
   }
   for (const src of list) {
     checkBranchName(src);
@@ -81,10 +80,10 @@ export async function integrateBranch(runtime: DurableRuntime, cwd: string, bran
     }
   }
   const headSha = await gitAt(wtPath, "rev-parse", "HEAD");
-  const integration: IntegrationState = { branch, baseSha, headSha, updatedAt: new Date().toISOString(), ...storedRepo };
-  await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).integration = integration; }, BACKGROUND_CONTEXT);
-  const posted = await appendMessage(runtime, "coordinator", `Integration branch ${branch} at ${headSha} (merged: ${list.join(", ")})`, undefined, { kind: "contract", sha: headSha });
-  return { integration, worktree: wtPath, message: posted.message };
+  const integration: IntegrationState = { repo: repoTop, branch, baseSha, updatedAt: new Date().toISOString() };
+  await record(integration);
+  const posted = await appendMessage(runtime, "coordinator", `Integration branch ${branch} of ${repoTop} at ${headSha} (merged: ${list.join(", ")})`, undefined, { kind: "contract", sha: headSha });
+  return { integration, headSha, worktree: wtPath, message: posted.message };
 }
 /** Throws when `name` would make an @group ambiguous: it is the group base of an active worker, or its own group base is an active worker's name. */
 function checkGroupClash(name: string, active: readonly string[]) {
@@ -110,26 +109,25 @@ export function workerModel(ctx: ExtensionContext, params: Pick<AddParams, "mode
   const modelSpec = params.model ?? level?.spec ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "");
   return { modelSpec, model: resolveModel(ctx.modelRegistry, modelSpec), thinking: params.thinking ?? level?.thinking ?? ctx.thinkingLevel ?? "medium", fromLevel: level !== undefined };
 }
-async function addWorker(runtime: DurableRuntime, ctx: ExtensionContext, compaction: CompactionSettings | undefined, codemode: WorkerCodemode, params: AddParams, name: string, brief: string, state: readonly WorkerRecord[], integration?: IntegrationState, signal?: AbortSignal) {
+async function addWorker(runtime: DurableRuntime, ctx: ExtensionContext, compaction: CompactionSettings | undefined, codemode: WorkerCodemode, params: AddParams, name: string, brief: string, state: readonly WorkerRecord[], signal?: AbortSignal) {
   const { modelSpec, model, thinking } = workerModel(ctx, params);
   const id = randomUUID().slice(0, 8), record: WorkerRecord = { id, name, ...(params.blind ? { blind: true as const } : {}), model: modelSpec, thinking, brief, conversationId: 0, submissionId: 0, status: "working", startedAt: new Date().toISOString() };
   const parent = params.fork && params.fork.toLowerCase() !== "coordinator" ? state.find((item) => item.name.toLowerCase() === params.fork!.toLowerCase() && item.status !== "stopped") : undefined;
   if (params.fork && params.fork.toLowerCase() !== "coordinator" && !parent) throw new Error(`fork names no active worker: ${params.fork}`);
-  const targetSha = params.verifySha ?? (params.verifyIntegration ? integration?.headSha : undefined);
-  const verifyRepo = params.repo ?? (params.verifyIntegration ? integration?.repo : undefined);
+  // A verifyIntegration item comes here as the integration head's verifySha (see `verifyTargets`).
+  const targetSha = params.verifySha, verifyRepo = params.repo;
   const resolvedRepo = (params.worktree || params.repo) && !targetSha
     ? await resolveRepoDir(ctx.cwd, params.repo, params.worktree ? "worktree" : "repo", signal)
     : undefined;
   const detached = targetSha ? await createDetachedWorktree(ctx.cwd, `verify-${name}-${id}`, targetSha, signal, verifyRepo) : undefined;
   const tree = detached ?? (params.worktree ? await createWorktree(resolvedRepo!.targetDir, "swarm", `${name}-${id}`) : undefined);
-  if (tree) {
-    record.cwd = tree.cwd;
-    if (tree.branch) record.branch = tree.branch;
-    const repoRoot = params.repo?.trim() ? resolvedRepo?.repoTop ?? detached?.repoTop : undefined;
-    if (repoRoot) record.repo = repoRoot;
-  }
+  if (tree?.branch) record.branch = tree.branch;
+  const repoRoot = params.repo?.trim() ? resolvedRepo?.repoTop ?? detached?.repoTop : undefined;
+  if (repoRoot) record.repo = repoRoot;
   if (detached) record.verifiedSha = detached.sha;
   const cwd = tree?.cwd ?? resolvedRepo?.targetDir ?? ctx.cwd;
+  // Where its tools run, worktree or not: verify takes the repository from it.
+  if (tree || params.repo?.trim()) record.cwd = cwd;
   const baseInstructions = workerInstructions(name, undefined, detached ? undefined : tree?.branch, params.fork?.toLowerCase() === "coordinator" ? coordinatorContext(ctx) : undefined, projectRulesBlock(cwd, getAgentDir()), params.blind);
   const instructions = detached ? `${baseInstructions}\nYour working directory is a clean detached git worktree at commit ${detached.sha}.` : baseInstructions;
   // Everything after the worktree exists undoes it on failure, so a refused add leaves no checkout behind.
@@ -139,7 +137,7 @@ async function addWorker(runtime: DurableRuntime, ctx: ExtensionContext, compact
       const doc = await tx.doc(Swarm);
       if (doc.workers.some((item: WorkerRecord) => item.name.toLowerCase() === name.toLowerCase() && item.status !== "stopped")) throw new Error(`Worker ${name} already exists`);
       checkGroupClash(name, doc.workers.filter((item: WorkerRecord) => item.status !== "stopped").map((item: WorkerRecord) => item.name));
-      const uncleaned = doc.workers.find((item: WorkerRecord) => item.name.toLowerCase() === name.toLowerCase() && item.status === "stopped" && (item.cwd || item.branch));
+      const uncleaned = doc.workers.find((item: WorkerRecord) => item.name.toLowerCase() === name.toLowerCase() && item.status === "stopped" && ownsCheckout(item));
       if (uncleaned) throw new Error(`Stopped worker ${uncleaned.name} still has uncleaned worktree or branch (${uncleaned.branch ?? uncleaned.cwd}); run stop with cleanup first`);
       if (doc.workers.filter((item: WorkerRecord) => item.status !== "stopped").length >= MAX_WORKERS) throw new Error(`At most ${MAX_WORKERS} workers are allowed`);
       record.conversationId = conversationId;
@@ -159,7 +157,7 @@ async function addWorker(runtime: DurableRuntime, ctx: ExtensionContext, compact
 /** One worker of a batch: its name, brief and own add options (tools still as names). */
 export type BatchItem = { name: string; brief: string; params: Omit<AddParams, "tools"> & { tools?: string[] } };
 /** Throws unless every item can start next to `workers`: names free and unambiguous, no uncleaned namesake, room left. */
-export function checkBatch(workers: readonly WorkerRecord[], items: readonly BatchItem[], integration?: IntegrationState) {
+export function checkBatch(workers: readonly WorkerRecord[], items: readonly BatchItem[]) {
   const active = workers.filter((other) => other.status !== "stopped");
   const names = new Set<string>();
   for (const item of items) {
@@ -168,13 +166,12 @@ export function checkBatch(workers: readonly WorkerRecord[], items: readonly Bat
     if (active.some((other) => other.name.toLowerCase() === item.name.toLowerCase())) throw new Error(`Worker ${item.name} already exists`);
     checkGroupClash(item.name, [...active.map((other) => other.name), ...names]);
     names.add(item.name.toLowerCase());
-    const uncleaned = workers.find((other) => other.name.toLowerCase() === item.name.toLowerCase() && other.status === "stopped" && (other.cwd || other.branch));
+    const uncleaned = workers.find((other) => other.name.toLowerCase() === item.name.toLowerCase() && other.status === "stopped" && ownsCheckout(other));
     if (uncleaned) throw new Error(`Stopped worker ${uncleaned.name} still has uncleaned worktree or branch (${uncleaned.branch ?? uncleaned.cwd}); run stop with cleanup first`);
     const { fork, blind, worktree, verifySha, verifyIntegration } = item.params;
     if (verifySha && verifyIntegration) throw new Error(`Worker ${item.name}: give verifySha or verifyIntegration, not both`);
     if (worktree && (verifySha || verifyIntegration)) throw new Error(`Worker ${item.name}: cannot combine worktree with verifySha or verifyIntegration`);
     if (verifySha && !SHA_RE.test(verifySha)) throw new Error(`Worker ${item.name}: invalid verifySha ${JSON.stringify(verifySha)}`);
-    if (verifyIntegration && !integration?.headSha) throw new Error(`Worker ${item.name}: no integration branch recorded; run action: "integrate" first`);
     // A blind worker starts from its brief alone, and no copy of one carries what it saw.
     if (blind && fork) throw new Error(`Blind worker ${item.name} cannot be forked: it starts from its brief alone`);
     const parent = fork && active.find((other) => other.name.toLowerCase() === fork.toLowerCase());
@@ -183,17 +180,36 @@ export function checkBatch(workers: readonly WorkerRecord[], items: readonly Bat
   if (active.length + items.length > MAX_WORKERS) throw new Error(`At most ${MAX_WORKERS} workers are allowed`);
 }
 /**
+ * The items with each `verifyIntegration` turned into the `verifySha` of its integration's head as git reads it now,
+ * and a `repo` that resolves to that integration's repository: the item's own `repo`, or the only integration.
+ * Throws when there is no such integration, several match, or git cannot read the head.
+ */
+export async function verifyTargets(cwd: string, integrations: readonly IntegrationState[] | undefined, items: readonly BatchItem[], signal?: AbortSignal): Promise<BatchItem[]> {
+  return await Promise.all(items.map(async (item) => {
+    if (!item.params.verifyIntegration) return item;
+    const repoTop = item.params.repo === undefined ? undefined : (await resolveRepoDir(cwd, item.params.repo, "verifyIntegration", signal)).repoTop;
+    const integration = pickIntegration(integrations, repoTop, `Worker ${item.name}: verifyIntegration`);
+    const [head] = await integrationHeads([integration], signal);
+    if (!head) throw new Error(`Worker ${item.name}: git cannot read the head of ${integration.branch} in ${integration.repo}`);
+    // A repository below cwd is named relative to it; one cwd itself is in is cwd's own (no repo).
+    const here = await realpath(cwd), inside = relative(here, integration.repo);
+    const repo = item.params.repo ?? (inside && !inside.startsWith("..") && !isAbsolute(inside) ? inside : undefined);
+    const { verifyIntegration: _, ...rest } = item.params;
+    return { ...item, params: { ...rest, verifySha: head, ...(repo ? { repo } : {}) } };
+  }));
+}
+/**
  * Starts a batch, all or none: every name, the capacity and each item's tools are checked before any worktree or
  * conversation exists; a failure stops the workers already made and removes their worktrees.
  */
-export async function startBatch(runtime: DurableRuntime, ctx: ExtensionContext, settings: { compaction?: CompactionSettings; codemode: WorkerCodemode }, items: readonly BatchItem[], signal?: AbortSignal) {
-  const state = await refreshIntegration(runtime, ctx.cwd, signal);
-  checkBatch(state.workers, items, state.integration);
+export async function startBatch(runtime: DurableRuntime, ctx: ExtensionContext, settings: { compaction?: CompactionSettings; codemode: WorkerCodemode }, batch: readonly BatchItem[], signal?: AbortSignal) {
+  const state = await snapshot(runtime);
+  checkBatch(state.workers, batch);
+  const items = await verifyTargets(ctx.cwd, state.integrations, batch, signal);
   for (const item of items) {
-    const sha = item.params.verifySha ?? (item.params.verifyIntegration ? state.integration?.headSha : undefined);
+    const sha = item.params.verifySha;
     if (sha) {
-      const repoArg = item.params.repo ?? (item.params.verifyIntegration ? state.integration?.repo : undefined);
-      const { repoTop: top } = await resolveRepoDir(ctx.cwd, repoArg, item.params.verifySha ? "verifySha" : "verifyIntegration", signal);
+      const { repoTop: top } = await resolveRepoDir(ctx.cwd, item.params.repo, "verifySha", signal);
       await runGitWith(top, ["rev-parse", "--verify", `${sha}^{commit}`], { signal }).catch(() => { throw new Error(`Commit not found for ${item.name}: ${sha}`); });
     } else if (item.params.worktree || item.params.repo) {
       await resolveRepoDir(ctx.cwd, item.params.repo, item.params.worktree ? "worktree" : "repo", signal);
@@ -202,7 +218,7 @@ export async function startBatch(runtime: DurableRuntime, ctx: ExtensionContext,
   const resolved = await Promise.all(items.map(async (item) => ({ ...item, tools: item.params.tools ? await selectWorkerTools(item.params.tools, getAgentDir()) : undefined })));
   const started: { record: WorkerRecord; tree?: Awaited<ReturnType<typeof createWorktree>> | Awaited<ReturnType<typeof createDetachedWorktree>> }[] = [];
   try {
-    for (const item of resolved) started.push(await addWorker(runtime, ctx, settings.compaction, settings.codemode, { ...item.params, tools: item.tools }, item.name, item.brief, state.workers, state.integration, signal));
+    for (const item of resolved) started.push(await addWorker(runtime, ctx, settings.compaction, settings.codemode, { ...item.params, tools: item.tools }, item.name, item.brief, state.workers, signal));
     for (const { record } of started) await admitBrief(runtime, record);
   } catch (error) {
     for (const done of started) {
@@ -221,9 +237,11 @@ export async function startBatch(runtime: DurableRuntime, ctx: ExtensionContext,
  * Removes a stopped worker's worktree and branch. Refuses while it holds uncommitted files, and keeps an unmerged
  * branch, unless `force`; says what it did, as nothing here is undone.
  */
+/** Whether `worker` still has a checkout of its own to clean up: a branch, or a detached verification worktree; a worker that runs in a repository it was given does not. */
+export const ownsCheckout = (worker: Pick<WorkerRecord, "cwd" | "branch" | "verifiedSha">) => Boolean(worker.branch || (worker.verifiedSha && worker.cwd));
 export async function removeWorktree(runtime: DurableRuntime, worker: WorkerRecord, force: boolean, home: string, signal?: AbortSignal) {
   const branch = worker.branch;
-  if (!branch && !worker.cwd) return `${worker.name} has no worktree.`;
+  if (!ownsCheckout(worker)) return `${worker.name} has no worktree.`;
   const at = (dir: string, ...args: string[]) => runGitWith(dir, args, { signal });
   // What is gone leaves the record, so a later cleanup deletes a kept branch instead of failing in a removed directory.
   const forget = async (key: "cwd" | "branch") => {
@@ -231,7 +249,7 @@ export async function removeWorktree(runtime: DurableRuntime, worker: WorkerReco
   };
   try {
     let repo = worker.repo ?? home, removed: string | undefined;
-    if (worker.cwd) {
+    if (worker.cwd && (branch || worker.verifiedSha)) {
       let cwdExists = true;
       try { await stat(worker.cwd); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") cwdExists = false; else throw error; }
       if (cwdExists) {

@@ -1,11 +1,11 @@
-import { execFile } from "node:child_process";
-import { mkdir, realpath } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { lstat, mkdir, realpath, symlink, unlink } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
-import { type IntegrationState } from "./swarm-utils.ts";
-import { SHA_RE, Swarm, type SwarmState, snapshot } from "./swarm-state.ts";
+import { type CheckRun, type IntegrationState, type VerificationSummary, verificationStatus } from "./swarm-utils.ts";
+import { SHA_RE, type SwarmState } from "./swarm-state.ts";
 
 /** Git helpers for swarm worktrees and the integration branch. */
 const GIT_TIMEOUT_MS = 30_000;
@@ -70,32 +70,23 @@ export async function resolveRepoDir(cwd: string, repo: string | undefined, purp
   if (trimmed && !isInside(baseReal, await realpath(repoTop))) throw new Error(`${purpose} repo ${JSON.stringify(trimmed)} belongs to the git repository ${repoTop}, which is not inside ${baseReal}`);
   return { targetDir, repoTop };
 }
-/** The integration branch head as git reports it now; undefined when the repository or the branch ref cannot be read (a branchless integration recorded HEAD, which is no branch head). */
-export async function integrationHead(integration: IntegrationState | undefined, cwd: string | undefined, signal?: AbortSignal): Promise<string | undefined> {
-  const target = integration?.repo ?? cwd;
-  if (!integration || !target) return undefined;
-  try {
-    const repoTop = await runGitWith(await realpath(target), ["rev-parse", "--show-toplevel"], { signal });
-    return (await runGitWith(repoTop, ["rev-parse", "--verify", `refs/heads/${integration.branch}^{commit}`], { signal })) || undefined;
-  } catch { return undefined; }
+/** The head of each integration branch as git reads it now, in order; undefined where git cannot read the repository or the branch. */
+export async function integrationHeads(integrations: readonly IntegrationState[] | undefined, signal?: AbortSignal): Promise<(string | undefined)[]> {
+  return await Promise.all((integrations ?? []).map((item) => runGitWith(item.repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${item.branch}^{commit}`], { signal }).then((sha) => sha || undefined, () => undefined)));
 }
-/** Refreshes `doc.integration.headSha` from real git when `doc.integration` is present so direct commits flip verification status to `stale`. */
-export async function refreshIntegration(runtime: DurableRuntime, cwd: string | undefined, signal?: AbortSignal): Promise<SwarmState> {
-  const current = await snapshot(runtime);
-  const target = current.integration?.repo ?? cwd;
-  if (!current.integration || !target) return current;
-  let headSha: string;
-  try {
-    const here = await realpath(target);
-    const repoTop = await runGitWith(here, ["rev-parse", "--show-toplevel"], { signal });
-    headSha = await runGitWith(repoTop, ["rev-parse", "--verify", `refs/heads/${current.integration.branch}^{commit}`], { signal });
-  } catch { return current; }
-  if (!headSha || headSha === current.integration.headSha) return current;
-  await runtime.harness.commit(async (tx) => {
-    const doc = await tx.doc(Swarm);
-    if (doc.integration && doc.integration.headSha !== headSha) doc.integration = { ...doc.integration, headSha, updatedAt: new Date().toISOString() };
-  }, BACKGROUND_CONTEXT);
-  return await snapshot(runtime);
+/** Every integration's verification at its live head: the one reading of git that status, the pane, the widget and the monitor share. */
+export async function verificationSummaries(state: Pick<SwarmState, "integrations" | "verifications">, signal?: AbortSignal): Promise<VerificationSummary[]> {
+  const heads = await integrationHeads(state.integrations, signal);
+  return (state.integrations ?? []).map((item, index) => verificationStatus(item, heads[index], state.verifications));
+}
+/** The full 40-hex commit `sha` names in `repo`; throws for a commit git does not know or a prefix of several. */
+export async function resolveCommit(repo: string, sha: string, signal?: AbortSignal): Promise<string> {
+  if (!SHA_RE.test(sha)) throw new Error(`Invalid commit SHA: ${JSON.stringify(sha)}`);
+  try { return await runGitWith(repo, ["rev-parse", "--verify", "--end-of-options", `${sha}^{commit}`], { signal }); }
+  catch (error) {
+    const detail = String((error as { stderr?: string }).stderr ?? "");
+    throw new Error(/ambiguous/i.test(detail) ? `Commit ${sha} is ambiguous in ${repo}: give more of its SHA` : `Commit ${sha} not found in ${repo}`);
+  }
 }
 /** Creates a clean detached worktree at `sha` beside the repository for independent verification. */
 export async function createDetachedWorktree(cwd: string, name: string, sha: string, signal?: AbortSignal, repo?: string) {
@@ -117,4 +108,68 @@ export async function createDetachedWorktree(cwd: string, name: string, sha: str
     branch: undefined as string | undefined,
     undo: async () => { await runGit(top, "worktree", "remove", "--force", path).catch(() => {}); await runGit(top, "worktree", "prune").catch(() => {}); },
   };
+}
+/** The main repository of `dir` (a repository or one of its worktrees), as a top-level path; undefined outside git. */
+export async function mainRepoOf(dir: string, signal?: AbortSignal): Promise<string | undefined> {
+  try { return await realpath(dirname(await runGitWith(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"], { signal }))); }
+  catch { return undefined; }
+}
+/** Whether `sha` is `head` or one of its ancestors in `repo`. */
+export async function isAncestor(repo: string, sha: string, head: string, signal?: AbortSignal): Promise<boolean> {
+  try { await runGitWith(repo, ["merge-base", "--is-ancestor", sha, head], { signal }); return true; }
+  catch { return false; }
+}
+/** How long one verify check may run before it is killed. */
+export const CHECK_TIMEOUT_MS = 10 * 60_000;
+const CHECK_TAIL = 2_000;
+/**
+ * Runs `command` through `/bin/sh -c` in `cwd` and reports its exit code (null when a signal, the timeout or
+ * `signal` ended it), duration and the end of its combined output. It runs in its own process group, so a timeout or
+ * abort kills what it started too.
+ */
+export function runCheck(cwd: string, command: string, signal?: AbortSignal, timeoutMs = CHECK_TIMEOUT_MS): Promise<CheckRun> {
+  const started = Date.now();
+  return new Promise((resolve) => {
+    let output = "", settled = false;
+    const keep = (chunk: Buffer) => { output = (output + chunk.toString("utf8")).slice(-CHECK_TAIL * 2); };
+    const child = spawn("/bin/sh", ["-c", command], { cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const kill = () => { try { process.kill(-child.pid!, "SIGKILL"); } catch { /* already gone */ } };
+    const timer = setTimeout(() => { output += `\n[killed after ${timeoutMs} ms]`; kill(); }, timeoutMs);
+    signal?.addEventListener("abort", kill, { once: true });
+    child.stdout.on("data", keep);
+    child.stderr.on("data", keep);
+    const done = (exitCode: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", kill);
+      resolve({ command, exitCode, durationMs: Date.now() - started, outputTail: output.slice(-CHECK_TAIL) });
+    };
+    child.on("error", (error) => { output += `\n${error.message}`; done(null); });
+    child.on("close", (code) => done(code));
+  });
+}
+/**
+ * Runs `commands` in order in a clean detached worktree of `repo` at the full commit `sha`, made for the run and
+ * removed after it, stopping at the first that does not exit 0. The repository's top-level `node_modules`, when it has
+ * one and the commit does not track it, is linked in, so checks need no install.
+ */
+export async function runChecksAt(repo: string, sha: string, commands: readonly string[], signal?: AbortSignal, timeoutMs?: number): Promise<CheckRun[]> {
+  const tree = await createDetachedWorktree(repo, `check-${sha.slice(0, 7)}-${Date.now().toString(36)}`, sha, signal);
+  const link = join(tree.path, "node_modules");
+  try {
+    if (await lstat(join(repo, "node_modules")).then((stat) => stat.isDirectory(), () => false) && !await lstat(link).then(() => true, () => false)) await symlink(join(repo, "node_modules"), link, "dir");
+    const runs: CheckRun[] = [];
+    for (const command of commands) {
+      signal?.throwIfAborted();
+      const run = await runCheck(tree.cwd, command, signal, timeoutMs);
+      runs.push(run);
+      if (run.exitCode !== 0) break;
+    }
+    signal?.throwIfAborted();
+    return runs;
+  } finally {
+    await lstat(link).then((stat) => stat.isSymbolicLink() ? unlink(link) : undefined, () => undefined);
+    await tree.undo();
+  }
 }

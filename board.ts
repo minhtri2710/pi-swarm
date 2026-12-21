@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { realpath } from "node:fs/promises";
 import { Type, type Static } from "typebox";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead, truncateTail, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
@@ -7,9 +8,9 @@ import { processState } from "@minhtri2710/pi-durable-shared/process-state";
 import { fallbackModel, isTransientModelError, readLevels, reportModelFallback, TASK_LEVELS } from "@minhtri2710/pi-durable-shared/levels";
 import { codemodeSection as codemodeSectionFor } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { syncRuntimeModels, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
-import { taskLine, boardBatch, boardLine, boardRow, boardView, reaches, describeFailure, displayStatus, evaluateStall, hasEvidenceSource, inferPostKind, loopOf, modelFamily, providerOfSpec, toolOutcomes, verificationBadge, verificationStatus, mentions, mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, type BoardMessage, type Loop, type PostMeta, type PostSource, type Stall, type VerificationRecord } from "./swarm-utils.ts";
+import { taskLine, boardBatch, boardLine, boardRow, boardView, reaches, describeFailure, displayStatus, evaluateStall, hasEvidenceSource, inferPostKind, loopOf, modelFamily, providerOfSpec, repoName, toolOutcomes, verificationBadge, verificationStatus, mentions, mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, type BoardMessage, type Loop, type PostMeta, type PostSource, type Stall, type VerificationRecord } from "./swarm-utils.ts";
 import { BoardPosted, MAX_MESSAGES, MAX_POST_LENGTH, type RuntimeRef, SHA_RE, Swarm, type SwarmState, type WaitCheckpoint, type Waiter, Waiters, type WorkerRecord, snapshot, stateSchema, waitMs } from "./swarm-state.ts";
-import { integrationHead, refreshIntegration } from "./swarm-git.ts";
+import { integrationHeads, isAncestor, mainRepoOf, resolveCommit, resolveRepoDir, runChecksAt, verificationSummaries } from "./swarm-git.ts";
 
 /** The peer board: posts and their delivery to workers and the coordinator, waits, the stall monitor, worker settling. */
 /**
@@ -130,16 +131,16 @@ export function withParkedReason(workers: readonly WorkerRecord[], parkedMap: Re
 }
 /** What the stall rules weigh: the board, who is parked in a board wait, and each working worker's loop. */
 export async function stallInput(ref: RuntimeRef, runtime: DurableRuntime) {
-  const state = await refreshIntegration(runtime, ref.cwd), parked = await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT), loops = await loopsOf(runtime, state.workers);
+  const state = await snapshot(runtime), parked = await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT), loops = await loopsOf(runtime, state.workers);
   const sequence = Math.max(0, ...state.messages.filter((message) => message.workerId !== "monitor").map((message) => message.seq));
   ref.lastCheck = new Date().toISOString();
-  // Dormancy may rest only on a head git confirms now: a missing branch ref or an unreadable repository leaves the stored integration alone but unconfirmed.
-  const confirmed = await integrationHead(state.integration, ref.cwd);
-  const integration = confirmed && confirmed === state.integration?.headSha ? state.integration : undefined;
+  // Dormancy rests only on heads git reads now: a missing branch ref or an unreadable repository is unknown, never verified.
+  const verification = ref.verification = await verificationSummaries(state);
+  ref.widget?.sync();
   const parkedMap = parkedReasonsMap(parked?.waiters);
   const waiting = new Set((parked?.waiters ?? []).filter((waiter) => !waiter.returned && waiter.name).map((waiter) => waiter.name!.toLowerCase()));
   const workers = state.workers.map((worker) => loops.has(worker.id) ? { ...worker, loop: loops.get(worker.id) } : worker);
-  return { state, parkedMap, input: { workers, messages: state.messages, sequence, coordinatorLastReadSeq: state.coordinatorLastReadSeq, coordinatorSeen: [...state.coordinatorSeen, ...ref.seen ?? []], coordinatorBusy: ref.busy === true, waiting, tasks: state.tasks, integration, verifications: state.verifications } };
+  return { state, parkedMap, input: { workers, messages: state.messages, sequence, coordinatorLastReadSeq: state.coordinatorLastReadSeq, coordinatorSeen: [...state.coordinatorSeen, ...ref.seen ?? []], coordinatorBusy: ref.busy === true, waiting, tasks: state.tasks, verification } };
 }
 /** Starts the monitor's timer if it is not running; a new post or worker calls it, so a dormant monitor wakes. */
 export function ensureMonitor(ref: RuntimeRef) {
@@ -216,9 +217,11 @@ export async function appendMessage(runtime: DurableRuntime, workerId: string, t
   const kind = meta?.kind ?? inferPostKind(text);
   const sha = meta?.sha?.toLowerCase();
   const verdict = meta?.verdict;
+  const record = meta?.verification;
+  if (record && (!sha || !verdict)) throw new Error("A verification needs sha and verdict");
   const needsSource = kind === "evidence" || kind === "result" || (kind === "review" && verdict === "pass");
-  const ungrounded = needsSource && !hasEvidenceSource(text, cleanSources);
-  const cleanChecks = meta?.checks?.map((item) => item.trim()).filter(Boolean);
+  // A verification is grounded by the checks the runtime ran (see `verifyCommit`), never by the post's text.
+  const ungrounded = !record && needsSource && !hasEvidenceSource(text, cleanSources);
   const mentions = mentionsIn(text), id = randomUUID();
   let message!: BoardMessage;
   let workers: WorkerRecord[] = [];
@@ -267,18 +270,16 @@ export async function appendMessage(runtime: DurableRuntime, workerId: string, t
     due.forEach((waiter, index) => { if (waiter.name && live(index)) woken.add(waiter.name.toLowerCase()); });
     state.sequence = message.seq;
     state.messages.push(message);
-    if (kind === "review" && sha && verdict) {
-      const sourceChecks = cleanSources?.flatMap((source) => source.check?.trim() ? [source.exitCode === undefined ? source.check.trim() : `${source.check.trim()} (exit ${source.exitCode})`] : []) ?? [];
-      const checks = cleanChecks?.length ? cleanChecks : sourceChecks;
+    if (record && sha && verdict) {
       verification = {
         id: randomUUID().slice(0, 8),
+        repo: record.repo,
+        ...(record.branch ? { branch: record.branch } : {}),
         sha,
-        ...(state.integration?.branch ? { branch: state.integration.branch } : {}),
         verifier: workerId,
         verdict,
         summary: text.trim().slice(0, 500),
-        ...(checks.length ? { checks } : {}),
-        ...(ungrounded ? { ungrounded: true as const } : {}),
+        ...(record.checks?.length ? { checks: record.checks.map((check) => ({ ...check })) } : {}),
         seq: message.seq,
         at: message.timestamp,
       };
@@ -405,19 +406,11 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
   }
   if (args.action === "verify") {
     if (!worker) throw new Error("Only swarm workers can verify");
-    const sha = args.sha?.trim();
-    if (!sha || !SHA_RE.test(sha)) throw new Error("verify requires a valid 7-40 hex commit sha");
-    if (args.verdict !== "pass" && args.verdict !== "fail") throw new Error("verify requires verdict: 'pass' or 'fail'");
-    const summary = (args.summary ?? args.text ?? "").trim();
-    if (!summary) throw new Error("verify requires text or summary");
-    ensureMonitor(ref);
-    await refreshIntegration(runtime, worker.cwd ?? ref.cwd, context.abortSignal);
-    const { message, woken, workers, verification } = await appendMessage(runtime, worker.name, summary, undefined, { kind: "review", sha: sha.toLowerCase(), verdict: args.verdict, sources: args.sources, checks: args.checks });
-    toCoordinator(ref, message);
-    await deliver(runtime, recipientsOf(workers, message, caller), message, woken, worker.name);
-    const latest = await snapshot(runtime);
-    const status = verificationStatus(latest.integration, latest.verifications);
-    return { output: `Recorded verification ${verification?.id ?? ""} (${args.verdict}${verification?.ungrounded ? ", ungrounded" : ""}) at ${sha.toLowerCase().slice(0, 7)} as #${message.seq}. ${verificationBadge(status)}` };
+    if (!ref.cwd) throw new Error("verify needs the coordinator's cwd");
+    const done = await verifyCommit(runtime, { verifier: worker.name, home: ref.cwd, cwd: worker.cwd, args, signal: context.abortSignal });
+    toCoordinator(ref, done.message);
+    await deliver(runtime, recipientsOf(done.workers, done.message, caller), done.message, done.woken, worker.name);
+    return { output: done.output };
   }
   const isPark = args.action === "park";
   const effectiveMentionsOnly = isPark ? args.mentionsOnly !== false : args.mentionsOnly;
@@ -481,6 +474,55 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
   if (nextWaiters) applyWaiters(ref, nextWaiters);
   if (isPark) return { kind: "sleep", checkpoint: { cursor }, signals: [BoardPosted.key("board")] };
   return { kind: "sleep", checkpoint: { cursor }, signals: [BoardPosted.key("board")], until: api.now() + waitMs(args.timeoutMs) };
+}
+/** What `verify` takes from either tool's arguments. */
+type VerifyArgs = { sha?: string; verdict?: "pass" | "fail"; summary?: string; text?: string; sources?: PostSource[]; repo?: string; checks?: string[] };
+/** The most check commands one verify runs. */
+const MAX_CHECKS = 8;
+/**
+ * Records a verdict on a commit, the one path both the coordinator and workers verify through. The repository is
+ * `repo` (resolved inside `home`, the coordinator's cwd), else the one holding `cwd` when the verifier works in a
+ * checkout of its own, else the only integrated one, else the one holding `home`. The sha resolves there to the full
+ * commit. The runtime runs `checks` itself, in order, in a clean detached worktree at that commit, and records each
+ * command's exit code, duration and output tail: a pass needs checks and is refused unless every one exits 0; a fail
+ * may stand on its text alone. The record names the repository's integration branch when the commit is on it.
+ */
+export async function verifyCommit(runtime: DurableRuntime, input: { verifier: string; home: string; cwd?: string; args: VerifyArgs; signal?: AbortSignal; timeoutMs?: number }) {
+  const { args, signal } = input;
+  const summary = (args.summary ?? args.text ?? "").trim();
+  if (!summary) throw new Error("verify requires text or summary");
+  if (summary.length > MAX_POST_LENGTH) throw new Error(`A verification summary exceeds ${MAX_POST_LENGTH} characters (got ${summary.length}); split the report across several posts and keep the summary short`);
+  if (args.verdict !== "pass" && args.verdict !== "fail") throw new Error("verify requires verdict: 'pass' or 'fail'");
+  const short = args.sha?.trim();
+  if (!short || !SHA_RE.test(short)) throw new Error("verify requires a valid 7-40 hex commit sha");
+  const commands = (args.checks ?? []).map((command) => command.trim()).filter(Boolean);
+  if (args.verdict === "pass" && !commands.length) throw new Error("A pass needs checks: the commands (test, typecheck, lint, build) the runtime runs in a clean checkout of the commit");
+  if (commands.length > MAX_CHECKS) throw new Error(`verify runs at most ${MAX_CHECKS} checks (got ${commands.length})`);
+  const state = await snapshot(runtime);
+  const repo = await verifyRepo(state, input, signal);
+  const sha = await resolveCommit(repo, short, signal);
+  const checks = commands.length ? await runChecksAt(repo, sha, commands, signal, input.timeoutMs) : [];
+  const failed = checks.find((check) => check.exitCode !== 0);
+  if (args.verdict === "pass" && failed) throw new Error(`A pass needs every check to exit 0: ${failed.command} exited ${failed.exitCode ?? "by a signal or the timeout"} after ${failed.durationMs} ms\n${failed.outputTail}`);
+  if (args.verdict === "pass" && checks.length < commands.length) throw new Error("A pass needs every check to run");
+  // Only a commit on the integration branch counts for it; any other is kept under its repository alone.
+  const integration = state.integrations?.find((item) => item.repo === repo);
+  const [head] = integration ? await integrationHeads([integration], signal) : [];
+  const branch = integration && head && await isAncestor(repo, sha, head, signal) ? integration.branch : undefined;
+  const posted = await appendMessage(runtime, input.verifier, summary, undefined, { kind: "review", sha, verdict: args.verdict, sources: args.sources, verification: { repo, ...(branch ? { branch } : {}), ...(checks.length ? { checks } : {}) } });
+  const status = integration ? verificationStatus(integration, head, (await snapshot(runtime)).verifications) : undefined;
+  const ran = checks.map((check) => `${check.command} (exit ${check.exitCode ?? "killed"}, ${check.durationMs} ms)`).join("; ");
+  return { ...posted, status, output: `Recorded verification ${posted.verification?.id ?? ""} (${args.verdict}${ran ? `; ran ${ran}` : ""}) of ${repoName(repo)}${branch ? ` ${branch}` : ""} at ${sha} as #${posted.message.seq}.${status ? ` ${verificationBadge(status)}` : ""}` };
+}
+/** The repository a verify is about, as `verifyCommit` says. */
+async function verifyRepo(state: Readonly<SwarmState>, input: { home: string; cwd?: string; args: VerifyArgs }, signal?: AbortSignal): Promise<string> {
+  if (input.args.repo !== undefined) return (await resolveRepoDir(input.home, input.args.repo, "verify", signal)).repoTop;
+  const own = input.cwd ? await mainRepoOf(input.cwd, signal) : undefined;
+  if (own) return own;
+  if (state.integrations?.length === 1) return state.integrations[0]!.repo;
+  const home = await mainRepoOf(input.home, signal);
+  if (home) return home;
+  throw new Error(`verify needs repo${state.integrations?.length ? `: several repositories are integrated (${state.integrations.map((item) => item.repo).join(", ")})` : ": the coordinator's cwd is not a git repository"}`);
 }
 /** Prompt section: the codemode hint, rendered only while the worker's request offers that tool. */
 export const codemodeSection = codemodeSectionFor("swarm_codemode");

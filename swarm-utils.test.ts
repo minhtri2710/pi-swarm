@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { POST_KINDS, inferPostKind, hasEvidenceSource, verificationStatus, verificationBadge, boardRow, isPaused, displayStatus, statusBar, loopOf, stallRules, toolOutcomes, waitEdges, waitersOn, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, modelFamily, overview, planCard, reaches, boardView, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, BRIEF_DISCIPLINE, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type SwarmTask, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, overviewOf, openRequiredTasks, applyTaskItems, taskPosts, widgetLines, formatTokens, formatCost, contextPercent, contextLevel, usageText } from "./swarm-utils.ts";
+import { POST_KINDS, inferPostKind, hasEvidenceSource, pickIntegration, verificationStatus, verificationBadge, boardRow, isPaused, displayStatus, statusBar, loopOf, stallRules, toolOutcomes, waitEdges, waitersOn, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, modelFamily, overview, planCard, reaches, boardView, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, BRIEF_DISCIPLINE, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type SwarmTask, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, overviewOf, openRequiredTasks, applyTaskItems, taskPosts, widgetLines, formatTokens, formatCost, contextPercent, contextLevel, usageText } from "./swarm-utils.ts";
 
 const rows = [
   { seq: 1, id: "a", workerId: "lead", text: "hello", mentions: ["worker"], timestamp: "now" },
@@ -140,6 +140,7 @@ test("a fork's digest keeps the newest messages within the budget", () => {
 });
 
 const board = (...rows: [number, string, string][]) => rows.map(([seq, workerId, text]) => ({ seq, id: String(seq), workerId, text, mentions: mentionsIn(text), timestamp: "t" }));
+const H1 = "1".repeat(40), H2 = "2".repeat(40), H3 = "3".repeat(40);
 const task = (id: string, over: Partial<SwarmTask> = {}): SwarmTask => ({ id, title: id, group: "g1", owner: "builder", status: "open", required: true, ...over });
 const stall = (over: object) => evaluateStall({ workers: [{ name: "builder", status: "waiting", joined: 0 }, { name: "verifier", status: "waiting", joined: 0 }], messages: [], sequence: 0, coordinatorLastReadSeq: 0, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), ...over });
 
@@ -187,14 +188,12 @@ test("evaluateStall and stallRules stop nagging once stopped, overview done, ver
   // An open required task still reports the unanswered ping.
   const partialTasks = [task("t1", { status: "done" }), task("t2", { status: "review" })];
   assert.equal((stall({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, tasks: partialTasks }) as Stall).sig, "mention:verifier:1");
-  // Latest verification is "verified" for the current integration head -> dormant, no unanswered ping.
-  const integration = { branch: "swarm/integration", baseSha: "1111111", headSha: "2222222", updatedAt: "t" };
-  const verifiedPass = [{ id: "v1", sha: "2222222", verifier: "verifier", verdict: "pass" as const, summary: "npm test passed", at: "t" }];
-  assert.equal(stall({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, integration, verifications: verifiedPass }), "dormant");
-  assert.equal(stallRules({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), integration, verifications: verifiedPass }).get("verifier"), undefined);
-  // Stale verification (head moved past verified SHA) still reports the unanswered ping.
-  const movedHead = { ...integration, headSha: "3333333" };
-  assert.equal((stall({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, integration: movedHead, verifications: verifiedPass }) as Stall).sig, "mention:verifier:1");
+  // Every integration "verified" at its live head -> dormant, no unanswered ping.
+  const at = (state: "verified" | "stale" | "unknown", repo = "/r/a") => ({ repo, branch: "swarm/integration", state, headSha: H2 });
+  assert.equal(stall({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, verification: [at("verified")] }), "dormant");
+  assert.equal(stallRules({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), verification: [at("verified")] }).get("verifier"), undefined);
+  // Stale verification (head moved past verified SHA), an unknown head, or one repository of two not verified still reports the unanswered ping.
+  for (const verification of [[at("stale")], [at("unknown")], [at("verified"), at("stale", "/r/b")]]) assert.equal((stall({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, verification }) as Stall).sig, "mention:verifier:1");
   // Monitor posts alone do not trigger an unread stall for the coordinator.
   const monitorOnly = board([1, "builder", "done"], [2, "monitor", "@verifier [stall] #1 names you"], [3, "monitor", "@coordinator [stall] idle"]);
   assert.equal((stall({ workers: baseWorkers, messages: monitorOnly, sequence: 1, coordinatorLastReadSeq: 1 }) as Stall).sig, "idle:1");
@@ -662,30 +661,32 @@ test("P1.1 POST_KINDS, inferPostKind, hasEvidenceSource, kinds filter, and backw
   assert.equal(boardRow({ seq: 5, workerId: "coordinator", text: "x", kind: "brief", ungrounded: true }), "#5 coordinator [brief] [ungrounded]: x");
 });
 
-test("P1.2 verificationStatus handles prefix SHAs, ungrounded passes, fails, and stale integration heads", () => {
-  const integration = { branch: "swarm/integration", baseSha: "1111111aaaaaaa", headSha: "2222222bbbbbbb", updatedAt: "t" };
-  assert.deepEqual(verificationStatus(undefined, undefined), { state: "unverified" });
-  assert.deepEqual(verificationStatus(integration, []), { state: "unverified", headSha: integration.headSha });
+test("P1.2 verificationStatus matches full SHAs of one repository and branch, ignores records of no branch, handles fails, stale and unknown heads", () => {
+  const integration = { repo: "/w/app", branch: "swarm/integration", baseSha: H1, updatedAt: "t" }, key = { repo: "/w/app", branch: "swarm/integration" };
+  assert.deepEqual(verificationStatus(integration, H2, []), { ...key, state: "unverified", headSha: H2 });
 
-  const passOld = { id: "v1", sha: "2222222", verifier: "judge", verdict: "pass" as const, summary: "npm test passed", at: "t1" };
-  assert.deepEqual(verificationStatus(integration, [passOld]), { state: "verified", headSha: integration.headSha, verifiedSha: "2222222", verifier: "judge", verdict: "pass" });
-  assert.match(verificationBadge(verificationStatus(integration, [passOld])), /^verification: verified @2222222 \(judge\)$/);
+  const passOld = { id: "v1", ...key, sha: H2, verifier: "judge", verdict: "pass" as const, summary: "npm test passed", at: "t1" };
+  assert.deepEqual(verificationStatus(integration, H2, [passOld]), { ...key, state: "verified", headSha: H2, verifiedSha: H2, verifier: "judge", verdict: "pass" });
+  assert.match(verificationBadge(verificationStatus(integration, H2, [passOld])), /^verification: app swarm\/integration verified @2222222 \(judge\)$/);
+  // Matching is exact: a record of a 7-character prefix is not the head.
+  assert.notEqual(verificationStatus(integration, H2, [{ ...passOld, sha: H2.slice(0, 7) }]).state, "verified");
 
-  const ungroundedPass = { id: "v2", sha: integration.headSha, verifier: "judge", verdict: "pass" as const, summary: "lgtm", ungrounded: true as const, at: "t2" };
-  assert.equal(verificationStatus(integration, [ungroundedPass]).state, "unverified");
-  assert.equal(verificationStatus(integration, [ungroundedPass]).ungrounded, true);
-  assert.match(verificationBadge(verificationStatus(integration, [ungroundedPass])), /unverified @2222222 \(ungrounded\)/);
+  // A record of the commit that names no branch (the commit was not on the integration branch) does not count for it.
+  const { branch: _, ...unbranched } = passOld;
+  assert.equal(verificationStatus(integration, H2, [unbranched]).state, "unverified");
 
-  const failHead = { id: "v3", sha: "2222222BBBBBBB", verifier: "judge", verdict: "fail" as const, summary: "exit 1", at: "t3" };
-  assert.deepEqual(verificationStatus(integration, [passOld, failHead]), { state: "failed", headSha: integration.headSha, verifiedSha: "2222222BBBBBBB", verifier: "judge", verdict: "fail" });
+  const failHead = { id: "v3", ...key, sha: H2, verifier: "judge", verdict: "fail" as const, summary: "exit 1", at: "t3" };
+  assert.deepEqual(verificationStatus(integration, H2, [passOld, failHead]), { ...key, state: "failed", headSha: H2, verifiedSha: H2, verifier: "judge", verdict: "fail" });
 
-  const advanced = { ...integration, headSha: "3333333ccccccc" };
-  assert.deepEqual(verificationStatus(advanced, [passOld]), { state: "stale", headSha: "3333333ccccccc", verifiedSha: "2222222", verifier: "judge", verdict: "pass" });
-  assert.match(verificationBadge(verificationStatus(advanced, [passOld])), /^verification: stale \(verified @2222222, head @3333333\)$/);
+  assert.deepEqual(verificationStatus(integration, H3, [passOld]), { ...key, state: "stale", headSha: H3, verifiedSha: H2, verifier: "judge", verdict: "pass" });
+  assert.match(verificationBadge(verificationStatus(integration, H3, [passOld])), /^verification: app swarm\/integration stale \(verified @2222222, head @3333333\)$/);
 
-  // Without integration doc, latest record wins.
-  assert.deepEqual(verificationStatus(undefined, [passOld]), { state: "verified", verifiedSha: "2222222", verifier: "judge", verdict: "pass" });
-  assert.deepEqual(verificationStatus(undefined, [passOld, failHead]), { state: "failed", verifiedSha: "2222222BBBBBBB", verifier: "judge", verdict: "fail" });
+  // A head git cannot read is unknown, never verified, whatever was recorded.
+  assert.deepEqual(verificationStatus(integration, undefined, [passOld]), { ...key, state: "unknown", verifiedSha: H2, verifier: "judge", verdict: "pass" });
+  assert.match(verificationBadge(verificationStatus(integration, undefined, [passOld])), /unknown/);
+  // Another repository's or branch's pass at the same SHA does not count here.
+  assert.equal(verificationStatus(integration, H2, [{ ...passOld, repo: "/w/other" }]).state, "unverified");
+  assert.equal(verificationStatus(integration, H2, [{ ...passOld, branch: "release" }]).state, "unverified");
 });
 
 test("P1.3 parked workers display as waiting across displayStatus, statusBar, widgetLines, and overview without elapsed timer", () => {
@@ -698,11 +699,11 @@ test("P1.3 parked workers display as waiting across displayStatus, statusBar, wi
   assert.equal(statusBar([parked]), "swarm 0 working · /swarm");
   const lines = widgetLines({
     title: "Demo",
-    verification: { state: "stale", headSha: "3333333ccc", verifiedSha: "2222222bbb" },
+    verification: [{ repo: "/w/app", branch: "swarm/integration", state: "stale", headSha: "3333333ccc", verifiedSha: "2222222bbb" }],
     workers: [parked, active],
     messages: [],
   }, new Set(), now);
-  assert.equal(lines[0], "● Swarm(Demo)  verification: stale (verified @2222222, head @3333333) · 0 posts · alt+s board · alt+x dismiss");
+  assert.equal(lines[0], "● Swarm(Demo)  verification: app swarm/integration stale (verified @2222222, head @3333333) · 0 posts · alt+s board · alt+x dismiss");
   assert.equal(lines[1], "● Agent(worker: api)  working · 2m00s");
   assert.equal(lines[2], "○ Agent(worker: ui)  waiting · parked: waiting on api schema");
   assert.doesNotMatch(lines[2]!, /10m00s/);
@@ -715,10 +716,9 @@ test("P1.3 parked workers display as waiting across displayStatus, statusBar, wi
 
 test("work counts as done only for a verified current head or a nonempty list of finished required tasks, and done is checked before any alert", () => {
   const ping = board([1, "coordinator", "@verifier please check"]);
-  const verifiedPass = [{ id: "v1", sha: "2222222", verifier: "verifier", verdict: "pass" as const, summary: "ok", at: "t" }];
-  // A pass with no integration head says nothing about current work: the ping stays.
-  assert.equal((stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, verifications: verifiedPass }) as Stall).sig, "mention:verifier:1");
-  assert.equal(stallRules({ workers: [{ name: "verifier", status: "waiting", joined: 0 }], messages: ping, sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), verifications: verifiedPass }).get("verifier")?.[0], "unanswered: #1");
+  // No integration says nothing about current work: the ping stays.
+  assert.equal((stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, verification: [] }) as Stall).sig, "mention:verifier:1");
+  assert.equal(stallRules({ workers: [{ name: "verifier", status: "waiting", joined: 0 }], messages: ping, sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), verification: [] }).get("verifier")?.[0], "unanswered: #1");
   // No required task is not done: an empty list and a list of optional tasks prove nothing.
   assert.equal((stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, tasks: [] }) as Stall).sig, "mention:verifier:1");
   assert.equal((stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, tasks: [task("t1", { status: "open", required: false })] }) as Stall).sig, "mention:verifier:1");
@@ -731,3 +731,13 @@ test("work counts as done only for a verified current head or a nonempty list of
   assert.equal(stall({ workers: looping, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, tasks: done }), "dormant");
   assert.equal(stallRules({ workers: looping, messages: unread, sequence: 2, coordinatorLastReadSeq: 0, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), tasks: done }).size, 0);
 });
+
+test("pickIntegration defaults to the only integration and names the choices when there are several", () => {
+  const a = { repo: "/w/a", branch: "swarm/integration", baseSha: H1, updatedAt: "t" }, b = { ...a, repo: "/w/b" };
+  assert.equal(pickIntegration([a], undefined, "verify"), a);
+  assert.throws(() => pickIntegration([a, b], undefined, "verify"), /several repositories are integrated \(\/w\/a, \/w\/b\)/);
+  assert.equal(pickIntegration([a, b], "/w/b", "verify"), b);
+  assert.throws(() => pickIntegration([a], "/w/c", "verify"), /\/w\/c has no integration branch; integrated: \/w\/a/);
+  assert.throws(() => pickIntegration([], undefined, "verify"), /run action: "integrate" first/);
+});
+

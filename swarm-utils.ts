@@ -7,13 +7,19 @@ export type PostKind = (typeof POST_KINDS)[number];
 /** Structured citation attached to an evidence, result, or review post. */
 export type PostSource = { file?: string; line?: number; commit?: string; check?: string; exitCode?: number };
 /** Optional metadata accepted when appending a structured board post. */
-export type PostMeta = { kind?: PostKind; sources?: PostSource[]; sha?: string; verdict?: "pass" | "fail"; checks?: string[] };
-/** Integration branch state anchored to real git commit SHAs. */
-export type IntegrationState = { branch: string; baseSha: string; headSha: string; updatedAt: string; repo?: string };
-/** Recorded verification verdict anchored to a specific commit SHA. */
-export type VerificationRecord = { id: string; sha: string; branch?: string; verifier: string; verdict: "pass" | "fail"; summary: string; checks?: string[]; ungrounded?: true; seq?: number; at: string };
-/** Derived verification status comparing the integration branch head against recorded verdicts. */
-export type VerificationSummary = { state: "verified" | "failed" | "stale" | "unverified"; headSha?: string; verifiedSha?: string; verifier?: string; verdict?: "pass" | "fail"; ungrounded?: true };
+export type PostMeta = { kind?: PostKind; sources?: PostSource[]; sha?: string; verdict?: "pass" | "fail"; verification?: Pick<VerificationRecord, "repo" | "branch" | "checks"> };
+/** An integration branch of one repository, keyed by `repo`, the repository's top-level path as git reports it. Its head is read from git whenever it is needed, never stored. */
+export type IntegrationState = { repo: string; branch: string; baseSha: string; updatedAt: string };
+/** A check the runtime ran itself in a clean checkout of the commit: the command, its exit code (null when a signal or the timeout ended it), how long it took, and the end of its output. */
+export type CheckRun = { command: string; exitCode: number | null; durationMs: number; outputTail: string };
+/**
+ * A verdict on the full commit `sha` of `repo` (a repository top-level path); `branch` is the integration branch of that
+ * repository when the commit is on it, and only such records count for the integration. A pass always carries the
+ * `checks` it ran, every one exiting 0.
+ */
+export type VerificationRecord = { id: string; repo: string; branch?: string; sha: string; verifier: string; verdict: "pass" | "fail"; summary: string; checks?: CheckRun[]; seq?: number; at: string };
+/** One integration's verification: `unknown` when git cannot read its head now, which never counts as verified. */
+export type VerificationSummary = { repo: string; branch: string; state: "verified" | "failed" | "stale" | "unverified" | "unknown"; headSha?: string; verifiedSha?: string; verifier?: string; verdict?: "pass" | "fail" };
 /** `requestId`: set by a post that must land once, such as a worker's brief; a retry finds the first instead of posting again. */
 export type BoardMessage = { seq: number; id: string; workerId: string; text: string; mentions: string[]; timestamp: string; requestId?: string; kind?: PostKind; sources?: PostSource[]; sha?: string; verdict?: "pass" | "fail"; ungrounded?: true };
 /** Matches a leading or inline `[kind]` tag (case-insensitive) from `POST_KINDS`. */
@@ -30,40 +36,46 @@ export function hasEvidenceSource(text: string, sources?: readonly PostSource[])
   if (sources?.some((source) => Boolean(source.file?.trim() || source.commit?.trim() || source.check?.trim()))) return true;
   return FILE_LINE_RE.test(text) || HEX_SHA_DIGIT_RE.test(text) || LABELED_SHA_RE.test(text) || EXIT_CODE_RE.test(text) || COMMAND_OUTCOME_RE.test(text) || COUNT_OUTCOME_RE.test(text);
 }
-const shaMatches = (a: string, b: string): boolean => {
-  const left = a.trim().toLowerCase(), right = b.trim().toLowerCase();
-  if (!left || !right) return false;
-  if (left === right) return true;
-  if (left.length < 7 || right.length < 7) return false;
-  return left.startsWith(right) || right.startsWith(left);
-};
-/** Computes integration verification status, marking older passing SHAs `stale` when `integration.headSha` advances. */
-export function verificationStatus(integration: IntegrationState | undefined, verifications: readonly VerificationRecord[] | undefined): VerificationSummary {
-  const headSha = integration?.headSha;
-  if (!verifications?.length) return { state: "unverified", ...(headSha ? { headSha } : {}) };
-  if (headSha) {
-    const forHead = verifications.findLast((record) => shaMatches(record.sha, headSha));
-    if (forHead) {
-      if (forHead.verdict === "pass" && !forHead.ungrounded) return { state: "verified", headSha, verifiedSha: forHead.sha, verifier: forHead.verifier, verdict: forHead.verdict };
-      if (forHead.verdict === "fail") return { state: "failed", headSha, verifiedSha: forHead.sha, verifier: forHead.verifier, verdict: forHead.verdict, ...(forHead.ungrounded ? { ungrounded: true as const } : {}) };
-      return { state: "unverified", headSha, verifiedSha: forHead.sha, verifier: forHead.verifier, verdict: forHead.verdict, ungrounded: true as const };
-    }
-    const lastPass = verifications.findLast((record) => record.verdict === "pass" && !record.ungrounded);
-    if (lastPass) return { state: "stale", headSha, verifiedSha: lastPass.sha, verifier: lastPass.verifier, verdict: lastPass.verdict };
-    return { state: "unverified", headSha };
+/**
+ * The verification of `integration` against its live head `headSha` (as git reads it now; undefined when git cannot),
+ * from the records of the same repository and branch, matched by full SHA: `unknown` without a head, `verified` or
+ * `failed` by the newest record at the head, `stale` when only an older commit has a pass.
+ */
+export function verificationStatus(integration: IntegrationState, headSha: string | undefined, records: readonly VerificationRecord[] | undefined): VerificationSummary {
+  const key = { repo: integration.repo, branch: integration.branch };
+  const own = (records ?? []).filter((record) => record.repo === integration.repo && record.branch === integration.branch);
+  const lastPass = own.findLast((record) => record.verdict === "pass");
+  if (!headSha) return { ...key, state: "unknown", ...(lastPass ? { verifiedSha: lastPass.sha, verifier: lastPass.verifier, verdict: lastPass.verdict } : {}) };
+  const forHead = own.findLast((record) => record.sha === headSha);
+  if (forHead) {
+    const found = { ...key, headSha, verifiedSha: forHead.sha, verifier: forHead.verifier, verdict: forHead.verdict };
+    return { ...found, state: forHead.verdict === "fail" ? "failed" : "verified" };
   }
-  const latest = verifications.at(-1)!;
-  if (latest.verdict === "pass" && !latest.ungrounded) return { state: "verified", verifiedSha: latest.sha, verifier: latest.verifier, verdict: latest.verdict };
-  if (latest.verdict === "fail") return { state: "failed", verifiedSha: latest.sha, verifier: latest.verifier, verdict: latest.verdict, ...(latest.ungrounded ? { ungrounded: true as const } : {}) };
-  return { state: "unverified", verifiedSha: latest.sha, verifier: latest.verifier, verdict: latest.verdict, ungrounded: true as const };
+  if (lastPass) return { ...key, state: "stale", headSha, verifiedSha: lastPass.sha, verifier: lastPass.verifier, verdict: lastPass.verdict };
+  return { ...key, state: "unverified", headSha };
 }
-/** Compact one-line verification badge for status output and widget header. */
+/** The last path segment of a repository, as a badge names it. */
+export const repoName = (repo: string) => repo.split(/[\\/]/).filter(Boolean).at(-1) ?? repo;
+/** One integration's badge, for status output and the widget header: `verification: <repo> <branch> <state> ...`. */
 export function verificationBadge(summary: VerificationSummary): string {
-  const short = (sha: string) => sha.slice(0, 7);
-  if (summary.state === "verified") return `verification: verified${summary.verifiedSha ? ` @${short(summary.verifiedSha)}` : ""}${summary.verifier ? ` (${summary.verifier})` : ""}`;
-  if (summary.state === "failed") return `verification: failed${summary.verifiedSha ? ` @${short(summary.verifiedSha)}` : ""}${summary.verifier ? ` (${summary.verifier})` : ""}`;
-  if (summary.state === "stale") return `verification: stale (verified @${summary.verifiedSha ? short(summary.verifiedSha) : "?"}, head @${summary.headSha ? short(summary.headSha) : "?"})`;
-  return `verification: unverified${summary.headSha ? ` @${short(summary.headSha)}` : ""}${summary.ungrounded ? " (ungrounded)" : ""}`;
+  const short = (sha: string) => sha.slice(0, 7), where = `verification: ${repoName(summary.repo)} ${summary.branch}`;
+  if (summary.state === "verified") return `${where} verified${summary.verifiedSha ? ` @${short(summary.verifiedSha)}` : ""}${summary.verifier ? ` (${summary.verifier})` : ""}`;
+  if (summary.state === "failed") return `${where} failed${summary.verifiedSha ? ` @${short(summary.verifiedSha)}` : ""}${summary.verifier ? ` (${summary.verifier})` : ""}`;
+  if (summary.state === "stale") return `${where} stale (verified @${summary.verifiedSha ? short(summary.verifiedSha) : "?"}, head @${summary.headSha ? short(summary.headSha) : "?"})`;
+  if (summary.state === "unknown") return `${where} unknown (git cannot read the head)`;
+  return `${where} unverified${summary.headSha ? ` @${short(summary.headSha)}` : ""}`;
+}
+/** The integration of `repo` (a repository top-level path), or the only one when `repo` is not given; throws naming the choices otherwise. */
+export function pickIntegration(integrations: readonly IntegrationState[] | undefined, repo: string | undefined, purpose: string): IntegrationState {
+  const all = integrations ?? [];
+  if (!all.length) throw new Error(`${purpose} needs an integration branch: run action: "integrate" first`);
+  if (repo !== undefined) {
+    const found = all.find((item) => item.repo === repo);
+    if (!found) throw new Error(`${purpose}: ${repo} has no integration branch; integrated: ${all.map((item) => item.repo).join(", ")}`);
+    return found;
+  }
+  if (all.length > 1) throw new Error(`${purpose} needs repo: several repositories are integrated (${all.map((item) => item.repo).join(", ")})`);
+  return all[0]!;
 }
 /** `lastError`: why the worker's last run failed, concise; it stays until the worker is given new work. `startedAt`: when its current turn began (ISO). `parkedReason`: set while parked in an active board wait. */
 type WorkerSubmission = { submissionId: number; status: "working" | "waiting" | "stopped" | "failed"; lastError?: string; startedAt?: string; parkedReason?: string };
@@ -232,14 +244,13 @@ export function loopOf(results: readonly ToolOutcome[]): Loop | undefined {
   return count >= LOOP_REPEATS ? { tool: last.name, count, from } : undefined;
 }
 
-type StallInput = { workers: readonly { id?: string; name: string; blind?: boolean; status: WorkerSubmission["status"]; lastError?: string; joined?: number; lastPostSeq?: number; loop?: Loop }[]; messages: readonly BoardMessage[]; sequence: number; coordinatorLastReadSeq: number; coordinatorSeen: readonly number[]; coordinatorBusy: boolean; waiting: ReadonlySet<string>; tasks?: readonly SwarmTask[]; integration?: IntegrationState; verifications?: readonly VerificationRecord[] };
+type StallInput = { workers: readonly { id?: string; name: string; blind?: boolean; status: WorkerSubmission["status"]; lastError?: string; joined?: number; lastPostSeq?: number; loop?: Loop }[]; messages: readonly BoardMessage[]; sequence: number; coordinatorLastReadSeq: number; coordinatorSeen: readonly number[]; coordinatorBusy: boolean; waiting: ReadonlySet<string>; tasks?: readonly SwarmTask[]; verification?: readonly VerificationSummary[] };
 /** `subject`: the member that is stuck; `escalate`: the coordinator's note for when the member a ping names was reminded once and still has not answered. */
 export type Stall = { target: string; subject: string; sig: string; text: string; escalate?: string };
-/** True when the swarm's tracked work is finished: it has a required task and none is open, or the current integration head has a passing verification. A pass with no recorded head proves nothing about current work. */
-const isWorkDone = (input: Pick<StallInput, "tasks" | "integration" | "verifications">) => {
+/** True when the swarm's tracked work is finished: it has a required task and none is open, or it has integrations and each one's live head is verified (an `unknown` head is not). */
+const isWorkDone = (input: Pick<StallInput, "tasks" | "verification">) => {
   if (input.tasks?.some((task) => task.required) && !openRequiredTasks(input).length) return true;
-  if (input.integration?.headSha && input.verifications?.length && verificationStatus(input.integration, input.verifications).state === "verified") return true;
-  return false;
+  return Boolean(input.verification?.length) && input.verification!.every((item) => item.state === "verified");
 };
 /** Worker posts the coordinator has neither read nor been shown; monitor notes never count as unread. */
 export const unreadByCoordinator = (input: Pick<StallInput, "messages" | "coordinatorLastReadSeq" | "coordinatorSeen">) => {
@@ -275,7 +286,7 @@ const MAX_STALL_SEQS = 20;
  * Whether the swarm is stuck: a worker repeats the same failing tool call (`loop`, even while it works), or nobody works
  * (a worker in a board wait is idle), and either the coordinator has unread posts, a member was named and never answered,
  * or everyone is just quiet. `dormant`: nothing left to watch (no live worker, or the coordinator posted [done]). Once
- * all required tasks are done or the latest verification is `verified` for the current head,
+ * all required tasks are done or every integration is `verified` at its live head,
  * unanswered pings are not reported. A member's answer is judged by its last post, not by its wait.
  * shortcut: workers waiting on each other in a cycle are reported as the general idle case, not named.
  */
@@ -457,11 +468,11 @@ const usageCell = (usage: WorkerUsage) => {
  * parked reason or latest post, and its turn time while it works; working ones first, the rest folded into `↓ N more`.
  * `approval` names the workers whose call pi-guards parked.
  */
-export function widgetLines(state: { title?: string; stall?: string; verification?: VerificationSummary; workers: readonly (OverviewWorker & { lastError?: string; startedAt?: string })[]; messages: readonly BoardMessage[]; usage?: Readonly<Record<string, WorkerUsage>> }, approval: ReadonlySet<string> = new Set(), nowMs = Date.now(), paint: (kind: WidgetKind, text: string) => string = (_kind, text) => text): string[] {
+export function widgetLines(state: { title?: string; stall?: string; verification?: readonly VerificationSummary[]; workers: readonly (OverviewWorker & { lastError?: string; startedAt?: string })[]; messages: readonly BoardMessage[]; usage?: Readonly<Record<string, WorkerUsage>> }, approval: ReadonlySet<string> = new Set(), nowMs = Date.now(), paint: (kind: WidgetKind, text: string) => string = (_kind, text) => text): string[] {
   const live = state.workers.filter((worker) => worker.status !== "stopped");
   if (!live.length) return [];
   const latest = state.messages.at(-1);
-  const head = `● Swarm(${oneLine(state.title ?? "swarm", 60)})  ${[...(state.stall ? [stallBadge(state.stall)] : []), ...(state.verification ? [verificationBadge(state.verification)] : []), ...(latest ? [`${latest.workerId}: ${oneLine(latest.text, 80)}`] : []), `${state.messages.length} posts`, "alt+s board · alt+x dismiss"].join(" · ")}`;
+  const head = `● Swarm(${oneLine(state.title ?? "swarm", 60)})  ${[...(state.stall ? [stallBadge(state.stall)] : []), ...(state.verification ?? []).map(verificationBadge), ...(latest ? [`${latest.workerId}: ${oneLine(latest.text, 80)}`] : []), `${state.messages.length} posts`, "alt+s board · alt+x dismiss"].join(" · ")}`;
   const stateOf = (worker: OverviewWorker) => worker.status === "working" && approval.has(worker.id) ? "approval" : displayStatus(worker);
   const rows = [...live].sort((a, b) => ORDER.indexOf(stateOf(a)) - ORDER.indexOf(stateOf(b))).map((worker) => {
     const label = stateOf(worker) as Exclude<ReturnType<typeof stateOf>, "stopped">, post = postOf(worker, state.messages);
