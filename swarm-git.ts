@@ -7,19 +7,25 @@ import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runt
 import { SHA_RE, Swarm, type SwarmState, snapshot } from "./swarm-state.ts";
 
 /** Git helpers for swarm worktrees and the integration branch. */
-export const git = promisify(execFile);
+const GIT_TIMEOUT_MS = 30_000;
+const GIT_MAX_BUFFER = 8 * 1024 * 1024;
+const execFileAsync = promisify(execFile);
+export type GitExecOptions = { signal?: AbortSignal; timeout?: number; maxBuffer?: number };
+export const git = (file: string, args: readonly string[], options: { cwd: string } & GitExecOptions) =>
+  execFileAsync(file, args, { ...options, timeout: options.timeout ?? GIT_TIMEOUT_MS, maxBuffer: options.maxBuffer ?? GIT_MAX_BUFFER });
 export const runGit = async (dir: string, ...args: string[]) => (await git("git", args, { cwd: dir })).stdout.trim();
+export const runGitWith = async (dir: string, args: readonly string[], options?: GitExecOptions) => (await git("git", args, { cwd: dir, ...options })).stdout.trim();
 export function checkBranchName(branch: string) {
   if (!branch || branch.startsWith("-") || branch.includes("..") || /\s/.test(branch) || /[\u0000-\u001f\u007f~^:?*\[\\]/.test(branch) || branch.endsWith(".") || branch.endsWith("/") || branch.endsWith(".lock")) {
     throw new Error(`Invalid branch name: ${JSON.stringify(branch)}`);
   }
 }
-export async function branchExists(repoTop: string, branch: string): Promise<boolean> {
-  try { await runGit(repoTop, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`); return true; }
+export async function branchExists(repoTop: string, branch: string, signal?: AbortSignal): Promise<boolean> {
+  try { await runGitWith(repoTop, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], { signal }); return true; }
   catch { return false; }
 }
-export async function findWorktreeForBranch(repoTop: string, branch: string): Promise<string | undefined> {
-  const raw = await runGit(repoTop, "worktree", "list", "--porcelain");
+export async function findWorktreeForBranch(repoTop: string, branch: string, signal?: AbortSignal): Promise<string | undefined> {
+  const raw = await runGitWith(repoTop, ["worktree", "list", "--porcelain"], { signal });
   const fullRef = `refs/heads/${branch}`;
   let currentPath: string | undefined, currentBranch: string | undefined;
   for (const line of [...raw.split("\n"), ""]) {
@@ -33,14 +39,14 @@ export async function findWorktreeForBranch(repoTop: string, branch: string): Pr
   return undefined;
 }
 /** Refreshes `doc.integration.headSha` from real git when `doc.integration` is present so direct commits flip verification status to `stale`. */
-export async function refreshIntegration(runtime: DurableRuntime, cwd: string | undefined): Promise<SwarmState> {
+export async function refreshIntegration(runtime: DurableRuntime, cwd: string | undefined, signal?: AbortSignal): Promise<SwarmState> {
   const current = await snapshot(runtime);
   if (!current.integration || !cwd) return current;
   let headSha: string;
   try {
     const here = await realpath(cwd);
-    const repoTop = await runGit(here, "rev-parse", "--show-toplevel");
-    headSha = await runGit(repoTop, "rev-parse", "--verify", `refs/heads/${current.integration.branch}^{commit}`);
+    const repoTop = await runGitWith(here, ["rev-parse", "--show-toplevel"], { signal });
+    headSha = await runGitWith(repoTop, ["rev-parse", "--verify", `refs/heads/${current.integration.branch}^{commit}`], { signal });
   } catch { return current; }
   if (!headSha || headSha === current.integration.headSha) return current;
   await runtime.harness.commit(async (tx) => {
@@ -50,18 +56,18 @@ export async function refreshIntegration(runtime: DurableRuntime, cwd: string | 
   return await snapshot(runtime);
 }
 /** Creates a clean detached worktree at `sha` beside the repository for independent verification. */
-export async function createDetachedWorktree(cwd: string, name: string, sha: string) {
+export async function createDetachedWorktree(cwd: string, name: string, sha: string, signal?: AbortSignal) {
   if (!SHA_RE.test(sha)) throw new Error(`Invalid commit SHA: ${JSON.stringify(sha)}`);
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) || name.includes("..") || /[.]$|[.]lock$/.test(name)) throw new Error(`worktree name must be one path segment of letters, digits, ., _ or -: ${JSON.stringify(name)}`);
   const here = await realpath(cwd);
-  const top = await runGit(here, "rev-parse", "--show-toplevel");
-  const fullSha = await runGit(top, "rev-parse", "--verify", `${sha}^{commit}`);
+  const top = await runGitWith(here, ["rev-parse", "--show-toplevel"], { signal });
+  const fullSha = await runGitWith(top, ["rev-parse", "--verify", `${sha}^{commit}`], { signal });
   const base = join(dirname(top), `${basename(top)}.swarm-worktrees`);
   const path = join(base, name);
   const inside = relative(base, path);
   if (!inside || inside.startsWith("..") || isAbsolute(inside)) throw new Error(`worktree path leaves ${base}: ${path}`);
   await mkdir(base, { recursive: true });
-  await runGit(top, "worktree", "add", "--detach", path, fullSha);
+  await runGitWith(top, ["worktree", "add", "--detach", path, fullSha], { signal });
   return {
     cwd: join(path, relative(top, here)),
     path,

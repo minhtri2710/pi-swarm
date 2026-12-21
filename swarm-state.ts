@@ -1,4 +1,5 @@
-import { Type } from "typebox";
+import { Type, type TUnsafe } from "typebox";
+import { StringEnum } from "@earendil-works/pi-ai";
 import { type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
@@ -42,12 +43,14 @@ export const MAX_BRIEF = 7_950;
 const MAX_WAIT_MS = 120_000;
 export const waitMs = (timeoutMs: number | undefined) => Math.min(timeoutMs ?? 30000, MAX_WAIT_MS);
 export const SHA_RE = /^[0-9a-f]{7,40}$/i;
-export const postKindSchema = Type.Union([Type.Literal("brief"), Type.Literal("evidence"), Type.Literal("hypothesis"), Type.Literal("contract"), Type.Literal("blocker"), Type.Literal("review"), Type.Literal("fix"), Type.Literal("result")]);
+/** `StringEnum` typed for TypeBox's `Static<...>` outside Pi's extension virtual module shim. */
+export const stringEnum = <const T extends readonly string[]>(values: T, options?: { description?: string; default?: T[number] }): TUnsafe<T[number]> => StringEnum(values, options) as unknown as TUnsafe<T[number]>;
+export const postKindSchema = stringEnum(POST_KINDS);
 export const postSourceSchema = Type.Object({ file: Type.Optional(Type.String({ minLength: 1, maxLength: 300 })), line: Type.Optional(Type.Integer({ minimum: 1 })), commit: Type.Optional(Type.String({ minLength: 7, maxLength: 40 })), check: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })), exitCode: Type.Optional(Type.Integer()) });
 export const shaSchema = Type.String({ minLength: 7, maxLength: 40, pattern: "^[0-9a-fA-F]{7,40}$" });
-export const verdictSchema = Type.Union([Type.Literal("pass"), Type.Literal("fail")]);
+export const verdictSchema = stringEnum(["pass", "fail"]);
 export const mentionsOnly = Type.Optional(Type.Boolean({ description: "read, wait, park: only posts that name you or @all (default true for park)" }));
-export const stateSchema = Type.Object({ mentionsOnly, action: Type.Union([Type.Literal("post"), Type.Literal("read"), Type.Literal("wait"), Type.Literal("park"), Type.Literal("status"), Type.Literal("verify")]), text: Type.Optional(Type.String({ maxLength: 8000 })), summary: Type.Optional(Type.String({ maxLength: 8000, description: "verify: concise verification summary (alias for text)" })), since: Type.Optional(Type.Integer({ minimum: 0, description: "read: only posts after this number; without it, the posts you have not read, and 0 is the whole board. wait/park: start after this number" })), timeoutMs: Type.Optional(Type.Integer({ minimum: 100, description: "wait: at most 120000; a longer wait ends then" })), reason: Type.Optional(Type.String({ maxLength: 200, description: "park, wait: short reason why the worker is waiting" })), kind: Type.Optional(postKindSchema), kinds: Type.Optional(Type.Array(postKindSchema, { minItems: 1, maxItems: POST_KINDS.length, description: "read: only posts of these kinds" })), sources: Type.Optional(Type.Array(postSourceSchema, { maxItems: 32, description: "post, verify: structured evidence citations" })), sha: Type.Optional(shaSchema), verdict: Type.Optional(verdictSchema), checks: Type.Optional(Type.Array(Type.String({ maxLength: 200 }), { maxItems: 32, description: "verify: checks run" })) });
+export const stateSchema = Type.Object({ mentionsOnly, action: stringEnum(["post", "read", "wait", "park", "status", "verify"]), text: Type.Optional(Type.String({ maxLength: 8000 })), summary: Type.Optional(Type.String({ maxLength: 8000, description: "verify: concise verification summary (alias for text)" })), since: Type.Optional(Type.Integer({ minimum: 0, description: "read: only posts after this number; without it, the posts you have not read, and 0 is the whole board. wait/park: start after this number" })), timeoutMs: Type.Optional(Type.Integer({ minimum: 100, description: "wait: at most 120000; a longer wait ends then" })), reason: Type.Optional(Type.String({ maxLength: 200, description: "park, wait: short reason why the worker is waiting" })), kind: Type.Optional(postKindSchema), kinds: Type.Optional(Type.Array(postKindSchema, { minItems: 1, maxItems: POST_KINDS.length, description: "read: only posts of these kinds" })), sources: Type.Optional(Type.Array(postSourceSchema, { maxItems: 32, description: "post, verify: structured evidence citations" })), sha: Type.Optional(shaSchema), verdict: Type.Optional(verdictSchema), checks: Type.Optional(Type.Array(Type.String({ maxLength: 200 }), { maxItems: 32, description: "verify: checks run" })) });
 /**
  * `openStall`: the stall the last check found, and since when it names that member; `lastCheck`: when the stall rules last ran; `redrawStatus`: redraws the status bar and widget.
  * `usage`: each worker's spend and context by id, as the widget last loaded it; `waits`: the coordinator's open board waits; `seen`: posts a read, wait or follow-up showed the coordinator in this

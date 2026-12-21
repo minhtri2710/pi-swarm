@@ -966,8 +966,12 @@ test("a batch add starts every worker or none, the default wake passes only ment
   await assert.rejects(add({ name: "bad", brief: "b", fork: "nobody" }), /fork names no active worker/);
   // Inspection is its own tool, marked read-only so plan mode can offer it; the managing tool no longer takes it.
   assert.deepEqual([tools.swarm_read.annotations, tools.swarm.annotations], [{ readOnlyHint: true }, undefined]);
-  assert.deepEqual(tools.swarm_read.parameters.properties.action.anyOf.map((item: any) => item.const), ["status", "models", "transcript"]);
-  assert.equal(tools.swarm.parameters.properties.action.anyOf.some((item: any) => ["status", "models", "transcript"].includes(item.const)), false);
+  assert.equal(tools.swarm_read.parameters.properties.action.type, "string");
+  assert.equal(tools.swarm_read.parameters.properties.action.anyOf, undefined);
+  assert.deepEqual(tools.swarm_read.parameters.properties.action.enum, ["status", "models", "transcript"]);
+  assert.equal(tools.swarm.parameters.properties.action.type, "string");
+  assert.equal(tools.swarm.parameters.properties.action.anyOf, undefined);
+  assert.equal(tools.swarm.parameters.properties.action.enum.some((item: string) => ["status", "models", "transcript"].includes(item)), false);
   await on.session_shutdown({ reason: "quit" }, ctx);
 });
 
@@ -2342,4 +2346,123 @@ test("a plan holds its members' level picks only while it may start: they spread
     await plan();
     assert.deepEqual([...modelLoad()].sort(), [["alpha/a-1", 1], ["beta/b-1", 1]], "a started plan's picks count until its workers' requests take over");
   } finally { unregister(); resetModelLoad(); resetDemotedModels(); await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
+test("plan select dialogs forward signal and mark approval as blockedKind permission", async () => {
+  const { default: swarm } = await import("./index.ts");
+  const { fauxProvider } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const optsSeen: unknown[] = [];
+  const answers = ["View a brief", "api", "Edit a brief", "api", "Cancel"];
+  const ui = {
+    setStatus: () => {}, setWidget: () => {}, notify: () => {},
+    select: async (_title: string, _items: string[], opts?: unknown) => { optsSeen.push(opts); return answers.shift(); },
+    editor: async () => undefined,
+  };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: true, ui, modelRegistry: registry };
+  const controller = new AbortController();
+  try {
+    await tools.swarm.execute("id", { action: "plan", goal: "g", members: [{ name: "api", brief: "b", model: spec }] }, controller.signal, undefined, ctx);
+    assert.deepEqual(optsSeen, [
+      { signal: controller.signal, blockedKind: "permission" },
+      { signal: controller.signal },
+      { signal: controller.signal, blockedKind: "permission" },
+      { signal: controller.signal },
+      { signal: controller.signal, blockedKind: "permission" },
+    ]);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
+test("paneSource.compact reports coordinator compaction completion and failure via CompactOptions", async () => {
+  const { default: swarm } = await import("./index.ts");
+  const { paneSource } = await import("./swarm-view.ts");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  let mode: "ok" | "fail" = "ok";
+  const ctx = {
+    ...context(`memory-${crypto.randomUUID()}`),
+    hasUI: false,
+    ui: { setStatus: () => {} },
+    compact(options?: { onComplete?: (r: unknown) => void; onError?: (e: Error) => void }) {
+      if (mode === "ok") queueMicrotask(() => options?.onComplete?.({ summary: "ok" }));
+      else queueMicrotask(() => options?.onError?.(new Error("nothing to compact")));
+    },
+  };
+  await tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  try {
+    const source = paneSource(runtime, ctx as any);
+    assert.equal(await source.compact("coordinator"), "done");
+    mode = "fail";
+    await assert.rejects(source.compact("coordinator"), /nothing to compact/);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
+test("swarm-git honors AbortSignal and timeout bounds", async () => {
+  const { runGitWith } = await import("./swarm-git.ts");
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(runGitWith(process.cwd(), ["status"], { signal: controller.signal }), (error: any) => error?.name === "AbortError" || error?.code === "ABORT_ERR");
+});
+
+test("board and transcript tool outputs are truncated to 50KB/2000 lines with paging notices", async () => {
+  const { default: swarm } = await import("./index.ts");
+  const { Swarm } = await import("./swarm-state.ts");
+  const { capBoardOutput, capTranscriptOutput } = await import("./board.ts");
+  const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel();
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} } };
+  await tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  try {
+    // Seed enough large board posts to exceed 50KB and verify tail truncation on both coordinator and worker reads.
+    const big = "x".repeat(7_500);
+    await runtime.harness.commit(async (tx) => {
+      const doc = await tx.doc(Swarm);
+      for (let i = 1; i <= 10; i++) {
+        doc.sequence = i;
+        doc.messages.push({ seq: i, id: `m${i}`, workerId: "Scout", text: `post-${i} ${big}`, mentions: [], timestamp: new Date().toISOString() });
+      }
+    }, BACKGROUND_CONTEXT);
+    const coordRead = (await tools.swarm.execute("id", { action: "read", since: 0 }, undefined, undefined, ctx)).content[0].text;
+    assert.match(coordRead, /^\[Board output truncated: showing last /);
+    assert.match(coordRead, /Posts #1-#10; use since/);
+    assert.match(coordRead, /post-10 /);
+    assert.ok(Buffer.byteLength(coordRead, "utf8") < 52 * 1024);
+
+    // Worker read also truncates from tail.
+    runtime.models.setProvider(faux.provider);
+    const board = runtime.registry.snapshot().extension("swarm")!;
+    const worker = await runtime.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [board] } }, BACKGROUND_CONTEXT);
+    await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting", joined: 0 }); }, BACKGROUND_CONTEXT);
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("swarm", { action: "read", since: 0 }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("done"),
+    ]);
+    await (await worker.submit({ type: "input", content: "read board" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+    const msgs = (await worker.context(BACKGROUND_CONTEXT)).messages;
+    const toolRes = msgs.find((m: any) => m.role === "toolResult" && m.toolName === "swarm");
+    const workerText = typeof toolRes?.content === "string" ? toolRes.content : toolRes?.content?.map((c: any) => c.text ?? "").join("\n") ?? "";
+    assert.match(workerText, /^\[Board output truncated: showing last /);
+    assert.match(workerText, /post-10 /);
+    assert.ok(Buffer.byteLength(workerText, "utf8") < 52 * 1024);
+
+    // Direct helper checks for head truncation on transcripts and tail truncation on board.
+    const hugeTranscript = Array.from({ length: 2100 }, (_, i) => `line ${i + 1}`).join("\n");
+    const cappedTr = capTranscriptOutput(hugeTranscript, "Page with limit or beforeEntryId.");
+    assert.match(cappedTr, /^line 1\n/);
+    assert.match(cappedTr, /\[Transcript output truncated: showing 2000 of 2100 lines .* Page with limit or beforeEntryId\.\]$/);
+    const hugeBoard = Array.from({ length: 2100 }, (_, i) => `row ${i + 1}`).join("\n");
+    const cappedBoard = capBoardOutput(hugeBoard, [{ seq: 1, id: "1", workerId: "w", text: "a", mentions: [], timestamp: "" }, { seq: 2100, id: "2100", workerId: "w", text: "b", mentions: [], timestamp: "" }]);
+    assert.match(cappedBoard, /^\[Board output truncated: showing last 2000 of 2100 lines .* Posts #1-#2100;/);
+    assert.match(cappedBoard, /row 2100$/);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });

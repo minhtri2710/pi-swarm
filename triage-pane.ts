@@ -159,5 +159,5 @@ export async function openTriagePane(ctx: ExtensionContext, source: TriageSource
       invalidate() {},
       dispose() { closed = true; transcriptOn = false; syncTranscript(); unsubscribe(); },
     };
-  }, { overlay: true, overlayOptions: { anchor: "center", width: "90%", minWidth: 60, maxHeight: "90%", margin: 1 } });
+  }, { overlay: true, overlayOptions: { anchor: "center", width: "90%", minWidth: 60, maxHeight: "90%", margin: 1 }, blocked: { kind: "question", message: "Swarm stall triage" } });
 }

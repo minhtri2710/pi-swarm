@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { Type, type Static } from "typebox";
-import { type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead, truncateTail, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { configure, ConversationBusy, defineExtension, defineTool, type Conversation, type ConversationId, type SubmissionId, type TaskId, type ToolExecutionApi, type ToolPark } from "@earendil-works/pi-durable";
 import { processState } from "@minhtri2710/pi-durable-shared/process-state";
 import { fallbackModel, isTransientModelError, readLevels, reportModelFallback, TASK_LEVELS } from "@minhtri2710/pi-durable-shared/levels";
 import { codemodeSection as codemodeSectionFor } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { syncRuntimeModels, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
-import { boardBatch, boardLine, boardRow, boardView, reaches, describeFailure, displayStatus, evaluateStall, hasEvidenceSource, inferPostKind, loopOf, modelFamily, toolOutcomes, verificationBadge, verificationStatus, mentions, mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, type BoardMessage, type Loop, type PostMeta, type PostSource, type Stall, type VerificationRecord } from "./swarm-utils.ts";
+import { boardBatch, boardLine, boardRow, boardView, reaches, describeFailure, displayStatus, evaluateStall, hasEvidenceSource, inferPostKind, loopOf, modelFamily, providerOfSpec, toolOutcomes, verificationBadge, verificationStatus, mentions, mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, type BoardMessage, type Loop, type PostMeta, type PostSource, type Stall, type VerificationRecord } from "./swarm-utils.ts";
 import { BoardPosted, MAX_MESSAGES, type RuntimeRef, SHA_RE, Swarm, type SwarmState, type WaitCheckpoint, type Waiter, Waiters, type WorkerRecord, snapshot, stateSchema, waitMs } from "./swarm-state.ts";
 import { refreshIntegration } from "./swarm-git.ts";
 
@@ -314,6 +314,21 @@ export function recipientsOf(workers: readonly WorkerRecord[], message: BoardMes
 }
 type BoardResult = { output: string };
 export const formatRows = (rows: readonly BoardMessage[]) => rows.map(boardRow).join("\n");
+/** Caps board output to the built-in 50KB / 2000-line tool budget from the tail (newest posts kept), noting how to page with `since`. */
+export function capBoardOutput(text: string, rows: readonly BoardMessage[], options?: { maxLines?: number; maxBytes?: number }): string {
+  const truncated = truncateTail(text, { maxLines: options?.maxLines ?? DEFAULT_MAX_LINES, maxBytes: options?.maxBytes ?? DEFAULT_MAX_BYTES });
+  if (!truncated.truncated) return truncated.content;
+  const first = rows[0]?.seq, last = rows.at(-1)?.seq;
+  const range = first !== undefined && last !== undefined ? ` Posts #${first}-#${last}; use since (for example since: ${first}) or narrow with kinds/mentionsOnly.` : " Use since or narrow with kinds/mentionsOnly.";
+  return `[Board output truncated: showing last ${truncated.outputLines} of ${truncated.totalLines} lines (${formatSize(truncated.outputBytes)} of ${formatSize(truncated.totalBytes)}).${range}]\n${truncated.content}`;
+}
+/** Caps transcript output to the built-in 50KB / 2000-line tool budget from the head, noting how to page with `limit` / `beforeEntryId` / `entryId`. */
+export function capTranscriptOutput(text: string, hint: string, options?: { maxLines?: number; maxBytes?: number }): string {
+  const truncated = truncateHead(text, { maxLines: options?.maxLines ?? DEFAULT_MAX_LINES, maxBytes: options?.maxBytes ?? DEFAULT_MAX_BYTES });
+  if (!truncated.truncated) return truncated.content;
+  const notice = `[Transcript output truncated: showing ${truncated.outputLines} of ${truncated.totalLines} lines (${formatSize(truncated.outputBytes)} of ${formatSize(truncated.totalBytes)}). ${hint}]`;
+  return truncated.content ? `${truncated.content}\n\n${notice}` : notice;
+}
 /**
  * Ends a wait cancelled before it returned: the posts it took over from a steer go to its worker as one, unless the
  * worker was stopped, so a cancelled wait loses no message mentioning it.
@@ -377,7 +392,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
     const summary = (args.summary ?? args.text ?? "").trim();
     if (!summary) throw new Error("verify requires text or summary");
     ensureMonitor(ref);
-    await refreshIntegration(runtime, worker.cwd ?? ref.cwd);
+    await refreshIntegration(runtime, worker.cwd ?? ref.cwd, context.abortSignal);
     const { message, woken, workers, verification } = await appendMessage(runtime, worker.name, summary, undefined, { kind: "review", sha: sha.toLowerCase(), verdict: args.verdict, sources: args.sources, checks: args.checks });
     toCoordinator(ref, message);
     await deliver(runtime, recipientsOf(workers, message, caller), message, woken, worker.name);
@@ -408,7 +423,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
   if (args.action === "read") {
     const rows = selectMessages(state.messages, since, undefined, view);
     await markRead(rows);
-    return { output: formatRows(rows) || "No new board messages." };
+    return { output: rows.length ? capBoardOutput(formatRows(rows), rows) : "No new board messages." };
   }
   if (api.wake) {
     const { cursor } = api.checkpoint as WaitCheckpoint;
@@ -423,7 +438,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
       return { messages: rows.map((message) => ({ ...message, mentions: [...message.mentions] })), nextWaiters: parked.waiters.map((waiter) => ({ ...waiter })) };
     }, context);
     applyWaiters(ref, nextWaiters);
-    return { output: formatRows(messages) || (isPark ? "Wait ended." : "Wait timed out.") };
+    return { output: messages.length ? capBoardOutput(formatRows(messages), messages) : (isPark ? "Wait ended." : "Wait timed out.") };
   }
   const cursor = args.since ?? state.sequence;
   const reason = args.reason?.trim() || undefined;
@@ -442,7 +457,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
     if (!parked.waiters.some((waiter) => waiter.taskId === api.taskId)) parked.waiters.push({ taskId: api.taskId, cursor, ...(worker ? { name: worker.name, conversationId: worker.conversationId } : {}), ...(effectiveMentionsOnly && worker ? { mentionsOnly: true as const } : {}), ...(isPark ? { indefinite: true as const } : {}), ...(reason ? { reason } : {}) });
     return { ready: [] as BoardMessage[], nextWaiters: parked.waiters.map((waiter) => ({ ...waiter })) };
   }, context);
-  if (ready.length) return { output: formatRows(ready) };
+  if (ready.length) return { output: capBoardOutput(formatRows(ready), ready) };
   if (nextWaiters) applyWaiters(ref, nextWaiters);
   if (isPark) return { kind: "sleep", checkpoint: { cursor }, signals: [BoardPosted.key("board")] };
   return { kind: "sleep", checkpoint: { cursor }, signals: [BoardPosted.key("board")], until: api.now() + waitMs(args.timeoutMs) };
@@ -561,5 +576,4 @@ export async function settleWorker(runtime: DurableRuntime, worker: WorkerRecord
     runtime.settling.delete(submissionId);
   }
 }
-/** Provider prefix of a `provider/id` model spec. */
-export const providerOfSpec = (spec: string) => { const idx = spec.indexOf("/"); return idx > 0 ? spec.slice(0, idx) : spec; };
+

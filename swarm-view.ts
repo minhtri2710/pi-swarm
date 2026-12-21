@@ -276,7 +276,14 @@ export function paneSource(runtime: DurableRuntime, ctx: ExtensionContext): Pane
       return `#${message.seq}`;
     },
     async compact(key: string) {
-      if (key === "coordinator") { ctx.compact(); return "started"; }
+      if (key === "coordinator") {
+        return await new Promise<string>((resolve, reject) => {
+          ctx.compact({
+            onComplete: () => resolve("done"),
+            onError: (error) => reject(error),
+          });
+        });
+      }
       const worker = await activeWorker(runtime, key), conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
       if (!conversation) throw new Error(`Worker ${worker.name} conversation is missing`);
       await conversation.compact(undefined, BACKGROUND_CONTEXT);
