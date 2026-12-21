@@ -1225,15 +1225,46 @@ test("a worker sets the status of its own tasks only, and sees them in its statu
     return JSON.stringify((await conversation.context(BACKGROUND_CONTEXT)).messages);
   };
   const seen = await turn(scout, [{ action: "task", taskId: "t2", taskStatus: "done" }, { action: "task", taskId: "nope", taskStatus: "done" }]);
-  assert.match(seen, /Task t2 belongs to Coder/);
-  assert.match(seen, /No task nope; yours: t1/);
+  // A task of another worker and one that does not exist are refused alike, so a guess learns no owner.
+  assert.equal(seen.match(/No task t2 of yours; yours: t1/g)?.length, 1);
+  assert.equal(seen.match(/No task nope of yours; yours: t1/g)?.length, 1);
+  assert.doesNotMatch(seen, /Coder/);
   assert.deepEqual((await snapshot(ref.value)).tasks!.map((item) => item.status), ["open", "open"]);
   const own = await turn(scout, [{ action: "task", taskId: "t1", taskStatus: "review" }, { action: "status" }]);
   assert.match(own, /t1 · g · review · @Scout · Map/);
   assert.match(own, /Your tasks:/);
   assert.doesNotMatch(own, /Your tasks:[^"]*t2 ·/);
   assert.deepEqual((await snapshot(ref.value)).tasks!.map((item) => item.status), ["review", "open"]);
+  // A stopped worker's conversation cannot move the task of its same-name replacement.
+  await harness.commit(async (tx) => {
+    const doc = await tx.doc(Swarm);
+    doc.workers.find((item) => item.id === "w1")!.status = "stopped";
+    doc.workers.push({ id: "w3", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: coder.id + 1000, submissionId: 0, status: "waiting" });
+  }, BACKGROUND_CONTEXT);
+  assert.match(await turn(scout, [{ action: "task", taskId: "t1", taskStatus: "done" }]), /Only an active swarm worker/);
+  assert.equal((await snapshot(ref.value)).tasks![0].status, "review");
   await harness.close(BACKGROUND_CONTEXT);
+});
+
+test("a task batch too long for one post is split under the cap", async () => {
+  const { default: swarm } = await import("./index.ts"); const { snapshot, Swarm } = await import("./swarm-state.ts");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), hasUI: false, ui: { setStatus: () => {} }, modelRegistry: { getAll: () => [], getProvider: () => undefined } };
+  const run = (params: object) => tools.swarm.execute("id", params, undefined, undefined, ctx);
+  try {
+    await run({ action: "overview", goal: "g", groups: [{ id: "build", title: "Build" }] });
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Lead", model: "m", thinking: "off", brief: "b", conversationId: 0, submissionId: 0, status: "waiting" }); }, BACKGROUND_CONTEXT);
+    const item = (index: number) => ({ id: `task-${String(index).padStart(2, "0")}-${"i".repeat(30)}`, title: "T".repeat(200), group: "build", owner: "lead" });
+    await run({ action: "task", items: Array.from({ length: 32 }, (_, index) => item(index)) });
+    const state = await snapshot(runtime);
+    assert.equal(state.tasks!.length, 32);
+    const posts = state.messages.filter((message) => message.text.startsWith("@Lead tasks:"));
+    assert.ok(posts.length > 1 && posts.every((post) => post.text.length <= 8000));
+    assert.equal(posts.map((post) => post.text).join("\n").match(/task-\d\d-/g)!.length, 32, "every task is in some post");
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });
 
 test("a post that finds a parked wait already ended keeps the entry that holds earlier posts, so its cancel still hands them over", async () => {

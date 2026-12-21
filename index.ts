@@ -18,8 +18,8 @@ import { MODEL_THINKING_LEVELS } from "@earendil-works/pi-ai/providers/model-sch
 import { parseJsonStringArguments } from "@minhtri2710/pi-durable-shared/tool-arguments";
 import { flushDurableUsage, getDurableRuntime, hasDurableRuntime, isOpen, workerCodingTools } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { durableTraces } from "@minhtri2710/pi-durable-shared/session-store";
-import { BRIEF_DISCIPLINE, PEER_PREFIX, POST_KINDS, boardRow, expandBatch, modelFamily, providerOfSpec, verificationBadge, verificationStatus, normalizeOverview, overview, overviewOf, openRequiredTasks, applyTaskItems, taskLine, TASK_STATUSES, planCard, planLine, type PlanMember, selectMessages, type BoardMessage } from "./swarm-utils.ts";
-import { MAX_BRIEF, MAX_WORKERS, type RuntimeRef, SHA_RE, Swarm, Waiters, type WorkerRecord, mentionsOnly, postKindSchema, postSourceSchema, shaSchema, snapshot, stringEnum, verdictSchema, waitMs } from "./swarm-state.ts";
+import { BRIEF_DISCIPLINE, PEER_PREFIX, POST_KINDS, boardRow, expandBatch, modelFamily, providerOfSpec, verificationBadge, verificationStatus, normalizeOverview, overview, overviewOf, openRequiredTasks, applyTaskItems, taskPosts, taskLine, TASK_STATUSES, planCard, planLine, type PlanMember, selectMessages, type BoardMessage } from "./swarm-utils.ts";
+import { MAX_BRIEF, MAX_POST_LENGTH, MAX_WORKERS, type RuntimeRef, SHA_RE, Swarm, Waiters, type WorkerRecord, mentionsOnly, postKindSchema, postSourceSchema, shaSchema, snapshot, stringEnum, verdictSchema, waitMs } from "./swarm-state.ts";
 import { openBoardPane, openTriage, parkedOf, statusView, stopSwarmStatus, syncWidget, transcriptEntries, transcriptLine, usageLines, usageOf, workerStatus } from "./swarm-view.ts";
 import { admitBrief, appendMessage, capBoardOutput, capTranscriptOutput, deliver, ensureMonitor, flushToCoordinator, formatRows, markSeen, nextBoardRows, noteRead, parkedReasonsMap, recipientsOf, reclaimWaiter, refFor, refs, settleWorker, submitToWorker, withParkedReason } from "./board.ts";
 import { refreshIntegration, resolveRepoDir } from "./swarm-git.ts";
@@ -350,18 +350,19 @@ export default function (pi: ExtensionAPI) {
           return { content: [{ type: "text", text: `Overview set: ${next.goal} · ${done} of ${total} tasks done in ${next.groups.length} groups` }], details: { overview: shown } };
         }
         case "task": {
-          const changed = await runtime.harness.commit(async (tx) => {
+          const { changed, posts } = await runtime.harness.commit(async (tx) => {
             const doc = await tx.doc(Swarm);
             if (!doc.overview) throw new Error("task requires an overview: set the groups with overview first");
             const result = applyTaskItems(doc.tasks ?? [], params.items, new Set(doc.overview.groups.map((group) => group.id)), doc.workers.filter((item) => item.status !== "stopped").map((item) => item.name));
+            // Built inside the commit: a post that cannot be made undoes the tasks too.
+            const posts = taskPosts(result.changed, MAX_POST_LENGTH);
             doc.tasks = result.tasks;
-            return result.changed.map((task) => ({ ...task }));
+            return { changed: result.changed.map((task) => ({ ...task })), posts };
           }, BACKGROUND_CONTEXT);
           // Each owner is told its tasks as one board post, which wakes it and shows every peer who owns what.
           const delivered: string[] = [];
-          for (const owner of new Set(changed.map((task) => task.owner))) {
-            const mine = changed.filter((task) => task.owner === owner);
-            const { message, woken, workers } = await appendMessage(runtime, "coordinator", `@${owner} tasks:\n${mine.map(taskLine).join("\n")}\nSet the status of your own with swarm action: "task", taskId, taskStatus.`);
+          for (const post of posts) {
+            const { message, woken, workers } = await appendMessage(runtime, "coordinator", post.text);
             delivered.push(...await deliver(runtime, recipientsOf(workers, message), message, woken, "coordinator"));
           }
           const latest = await snapshot(runtime), open = openRequiredTasks(latest).length;

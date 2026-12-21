@@ -391,9 +391,12 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
     if (!worker) throw new Error("Only swarm workers can update tasks");
     // Checked and written in one commit: only the owner moves a task, and only its status.
     const task = await runtime.harness.commit(async (tx) => {
-      const doc = await tx.doc(Swarm), own = doc.tasks?.find((item) => item.id === args.taskId);
-      if (!own) throw new Error(`No task ${args.taskId ?? ""}; yours: ${doc.tasks?.filter((item) => item.owner.toLowerCase() === worker.name.toLowerCase()).map((item) => item.id).join(", ") || "none"}`);
-      if (own.owner.toLowerCase() !== worker.name.toLowerCase()) throw new Error(`Task ${own.id} belongs to ${own.owner}; only its owner sets its status`);
+      // The caller is the active worker of this conversation now, not the one the snapshot saw: a stopped worker's same-name replacement owns its tasks.
+      const doc = await tx.doc(Swarm), active = doc.workers.find((item) => item.conversationId === caller && item.status !== "stopped");
+      if (!active) throw new Error("Only an active swarm worker can update tasks");
+      const mine = (doc.tasks ?? []).filter((item) => item.owner.toLowerCase() === active.name.toLowerCase()), own = mine.find((item) => item.id === args.taskId);
+      // A task that is not yours is refused as one that does not exist: its owner stays unknown to a guess.
+      if (!own) throw new Error(`No task ${args.taskId ?? ""} of yours; yours: ${mine.map((item) => item.id).join(", ") || "none"}`);
       if (!args.taskStatus) throw new Error("task requires taskStatus");
       own.status = args.taskStatus;
       return { ...own };

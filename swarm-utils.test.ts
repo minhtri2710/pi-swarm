@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { POST_KINDS, inferPostKind, hasEvidenceSource, verificationStatus, verificationBadge, boardRow, isPaused, displayStatus, statusBar, loopOf, stallRules, toolOutcomes, waitEdges, waitersOn, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, modelFamily, overview, planCard, reaches, boardView, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, BRIEF_DISCIPLINE, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type SwarmTask, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, overviewOf, openRequiredTasks, applyTaskItems, widgetLines, formatTokens, formatCost, contextPercent, contextLevel, usageText } from "./swarm-utils.ts";
+import { POST_KINDS, inferPostKind, hasEvidenceSource, verificationStatus, verificationBadge, boardRow, isPaused, displayStatus, statusBar, loopOf, stallRules, toolOutcomes, waitEdges, waitersOn, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, modelFamily, overview, planCard, reaches, boardView, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, BRIEF_DISCIPLINE, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type SwarmTask, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, overviewOf, openRequiredTasks, applyTaskItems, taskPosts, widgetLines, formatTokens, formatCost, contextPercent, contextLevel, usageText } from "./swarm-utils.ts";
 
 const rows = [
   { seq: 1, id: "a", workerId: "lead", text: "hello", mentions: ["worker"], timestamp: "now" },
@@ -355,6 +355,23 @@ test("task items create a task with an owner, change only the fields given, and 
   assert.throws(() => applyTaskItems(made.tasks, [{ id: "t1", status: "finished" }], groups, owners), /status is one of/);
   assert.throws(() => applyTaskItems(made.tasks, [{ id: "t1", dependsOn: ["ghost"] }], groups, owners), /depends on ghost/);
   assert.throws(() => applyTaskItems(made.tasks, [{ id: "t1" }, { id: "t1" }], groups, owners), /Duplicate/);
+});
+
+test("task dependencies may not form a cycle, however long", () => {
+  const groups = new Set(["g1"]), owners = ["Builder"];
+  const chain = applyTaskItems([], [{ id: "a", title: "a", group: "g1", owner: "builder" }, { id: "b", title: "b", group: "g1", owner: "builder", dependsOn: ["a"] }, { id: "c", title: "c", group: "g1", owner: "builder", dependsOn: ["a", "b"] }], groups, owners);
+  assert.equal(chain.tasks.length, 3, "a diamond is no cycle");
+  assert.throws(() => applyTaskItems(chain.tasks, [{ id: "a", dependsOn: ["c"] }], groups, owners), /cycle/);
+  assert.throws(() => applyTaskItems(chain.tasks, [{ id: "a", dependsOn: ["b"] }], groups, owners), /cycle/);
+});
+
+test("task posts hold one owner's tasks each and split under the cap, never losing a line", () => {
+  const tasks = Array.from({ length: 10 }, (_, index) => task(`t${index}`, { title: "T".repeat(100), owner: index % 2 ? "coder" : "builder" }));
+  const posts = taskPosts(tasks, 400);
+  assert.ok(posts.every((post) => post.text.length <= 400 && post.text.startsWith(`@${post.owner} tasks:`)));
+  assert.ok(new Set(posts.map((post) => post.owner)).size === 2 && posts.length > 2);
+  assert.equal(posts.map((post) => post.text).join("\n").match(/ · T{100}/g)!.length, 10);
+  assert.throws(() => taskPosts([task("x", { title: "T".repeat(500) })], 400), /too long/);
 });
 
 test("an overview is refused for an empty goal, too many or duplicate groups, and an empty title", () => {

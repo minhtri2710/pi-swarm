@@ -579,7 +579,32 @@ export function applyTaskItems(current: readonly SwarmTask[], items: unknown, gr
   });
   if (tasks.length > MAX_TASKS) throw new Error(`The swarm holds at most ${MAX_TASKS} tasks`);
   for (const task of tasks) for (const dependency of task.dependsOn ?? []) if (dependency === task.id || !tasks.some((other) => other.id === dependency)) throw new Error(`Task ${task.id} depends on ${dependency}, which is not another task`);
+  const byId = new Map(tasks.map((task) => [task.id, task])), state = new Map<string, "walking" | "done">();
+  const walk = (id: string, path: string[]) => {
+    if (state.get(id) === "done") return;
+    if (state.get(id) === "walking") throw new Error(`Tasks depend on each other in a cycle: ${[...path.slice(path.indexOf(id)), id].join(" -> ")}`);
+    state.set(id, "walking");
+    for (const dependency of byId.get(id)!.dependsOn ?? []) walk(dependency, [...path, id]);
+    state.set(id, "done");
+  };
+  for (const task of tasks) walk(task.id, []);
   return { tasks, changed };
+}
+/** One post per owner for its `tasks`, split into several when the lines would pass `maxLength`; throws when one line alone cannot fit. */
+export function taskPosts(tasks: readonly SwarmTask[], maxLength: number): { owner: string; text: string }[] {
+  const head = (owner: string) => `@${owner} tasks:\n`, tail = '\nSet the status of your own with swarm action: "task", taskId, taskStatus.';
+  const posts: { owner: string; text: string }[] = [];
+  for (const owner of new Set(tasks.map((task) => task.owner))) {
+    let lines: string[] = [];
+    const flush = () => { if (lines.length) posts.push({ owner, text: head(owner) + lines.join("\n") + tail }); lines = []; };
+    for (const line of tasks.filter((task) => task.owner === owner).map(taskLine)) {
+      if (head(owner).length + line.length + tail.length > maxLength) throw new Error(`Task line for ${owner} is too long to post`);
+      if (head(owner).length + [...lines, line].join("\n").length + tail.length > maxLength) flush();
+      lines.push(line);
+    }
+    flush();
+  }
+  return posts;
 }
 
 /** `just now`, `2m ago`, `1h ago`, `2d ago`; an unreadable time or one in the future reads `just now`. */
