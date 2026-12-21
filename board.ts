@@ -130,7 +130,7 @@ export function withParkedReason(workers: readonly WorkerRecord[], parkedMap: Re
 }
 /** What the stall rules weigh: the board, who is parked in a board wait, and each working worker's loop. */
 export async function stallInput(ref: RuntimeRef, runtime: DurableRuntime) {
-  const state = await snapshot(runtime), parked = await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT), loops = await loopsOf(runtime, state.workers);
+  const state = await refreshIntegration(runtime, ref.cwd), parked = await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT), loops = await loopsOf(runtime, state.workers);
   const sequence = Math.max(0, ...state.messages.filter((message) => message.workerId !== "monitor").map((message) => message.seq));
   ref.lastCheck = new Date().toISOString();
   const parkedMap = parkedReasonsMap(parked?.waiters);

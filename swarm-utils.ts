@@ -235,11 +235,11 @@ export function loopOf(results: readonly ToolOutcome[]): Loop | undefined {
 type StallInput = { workers: readonly { id?: string; name: string; blind?: boolean; status: WorkerSubmission["status"]; lastError?: string; joined?: number; lastPostSeq?: number; loop?: Loop }[]; messages: readonly BoardMessage[]; sequence: number; coordinatorLastReadSeq: number; coordinatorSeen: readonly number[]; coordinatorBusy: boolean; waiting: ReadonlySet<string>; overview?: SwarmOverview; integration?: IntegrationState; verifications?: readonly VerificationRecord[] };
 /** `subject`: the member that is stuck; `escalate`: the coordinator's note for when the member a ping names was reminded once and still has not answered. */
 export type Stall = { target: string; subject: string; sig: string; text: string; escalate?: string };
-/** True when the swarm's tracked work is finished: every overview group has `done === total` (with at least one task), or the latest verification for the current head is `verified`. */
+/** True when the swarm's tracked work is finished: every overview group has `done === total` (with at least one task), or the current integration head has a passing verification. A pass with no recorded head proves nothing about current work. */
 const isWorkDone = (input: Pick<StallInput, "overview" | "integration" | "verifications">) => {
   const groups = input.overview?.groups;
   if (groups?.length && groups.some((group) => group.total > 0) && groups.every((group) => group.done === group.total)) return true;
-  if (input.verifications?.length && verificationStatus(input.integration, input.verifications).state === "verified") return true;
+  if (input.integration?.headSha && input.verifications?.length && verificationStatus(input.integration, input.verifications).state === "verified") return true;
   return false;
 };
 /** Worker posts the coordinator has neither read nor been shown; monitor notes never count as unread. */
@@ -258,14 +258,14 @@ const unansweredPing = (worker: StallInput["workers"][number], messages: readonl
  */
 export function stallRules(input: StallInput): Map<string, string[]> {
   const rules = new Map<string, string[]>();
+  if (isWorkDone(input)) return rules;
   const add = (name: string, rule: string) => rules.set(name.toLowerCase(), [...rules.get(name.toLowerCase()) ?? [], rule]);
   const unread = unreadByCoordinator(input).length;
   if (unread) add("coordinator", `unread: ${unread} post${unread === 1 ? "" : "s"}`);
-  const done = isWorkDone(input);
   for (const worker of input.workers.filter((item) => item.status !== "stopped")) {
     if (worker.loop) add(worker.name, `looping: ${oneLine(worker.loop.tool, 64)} failed ${worker.loop.count}× in a row`);
     if (worker.status === "failed") add(worker.name, isPaused(worker) ? "paused" : "failed");
-    const ping = done ? undefined : unansweredPing(worker, input.messages);
+    const ping = unansweredPing(worker, input.messages);
     if (ping) add(worker.name, `unanswered: #${ping.seq}`);
   }
   return rules;
@@ -285,12 +285,13 @@ export function evaluateStall(input: StallInput): Stall | "dormant" | undefined 
   // A [done] ends the watch only if it came after the newest live worker joined: an earlier one belongs to earlier work.
   const joined = Math.max(0, ...live.map((worker) => worker.joined ?? 0));
   if (!live.length || input.messages.some((message) => message.seq > joined && message.workerId === "coordinator" && /\[done\]/i.test(message.text))) return "dormant";
+  // Finished work is checked before every alert: a loop or unread post then has nothing left to disturb.
+  if (isWorkDone(input)) return "dormant";
   const looping = live.find((worker) => worker.loop);
   if (looping) return { target: "coordinator", subject: looping.name, sig: `looping:${looping.name.toLowerCase()}:${looping.loop!.from}`, text: `@coordinator [stall] ${looping.name} is looping: ${oneLine(looping.loop!.tool, 64)} failed ${looping.loop!.count} times in a row with the same arguments; steer it (swarm post) or stop it.` };
   if (input.coordinatorBusy || live.some((worker) => worker.status === "working" && !input.waiting.has(worker.name.toLowerCase()))) return undefined;
   const unread = unreadByCoordinator(input);
   if (unread.length) return { target: "coordinator", subject: "coordinator", sig: `unread:${unread.at(-1)!.seq}`, text: `@coordinator [stall] unread board posts: ${unread.length > MAX_STALL_SEQS ? `${unread.length} posts, the newest #${unread.slice(-MAX_STALL_SEQS).map((message) => message.seq).join(", #")}` : `#${unread.map((message) => message.seq).join(", #")}`}.` };
-  if (isWorkDone(input)) return "dormant";
   const pings = live.flatMap((worker) => {
     const ping = unansweredPing(worker, input.messages);
     return ping ? [{ worker, ping }] : [];

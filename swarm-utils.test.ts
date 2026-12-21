@@ -665,3 +665,21 @@ test("P1.3 parked workers display as waiting across displayStatus, statusBar, wi
     "  api · working",
   ]);
 });
+
+test("work counts as done only for a verified current head or a nonempty finished overview, and done is checked before any alert", () => {
+  const ping = board([1, "coordinator", "@verifier please check"]);
+  const verifiedPass = [{ id: "v1", sha: "2222222", verifier: "verifier", verdict: "pass" as const, summary: "ok", at: "t" }];
+  // A pass with no integration head says nothing about current work: the ping stays.
+  assert.equal((stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, verifications: verifiedPass }) as Stall).sig, "mention:verifier:1");
+  assert.equal(stallRules({ workers: [{ name: "verifier", status: "waiting", joined: 0 }], messages: ping, sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), verifications: verifiedPass }).get("verifier")?.[0], "unanswered: #1");
+  // A valid 0/0 overview is not done.
+  assert.equal((stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, overview: { goal: "g", groups: [{ id: "a", title: "A", done: 0, total: 0 }] } }) as Stall).sig, "mention:verifier:1");
+  // A finished overview wins over unread worker posts and loops.
+  const done = { goal: "g", groups: [{ id: "a", title: "A", done: 1, total: 1 }] };
+  const unread = board([1, "builder", "finished"], [2, "coordinator", "@verifier please check"]);
+  assert.equal(stall({ messages: unread, sequence: 2, overview: done }), "dormant");
+  const looping = [{ name: "builder", status: "working" as const, joined: 0, loop: { tool: "bash", count: 3, from: 1 } }];
+  assert.notEqual(stall({ workers: looping, messages: ping, sequence: 1, coordinatorLastReadSeq: 1 }), "dormant");
+  assert.equal(stall({ workers: looping, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, overview: done }), "dormant");
+  assert.equal(stallRules({ workers: looping, messages: unread, sequence: 2, coordinatorLastReadSeq: 0, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), overview: done }).size, 0);
+});
