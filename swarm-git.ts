@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { constants } from "node:fs";
-import { cp, lstat, mkdir, realpath } from "node:fs/promises";
+import { cp, lstat, mkdir, readdir, realpath, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -166,11 +166,32 @@ export function runCheck(cwd: string, command: string, signal?: AbortSignal, tim
   });
 }
 /**
+ * Makes the copied \`node_modules\` at \`copy\` private. A link that resolves inside \`root\` (the checkout the copy is in)
+ * stays; one that leads out of it (an absolute link, or a relative one that escapes, as \`file:\` and workspace
+ * dependencies are) is replaced by a copy of what it led to in \`source\`, the tree \`copy\` was copied from, which is
+ * made private the same way. A link that cannot be read, or that leads back into a tree being copied, fails closed.
+ */
+async function privatizeLinks(copy: string, source: string, root: string, chain: ReadonlySet<string> = new Set()): Promise<void> {
+  for (const entry of await readdir(copy, { withFileTypes: true })) {
+    const at = join(copy, entry.name), from = join(source, entry.name);
+    if (entry.isDirectory()) { await privatizeLinks(at, from, root, chain); continue; }
+    if (!entry.isSymbolicLink()) continue;
+    const here = await realpath(at).catch(() => undefined);
+    if (here !== undefined && within(root, here)) continue;
+    const target = await realpath(from).catch((error: Error) => { throw new Error(`node_modules link ${at} cannot be read: ${error.message}`); });
+    if (chain.has(target) || [...chain].some((dir) => within(dir, target))) throw new Error(`node_modules link ${at} leads back into ${target}, a cycle`);
+    await rm(at);
+    await cp(target, at, { recursive: true, mode: constants.COPYFILE_FICLONE, verbatimSymlinks: true });
+    if ((await lstat(at)).isDirectory()) await privatizeLinks(at, target, root, new Set([...chain, target]));
+  }
+}
+const within = (dir: string, path: string) => path === dir || path.startsWith(dir + sep);
+/**
  * Runs `commands` in order in a clean detached worktree of `repo` at the full commit `sha`, made for the run and
  * removed after it, stopping at the first that does not exit 0. The repository's top-level `node_modules`, when it has
  * one and the commit does not track it, is cloned in (a copy-on-write clone where the file system has them), so checks
  * need no install and cannot change the repository's own. A check that leaves a tracked or untracked change in the
- * checkout (`node_modules` aside) fails the verify, as later checks would test something else. The checkout is removed
+ * checkout (`node_modules` aside) fails the verify, as later checks would test something else. Links in the copy that lead out of the checkout are replaced by copies (`privatizeLinks`). The checkout is removed
  * even when a check locked it; a removal that still fails fails the verify, naming the path left behind.
  */
 export async function runChecksAt(repo: string, sha: string, commands: readonly string[], signal?: AbortSignal, timeoutMs?: number): Promise<CheckRun[]> {
@@ -178,7 +199,10 @@ export async function runChecksAt(repo: string, sha: string, commands: readonly 
   let failure: unknown;
   try {
     const source = join(repo, "node_modules"), copy = join(tree.path, "node_modules");
-    if (await lstat(source).then((stat) => stat.isDirectory(), () => false) && !await lstat(copy).then(() => true, () => false)) await cp(source, copy, { recursive: true, mode: constants.COPYFILE_FICLONE, verbatimSymlinks: true });
+    if (await lstat(source).then((stat) => stat.isDirectory(), () => false) && !await lstat(copy).then(() => true, () => false)) {
+      await cp(source, copy, { recursive: true, mode: constants.COPYFILE_FICLONE, verbatimSymlinks: true });
+      await privatizeLinks(copy, await realpath(source), await realpath(tree.path));
+    }
     const runs: CheckRun[] = [];
     for (const command of commands) {
       signal?.throwIfAborted();

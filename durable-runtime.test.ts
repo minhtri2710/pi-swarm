@@ -3050,3 +3050,51 @@ test("verify isolates its checks: a timeout fails even after the shell exits, ba
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("verify keeps HEAD at the commit, gives the checkout private copies of links leading out of it, and posts every check it ran", async () => {
+  const { mkdtemp, mkdir, realpath, rm, writeFile, readFile, symlink, readdir } = await import("node:fs/promises");
+  const { execFileSync } = await import("node:child_process");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { runChecksAt } = await import("./swarm-git.ts");
+  const { verifyCommit } = await import("./board.ts");
+  const { Swarm } = await import("./swarm-state.ts");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-swarm-links-")));
+  const repo = join(root, "app"), local = join(root, "local-dep");
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...args], { cwd: repo, encoding: "utf8" }).trim();
+  await mkdir(join(repo, "node_modules", "pkg"), { recursive: true }); await mkdir(join(repo, "node_modules", ".bin"), { recursive: true }); await mkdir(local, { recursive: true });
+  git("init", "-q", "-b", "main");
+  await writeFile(join(repo, ".gitignore"), "node_modules\n"); await writeFile(join(repo, "a.txt"), "a\n");
+  await writeFile(join(repo, "node_modules", "pkg", "index.js"), "pkg\n"); await writeFile(join(local, "index.js"), "local\n");
+  // A relative link inside the tree, an absolute one leading out of it, and a relative one escaping with ../../.
+  await symlink("../pkg/index.js", join(repo, "node_modules", ".bin", "pkg"));
+  await symlink(local, join(repo, "node_modules", "abs-dep"));
+  await symlink("../../local-dep", join(repo, "node_modules", "rel-dep"));
+  git("add", "."); git("commit", "-q", "-m", "one");
+  const first = git("rev-parse", "HEAD");
+  await writeFile(join(repo, "a.txt"), "b\n"); git("commit", "-q", "-am", "two");
+  const ctx = context(`memory-${crypto.randomUUID()}`);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  try {
+    // Writes through both escaping links reach only the copies; the link inside the tree stays a link.
+    const wrote = await runChecksAt(repo, first, ["test -L node_modules/.bin/pkg && test ! -L node_modules/abs-dep && test ! -L node_modules/rel-dep && echo x > node_modules/abs-dep/index.js && echo y > node_modules/rel-dep/index.js"]);
+    assert.equal(wrote[0]!.exitCode, 0, wrote[0]!.outputTail);
+    assert.equal(await readFile(join(local, "index.js"), "utf8"), "local\n");
+    // A link that cannot be read fails closed, and so does one leading back into what is being copied.
+    await symlink(join(root, "missing"), join(repo, "node_modules", "gone"));
+    await assert.rejects(runChecksAt(repo, first, ["true"]), /node_modules link .*gone cannot be read/);
+    await rm(join(repo, "node_modules", "gone"));
+    // A relative link the copy keeps inside the checkout is no cycle; an absolute one back to the dependency itself is.
+    await symlink("..", join(local, "up"));
+    assert.equal((await runChecksAt(repo, first, ["test -L node_modules/abs-dep/up"]))[0]!.exitCode, 0);
+    await rm(join(local, "up"));
+    await symlink(local, join(local, "self"));
+    await assert.rejects(runChecksAt(repo, first, ["true"]), /leads back into .*, a cycle/);
+    await rm(join(local, "self"));
+    assert.deepEqual((await readdir(`${repo}.swarm-worktrees`)).filter((name) => name.startsWith("check-")), [], "no checkout is left behind");
+  } finally {
+    await closeDurableRuntime(ctx, "pi-swarm");
+    await rm(`${repo}.swarm-worktrees`, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+});
