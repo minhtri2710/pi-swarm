@@ -3000,3 +3000,49 @@ test("finish judges workers, waits, tasks and verdicts in the commit that posts 
   }
 });
 
+test("verify isolates its checks: a timeout fails even after the shell exits, background writers die, node_modules is a private copy, a change to the checkout fails, a locked checkout is removed", async () => {
+  const { mkdtemp, mkdir, realpath, rm, writeFile, readFile, readdir, stat } = await import("node:fs/promises");
+  const { execFileSync } = await import("node:child_process");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { runCheck, runChecksAt } = await import("./swarm-git.ts");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-swarm-iso-")));
+  const repo = join(root, "app");
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...args], { cwd: repo, encoding: "utf8" }).trim();
+  await mkdir(join(repo, "node_modules", "dep"), { recursive: true });
+  git("init", "-q", "-b", "main");
+  await writeFile(join(repo, ".gitignore"), "node_modules\n"); await writeFile(join(repo, "a.txt"), "a\n"); await writeFile(join(repo, "node_modules", "dep", "index.js"), "original\n");
+  git("add", "."); git("commit", "-q", "-m", "init");
+  const sha = git("rev-parse", "HEAD");
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const checkouts = async () => (await readdir(`${repo}.swarm-worktrees`).catch(() => [] as string[])).filter((name) => name.startsWith("check-"));
+  try {
+    // The shell exits 0 before the timeout fires, but its background child holds on: the timeout still fails it.
+    const marker = join(root, "late.txt");
+    const timed = await runCheck(repo, `(sleep 1; echo late > ${marker}) & exit 0`, undefined, 300);
+    assert.equal(timed.exitCode, 0, "the shell itself exited 0 before the timeout");
+    await sleep(1500);
+    await assert.rejects(stat(marker), /ENOENT/, "the background writer died with its group");
+    const slow = await runCheck(repo, "sleep 5", undefined, 200);
+    assert.equal(slow.exitCode, null);
+    assert.match(slow.outputTail, /killed after 200 ms/);
+    // An abort fails the run too.
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 100);
+    assert.equal((await runCheck(repo, "sleep 5", controller.signal)).exitCode, null);
+    // A check that writes into node_modules changes its own copy, never the repository's.
+    const wrote = await runChecksAt(repo, sha, ["echo changed > node_modules/dep/index.js && test ! -L node_modules"]);
+    assert.equal(wrote[0]!.exitCode, 0);
+    assert.equal(await readFile(join(repo, "node_modules", "dep", "index.js"), "utf8"), "original\n");
+    // A check that edits a tracked file, or adds one, fails the verify, naming the files; later checks never run.
+    await assert.rejects(runChecksAt(repo, sha, ["echo x >> a.txt", "touch never"]), /check modified the checkout: echo x >> a\.txt: a\.txt/);
+    await assert.rejects(runChecksAt(repo, sha, ["touch new.txt"]), /check modified the checkout: touch new\.txt: new\.txt/);
+    // A check that locks its checkout does not leak it.
+    assert.equal((await runChecksAt(repo, sha, ["git worktree lock --reason test ."]))[0]!.exitCode, 0);
+    assert.deepEqual(await checkouts(), [], "every checkout is removed, the locked one too");
+    assert.equal(git("worktree", "list", "--porcelain").split("\n").filter((line) => line.includes("/check-")).length, 0);
+  } finally {
+    await rm(`${repo}.swarm-worktrees`, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+});

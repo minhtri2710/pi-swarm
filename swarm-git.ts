@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process";
-import { lstat, mkdir, realpath, symlink, unlink } from "node:fs/promises";
+import { constants } from "node:fs";
+import { cp, lstat, mkdir, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -106,7 +107,15 @@ export async function createDetachedWorktree(cwd: string, name: string, sha: str
     repoTop: top,
     sha: fullSha,
     branch: undefined as string | undefined,
-    undo: async () => { await runGit(top, "worktree", "remove", "--force", path).catch(() => {}); await runGit(top, "worktree", "prune").catch(() => {}); },
+    /** Removes the worktree, a locked one too (`--force` twice), then prunes; reports a failure instead of hiding it. */
+    remove: async (): Promise<{ ok: true } | { ok: false; error: string }> => {
+      try { await runGitWith(top, ["worktree", "remove", "--force", "--force", path]); }
+      catch (error) { await runGitWith(top, ["worktree", "prune"]).catch(() => {}); return { ok: false, error: error instanceof Error ? error.message : String(error) }; }
+      await runGitWith(top, ["worktree", "prune"]).catch(() => {});
+      return { ok: true };
+    },
+    /** Removes it on a rollback, where the error that caused the rollback is the one to report (as the shared `createWorktree`'s `undo` does). */
+    undo: async () => { await runGitWith(top, ["worktree", "remove", "--force", "--force", path]).catch(() => {}); await runGitWith(top, ["worktree", "prune"]).catch(() => {}); },
   };
 }
 /** The main repository of `dir` (a repository or one of its worktrees), as a top-level path; undefined outside git. */
@@ -123,53 +132,72 @@ export async function isAncestor(repo: string, sha: string, head: string, signal
 export const CHECK_TIMEOUT_MS = 10 * 60_000;
 const CHECK_TAIL = 2_000;
 /**
- * Runs `command` through `/bin/sh -c` in `cwd` and reports its exit code (null when a signal, the timeout or
- * `signal` ended it), duration and the end of its combined output. It runs in its own process group, so a timeout or
- * abort kills what it started too.
+ * Runs `command` through `/bin/sh -c` in `cwd`, in a process group of its own, and reports its exit code, duration
+ * and the end of its combined output. A run the timeout or `signal` ended is a failure whatever the shell returned
+ * (`exitCode` null). When the shell ends, for any reason, its whole group is killed, so nothing it started in the
+ * background outlives the check.
  */
 export function runCheck(cwd: string, command: string, signal?: AbortSignal, timeoutMs = CHECK_TIMEOUT_MS): Promise<CheckRun> {
   const started = Date.now();
   return new Promise((resolve) => {
-    let output = "", settled = false;
+    let output = "", settled = false, stopped: string | undefined;
     const keep = (chunk: Buffer) => { output = (output + chunk.toString("utf8")).slice(-CHECK_TAIL * 2); };
     const child = spawn("/bin/sh", ["-c", command], { cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] });
-    const kill = () => { try { process.kill(-child.pid!, "SIGKILL"); } catch { /* already gone */ } };
-    const timer = setTimeout(() => { output += `\n[killed after ${timeoutMs} ms]`; kill(); }, timeoutMs);
-    signal?.addEventListener("abort", kill, { once: true });
+    const killGroup = () => { try { if (child.pid) process.kill(-child.pid, "SIGKILL"); } catch { /* the group is gone */ } };
+    const stop = (why: string) => { stopped ??= why; killGroup(); };
+    const timer = setTimeout(() => stop(`killed after ${timeoutMs} ms`), timeoutMs);
+    const onAbort = () => stop("aborted");
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) onAbort();
     child.stdout.on("data", keep);
     child.stderr.on("data", keep);
-    const done = (exitCode: number | null) => {
+    const done = (code: number | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      signal?.removeEventListener("abort", kill);
-      resolve({ command, exitCode, durationMs: Date.now() - started, outputTail: output.slice(-CHECK_TAIL) });
+      signal?.removeEventListener("abort", onAbort);
+      killGroup();
+      if (stopped) output += `\n[${stopped}]`;
+      resolve({ command, exitCode: stopped ? null : code, durationMs: Date.now() - started, outputTail: output.slice(-CHECK_TAIL) });
     };
     child.on("error", (error) => { output += `\n${error.message}`; done(null); });
-    child.on("close", (code) => done(code));
+    // "exit", not "close": a background child holding the pipes open must not keep the check running.
+    child.on("exit", (code) => done(code));
   });
 }
 /**
  * Runs `commands` in order in a clean detached worktree of `repo` at the full commit `sha`, made for the run and
  * removed after it, stopping at the first that does not exit 0. The repository's top-level `node_modules`, when it has
- * one and the commit does not track it, is linked in, so checks need no install.
+ * one and the commit does not track it, is cloned in (a copy-on-write clone where the file system has them), so checks
+ * need no install and cannot change the repository's own. A check that leaves a tracked or untracked change in the
+ * checkout (`node_modules` aside) fails the verify, as later checks would test something else. The checkout is removed
+ * even when a check locked it; a removal that still fails fails the verify, naming the path left behind.
  */
 export async function runChecksAt(repo: string, sha: string, commands: readonly string[], signal?: AbortSignal, timeoutMs?: number): Promise<CheckRun[]> {
   const tree = await createDetachedWorktree(repo, `check-${sha.slice(0, 7)}-${Date.now().toString(36)}`, sha, signal);
-  const link = join(tree.path, "node_modules");
+  let failure: unknown;
   try {
-    if (await lstat(join(repo, "node_modules")).then((stat) => stat.isDirectory(), () => false) && !await lstat(link).then(() => true, () => false)) await symlink(join(repo, "node_modules"), link, "dir");
+    const source = join(repo, "node_modules"), copy = join(tree.path, "node_modules");
+    if (await lstat(source).then((stat) => stat.isDirectory(), () => false) && !await lstat(copy).then(() => true, () => false)) await cp(source, copy, { recursive: true, mode: constants.COPYFILE_FICLONE, verbatimSymlinks: true });
     const runs: CheckRun[] = [];
     for (const command of commands) {
       signal?.throwIfAborted();
       const run = await runCheck(tree.cwd, command, signal, timeoutMs);
       runs.push(run);
       if (run.exitCode !== 0) break;
+      // -z keeps each entry's two status letters intact (a trimmed first line would lose a leading space) and paths unquoted.
+      const changed = (await git("git", ["status", "--porcelain", "-z", "--untracked-files=all", "--", ".", ":(exclude)node_modules", ":(exclude)**/node_modules"], { cwd: tree.path, signal })).stdout.split("\0").filter(Boolean).map((entry) => entry.slice(3));
+      if (changed.length) throw new Error(`check modified the checkout: ${command}: ${changed.join(", ")}`);
     }
     signal?.throwIfAborted();
     return runs;
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
-    await lstat(link).then((stat) => stat.isSymbolicLink() ? unlink(link) : undefined, () => undefined);
-    await tree.undo();
+    const removed = await tree.remove();
+    // A failed check or abort is the error to report; a checkout left behind is still named.
+    if (!removed.ok && failure === undefined) throw new Error(`could not remove the check checkout ${tree.path}: ${removed.error}`);
+    if (!removed.ok && failure instanceof Error) failure.message += ` (and could not remove the check checkout ${tree.path}: ${removed.error})`;
   }
 }
