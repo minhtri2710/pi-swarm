@@ -2771,7 +2771,7 @@ test("explicit repo must lie inside cwd with its whole repository, an implicit s
     assert.notEqual(refreshed.headSha, head);
     assert.equal(refreshed.state, "stale");
   } finally {
-    await closeDurableRuntime(ctx.sessionManager.getSessionId(), "pi-swarm").catch(() => {});
+    await closeDurableRuntime(ctx, "pi-swarm");
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -2845,7 +2845,7 @@ test("stall dormancy needs a head git confirms now: a missing or deleted integra
     await assert.rejects(integrateBranch(runtime, root, undefined, [], undefined, " "), /must not be blank/);
     assert.equal((await resolveRepoDir(root, undefined, "integrate")).repoTop, root);
   } finally {
-    await closeDurableRuntime(ctx.sessionManager.getSessionId(), "pi-swarm").catch(() => {});
+    await closeDurableRuntime(ctx, "pi-swarm");
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -2909,7 +2909,7 @@ test("two repositories verify independently, even at the same commit; a re-integ
     // A commit the repository does not hold is refused.
     await assert.rejects(verify({ repo: "a", sha: "abcdef0", checks: ["true"] }), /Commit abcdef0 not found/);
   } finally {
-    await closeDurableRuntime(ctx.sessionManager.getSessionId(), "pi-swarm").catch(() => {});
+    await closeDurableRuntime(ctx, "pi-swarm");
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -2956,8 +2956,47 @@ test("finish refuses with every unmet condition and, once all hold, posts [done]
     void integration;
   } finally {
     clearInterval(ref.monitor);
-    await closeDurableRuntime(ctx.sessionManager.getSessionId(), "pi-swarm").catch(() => {});
+    await closeDurableRuntime(ctx, "pi-swarm");
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+
+test("finish judges workers, waits, tasks and verdicts in the commit that posts [done], so a change landing meanwhile refuses it; a task-only swarm finishes", async () => {
+  const { finishSwarm, appendMessage } = await import("./board.ts");
+  const { Swarm, Waiters } = await import("./swarm-state.ts");
+  const ctx = context(`memory-${crypto.randomUUID()}`);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  const ref: any = {};
+  const edit = (fn: (doc: any) => void) => runtime.harness.commit(async (tx) => { fn(await tx.doc(Swarm)); }, BACKGROUND_CONTEXT);
+  try {
+    // A task-only swarm with no Waiters doc yet finishes, and does not hang.
+    assert.equal(await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT), undefined);
+    await edit((doc) => { doc.overview = { goal: "g", groups: [{ id: "g1", title: "G" }] }; doc.tasks = [{ id: "t1", title: "T", group: "g1", owner: "coder", status: "done", required: true }]; });
+    // A task reopened after finish read the state, but before its commit, refuses it: the commit judges its own state.
+    const harness = runtime.harness, commit = harness.commit.bind(harness);
+    let raced = false;
+    (harness as any).commit = async (fn: any, context: any) => {
+      if (!raced) { raced = true; await commit(async (tx: any) => { (await tx.doc(Swarm)).tasks[0].status = "review"; }, context); }
+      return commit(fn, context);
+    };
+    const refused = await finishSwarm(ref, runtime);
+    (harness as any).commit = commit;
+    assert.deepEqual(refused, { finished: false, reasons: ["1 required task open: t1 (review, coder)"] });
+    const after = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!;
+    assert.equal(after.finished, undefined, "nothing recorded");
+    assert.equal(after.messages.some((message) => message.text.startsWith("[done]")), false, "nothing posted");
+    // Done again: it finishes, the [done] post and the record in one commit.
+    await edit((doc) => { doc.tasks[0].status = "done"; });
+    const done = await finishSwarm(ref, runtime);
+    assert.equal(done.finished, true);
+    const state = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!;
+    assert.equal(state.finished!.seq, state.messages.at(-1)!.seq);
+    assert.match(state.messages.at(-1)!.text, /^\[done\] finish: no integration; 1 required tasks done\.$/);
+    // A post's own text still meets the cap and the blank check when built in the commit.
+    await assert.rejects(appendMessage(runtime, "coordinator", () => " "), /non-empty/);
+  } finally {
+    await closeDurableRuntime(ctx, "pi-swarm");
   }
 });
 
