@@ -377,7 +377,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
     const summary = (args.summary ?? args.text ?? "").trim();
     if (!summary) throw new Error("verify requires text or summary");
     ensureMonitor(ref);
-    await refreshIntegration(runtime, worker.cwd ?? ref.cwd);
+    await refreshIntegration(runtime, worker.cwd ?? ref.cwd, context.abortSignal);
     const { message, woken, workers, verification } = await appendMessage(runtime, worker.name, summary, undefined, { kind: "review", sha: sha.toLowerCase(), verdict: args.verdict, sources: args.sources, checks: args.checks });
     toCoordinator(ref, message);
     await deliver(runtime, recipientsOf(workers, message, caller), message, woken, worker.name);

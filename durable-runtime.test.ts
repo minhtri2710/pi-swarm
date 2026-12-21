@@ -2402,3 +2402,10 @@ test("paneSource.compact reports coordinator compaction completion and failure v
     await assert.rejects(source.compact("coordinator"), /nothing to compact/);
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });
+
+test("swarm-git honors AbortSignal and timeout bounds", async () => {
+  const { runGitWith } = await import("./swarm-git.ts");
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(runGitWith(process.cwd(), ["status"], { signal: controller.signal }), (error: any) => error?.name === "AbortError" || error?.code === "ABORT_ERR");
+});
