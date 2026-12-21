@@ -550,7 +550,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         }
         if (editing) {
           // The pane's own keys end the line; the Input edits it (cursor, words, paste) and rejects control characters.
-          const { kind, input } = editing, cancel = keybindings.matches(data, "tui.select.cancel"), enter = matchesKey(data, "enter");
+          const { kind, input } = editing, cancel = keybindings.matches(data, "tui.select.cancel"), enter = keybindings.matches(data, "tui.input.submit");
           if (cancel || enter) editing = undefined;
           else input.handleInput(data);
           const value = cancel ? "" : input.getValue();
@@ -600,7 +600,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
           else if (sideways) return;
           else if (focus === "posts") selectPost(postIndex(posts()) + sign * (paged ? Math.max(1, postsRoom - 1) : 1));
           else { messageTail = false; messageScroll = Math.max(0, messageScroll + sign * (paged ? Math.max(1, messageRoom - 1) : 1)); }
-        } else if (matchesKey(data, "enter")) {
+        } else if (keybindings.matches(data, "tui.select.confirm")) {
           if (focus === "roster") { const name = current.name.toLowerCase(); filter = filter === name ? undefined : name; follow = true; selectedSeq = undefined; messageScroll = 0; postsScroll = 0; }
           else { hidden = !hidden; if (hidden && focus === "message") focus = "posts"; }
         } else if (matchesKey(data, "space")) { hidden = false; expanded = !expanded; }
@@ -633,5 +633,5 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
       invalidate() {},
       dispose() { closed = true; syncTranscript(); pause(); unsubscribe(); },
     };
-  }, { overlay: true, overlayOptions: { anchor: "center", width: "100%", maxHeight: "96%", margin: 0 } });
+  }, { overlay: true, overlayOptions: { anchor: "center", width: "100%", maxHeight: "96%", margin: 0 }, blocked: { kind: "question", message: "Inspect swarm board" } });
 }

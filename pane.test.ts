@@ -994,3 +994,55 @@ test("parkedReason shows a parked worker as waiting with parked: <reason> on boa
     assert.doesNotMatch(screen, /\u0007/);
   });
 });
+
+test("board and triage panes use custom keybindings for submit/confirm and declare blocked status", async () => {
+  const customOptions: unknown[] = [];
+  const keybindings = new KeybindingsManager(TUI_KEYBINDINGS, {
+    "tui.input.submit": "ctrl+y",
+    "tui.select.confirm": "ctrl+o",
+  });
+  const posted: string[] = [];
+  const paneUi = {
+    notify: () => {},
+    custom: async (factory: Function, options: unknown) => {
+      customOptions.push(options);
+      const tui = { terminal: { rows: 40 }, requestRender: () => {} };
+      const pane = await factory(tui, { fg: (_c: string, t: string) => t }, keybindings, () => {});
+      pane.handleInput("@");
+      for (const ch of "hi") pane.handleInput(ch);
+      pane.handleInput("\x19"); // ctrl+y submits post
+      pane.handleInput("\x0f"); // ctrl+o toggles message pane visibility
+      pane.dispose();
+    },
+  };
+  await openSwarmPane({ mode: "tui", ui: paneUi } as never, {
+    load: async () => board(),
+    subscribe: () => () => {},
+    watchTranscript: () => () => {},
+    stop: async () => {},
+    post: async (text: string) => { posted.push(text); return "#4"; },
+    nudge: async () => "#4",
+    compact: async () => "started",
+  });
+  assert.deepEqual(posted, ["@coordinator hi"]);
+  assert.deepEqual((customOptions[0] as { blocked?: unknown })?.blocked, { kind: "question", message: "Inspect swarm board" });
+
+  const triageUi = {
+    notify: () => {},
+    custom: async (factory: Function, options: unknown) => {
+      customOptions.push(options);
+      const pane = await factory({ terminal: { rows: 24 }, requestRender: () => {} }, { fg: (_c: string, t: string) => t }, keybindings, () => {});
+      pane.dispose();
+    },
+  };
+  await openTriagePane({ mode: "tui", ui: triageUi } as never, {
+    load: async () => ({ members: [] }),
+    subscribe: () => () => {},
+    watchTranscript: () => () => {},
+    stop: async () => {},
+    nudge: async () => "#1",
+    compact: async () => "started",
+    deliver: async () => "nothing unread",
+  });
+  assert.deepEqual((customOptions[1] as { blocked?: unknown })?.blocked, { kind: "question", message: "Swarm stall triage" });
+});
