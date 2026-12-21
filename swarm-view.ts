@@ -1,7 +1,7 @@
 import { type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
-import { AssistantEntry, type ConversationId, type ConversationWatch, type EntryRecord, UsageDoc } from "@earendil-works/pi-durable";
+import { AssistantEntry, type ConversationId, type ConversationWatch, type EntryRecord, LiveDoc, UsageDoc } from "@earendil-works/pi-durable";
 import { calculateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { replaceControlCharacters, truncateToWidth } from "@earendil-works/pi-tui";
 import { guards, type ParkedCall } from "@minhtri2710/pi-durable-shared/guards-host";
@@ -9,7 +9,7 @@ import { stopStatus } from "@minhtri2710/pi-durable-shared/status";
 import { entryText } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { boardBatch, boardView, displayStatus, evaluateStall, stallRules, unreadByCoordinator, verificationStatus, waitEdges, waitersOn, isStoppable, selectMessages, statusBar, widgetLines, sumUsage, usageText, type WidgetKind, type WorkerUsage } from "./swarm-utils.ts";
-import { openSwarmPane, type PaneSource, type PaneView } from "./pane.ts";
+import { liveActivity, openSwarmPane, type PaneSource, type PaneView } from "./pane.ts";
 import { openTriagePane, type TriageMember, type TriageSource, type TriageView } from "./triage-pane.ts";
 import { type RuntimeRef, Swarm, type SwarmState, type Waiter, Waiters, type WorkerRecord, snapshot } from "./swarm-state.ts";
 import { applyWaiters, boardPost, ensureMonitor, markSeen, noteRead, noteStall, parkedReasonsMap, refFor, settleWorker, stallInput, submitToWorker, withParkedReason } from "./board.ts";
@@ -183,6 +183,8 @@ export function paneSource(runtime: DurableRuntime, ctx: ExtensionContext): Pane
       const parkedMap = parkedReasonsMap(parkedDoc?.waiters);
       const usage = await usageOf(runtime, ctx.modelRegistry, state.workers, ref.stoppedUsage ??= new Map());
       const verification = state.integration || state.verifications?.length ? verificationStatus(state.integration, state.verifications) : undefined;
+      // What each working worker does now: its conversation's live tool round or generation, read only for those that work.
+      const activity = new Map(await Promise.all(state.workers.filter((worker) => worker.status === "working" && !parkedMap.has(worker.conversationId)).map(async (worker) => [worker.id, liveActivity(await runtime.harness.snapshot(LiveDoc, worker.conversationId as ConversationId, BACKGROUND_CONTEXT).catch(() => undefined))] as const)));
       return {
         title: state.title,
         overview: state.overview,
@@ -201,6 +203,8 @@ export function paneSource(runtime: DurableRuntime, ctx: ExtensionContext): Pane
             model: `${worker.model}/${worker.thinking}`,
             branch: worker.branch,
             lastError: worker.lastError,
+            ...(worker.startedAt ? { startedAt: worker.startedAt } : {}),
+            ...(activity.get(worker.id) ? { activity: activity.get(worker.id) } : {}),
             joined: worker.joined,
             lastPostSeq: worker.lastPostSeq,
             lastReadSeq: worker.lastReadSeq ?? worker.joined ?? 0,

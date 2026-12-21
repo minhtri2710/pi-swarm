@@ -21,24 +21,22 @@ test("the header bee fills its declared size with only styling sequences; asleep
   assert.doesNotMatch(renderHeaderBee("truecolor", false).map(plain).join(""), /z/i);
 });
 
-test("a member bee is 2 rows of its declared width with only styling sequences, in every state and tint", () => {
+test("a member bee is 2 rows of its declared width with only styling sequences, in every state", () => {
   assert.equal(MEMBER_BEE_HEIGHT, 2);
-  for (const mode of MODES) for (const state of STATES) for (const isCoordinator of [false, true]) for (let hueIndex = 0; hueIndex < 7; hueIndex++) {
-    const rows = renderMemberBee({ hueIndex, state, isCoordinator }, mode);
+  for (const mode of MODES) for (const state of STATES) for (const isCoordinator of [false, true]) {
+    const rows = renderMemberBee({ state, isCoordinator }, mode);
     assert.equal(rows.length, MEMBER_BEE_HEIGHT);
     for (const row of rows) { assert.equal(visibleWidth(row), MEMBER_BEE_WIDTH); assert.equal(stray(row), null); }
   }
 });
 
-test("member bees differ by state, by worker tint and for the coordinator; only a waiting one shows a z", () => {
-  const sprite = (hueIndex: number, state: MemberBeeState, isCoordinator = false) => renderMemberBee({ hueIndex, state, isCoordinator }, "truecolor").join("\n");
-  assert.equal(new Set(STATES.map((state) => sprite(0, state))).size, STATES.length);
-  assert.equal(new Set([0, 1, 2, 3, 4, 5].map((hue) => sprite(hue, "working"))).size, 6);
-  assert.equal(sprite(6, "working"), sprite(0, "working"));
-  assert.notEqual(sprite(0, "working", true), sprite(0, "working"));
-  for (const state of STATES) assert.equal(plain(sprite(0, state))[0] === "z", state === "waiting", state);
+test("member bees differ by state and for the coordinator; only a waiting one shows a z", () => {
+  const sprite = (state: MemberBeeState, isCoordinator = false) => renderMemberBee({ state, isCoordinator }, "truecolor").join("\n");
+  assert.equal(new Set(STATES.map((state) => sprite(state))).size, STATES.length);
+  assert.notEqual(sprite("working", true), sprite("working"));
+  for (const state of STATES) assert.equal(plain(sprite(state))[0] === "z", state === "waiting", state);
   // The coordinator's crown changes the shape of its top row, not only its colour.
-  assert.notEqual(plain(sprite(0, "working", true).split("\n")[0]!), plain(sprite(0, "working").split("\n")[0]!));
+  assert.notEqual(plain(sprite("working", true).split("\n")[0]!), plain(sprite("working").split("\n")[0]!));
 });
 
 test("a pixel pair renders as empty, upper half, lower half, full block, or upper over lower", () => {
