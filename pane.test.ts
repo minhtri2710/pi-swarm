@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { CURSOR_MARKER, KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
-import { boardRows, mentionGraph, openSwarmPane, openTriagePane, rosterOrder, searchPosts, triageOrder, unreadIndex, usageLine, verificationLine, type PaneView, type TriageSource, type TriageView } from "./pane.ts";
+import { boardRows, mentionGraph, openSwarmPane, rosterOrder, searchPosts, unreadIndex, usageLine, verificationLine, type PaneView } from "./pane.ts";
+import { openTriagePane, triageOrder, type TriageSource, type TriageView } from "./triage-pane.ts";
 import { formatClock } from "./swarm-utils.ts";
 
 const BACKSPACE = "\x7f", PAGE_DOWN = "\u001b[6~", PAGE_UP = "\u001b[5~", UP = "\u001b[A", DOWN = "\u001b[B", RIGHT = "\u001b[C", LEFT = "\u001b[D", ESC = "\u001b", TAB = "\t", ENTER = "\r";
@@ -99,14 +100,14 @@ test("mentionGraph counts posts per author and recipient, @all as all, most firs
   assert.deepEqual(mentionGraph([]), []);
 });
 
-test("rosterOrder: coordinator then Active, Standing by, Retired, each in order, narrowed by name or model", () => {
+test("rosterOrder: one list, the coordinator then busy, waiting and stopped members, each in order, narrowed by name or model", () => {
   const member = (name: string, state: string, model?: string, coordinator = false) => ({ name, state: state as never, model, coordinator });
   const all = [member("coordinator", "waiting", "a/opus", true), member("Idle", "waiting", "m/x"), member("Gone", "stopped", "m/x"), member("Busy", "working", "m/y"), member("Asks", "approval", "m/y"), member("Held", "paused", "m/y"), member("Broke", "failed", "m/y")];
-  const names = (query?: string) => rosterOrder(all, query).map((entry) => `${entry.label}: ${entry.members.map((item) => item.name).join(" ")}`);
-  assert.deepEqual(names(), ["Active: coordinator Busy Asks Held Broke", "Standing by: Idle", "Retired: Gone"]);
-  assert.deepEqual(names("M/X"), ["Standing by: Idle", "Retired: Gone"]);
-  assert.deepEqual(names("bus"), ["Active: Busy"]);
-  assert.deepEqual(names("nobody"), []);
+  const names = (query?: string) => rosterOrder(all, query).map((item) => item.name).join(" ");
+  assert.equal(names(), "coordinator Busy Asks Held Broke Idle Gone");
+  assert.equal(names("M/X"), "Idle Gone");
+  assert.equal(names("bus"), "Busy");
+  assert.equal(names("nobody"), "");
 });
 
 function harness(initial: PaneView, extra: Record<string, unknown> = {}, theme: { fg: (color: string, text: string) => string } = { fg: (_color, text) => text }) {
@@ -158,19 +159,33 @@ const board = (): PaneView => ({
   ],
 });
 
-test("the board shows the header, overview, roster, posts, message and footer, every line within the width", async () => {
+test("the board spans the width with rules and no side borders, each card shows its own model, and i shows the details", async () => {
   const h = harness(board());
   await h.run(async (pane) => {
-    for (const width of [100, 60]) for (const line of pane.render(width)) assert.ok(visibleWidth(line) <= width, `${width}: ${line}`);
-    const screen = plain(pane.render(120));
+    for (const width of [100, 60]) for (const line of pane.render(width)) assert.equal(visibleWidth(line), width, `${width}: ${line}`);
+    const lines = plain(pane.render(120)).split("\n");
+    assert.equal(lines[0], "─".repeat(120));
+    assert.equal(lines.at(-1), "─".repeat(120));
+    assert.ok(lines.every((line) => !/^[│╭╰├]|[│╮╯┤]$/.test(line)), "no box border at either side");
+    let screen = lines.join("\n");
     assert.match(screen, /Swarm board "Ship it" · 3 posts · follow: on/);
+    // Minimal by default: no overview, no usage, no list of models on the roster title, no "no posts yet".
+    assert.doesNotMatch(screen, /Overview|no posts yet/);
+    assert.match(screen, /Roster · 3 members\s*$/m);
+    assert.match(screen, /♛ coordinator[^\n]*Scout[^\n]*Coder/);
+    assert.match(screen, /^\s+opus\s+off\s+off\s*$/m, "each card shows its member's model without the provider");
+    assert.match(hintOf(pane.render(120)), /z zoom · i details/);
+    pane.handleInput("i");
+    screen = plain(pane.render(120));
     assert.match(screen, /Overview · 4 of 8 tasks done/);
     assert.match(screen, /Ship the board/);
     assert.match(screen, /phase one/);
     assert.match(screen, /✓ Build\s+██████████ 3\/3 Scout working/);
     assert.match(screen, /● Verify\s+██░░░░░░░░ 1\/5 Coder failed/);
-    assert.match(screen, /Roster · 3 members, 0 waiting · anthropic\/opus, m\/off/);
-    assert.match(screen, /♛ coordinator/);
+    assert.match(screen, /Roster · 3 members\s*$/m);
+    pane.handleInput("i");
+    screen = plain(pane.render(120));
+    assert.doesNotMatch(screen, /Overview/);
     assert.match(screen, /✗ failed/);
     assert.match(screen, /quota or rate limit: 429/);
     assert.match(screen, /posted just now|posted \d+[mhd] ago/);
@@ -179,7 +194,7 @@ test("the board shows the header, overview, roster, posts, message and footer, e
     assert.ok(screen.includes(`Message · #3 Coder · ${formatClock(at(3, 30), true)}`));
     assert.match(screen, /second line/);
     assert.ok(screen.includes(`Post 3/3 (seq #3 by Coder at ${formatClock(at(3, 30), true)}, `));
-    assert.match(hintOf(pane.render(120)), /tab switch pane · enter hide message · space expand · p filter · \/ search · f follow · z zoom · t transcript · g graph/);
+    assert.match(hintOf(pane.render(120)), /tab switch pane · enter hide message · space expand · p filter · \/ search · f follow · z zoom · i details · t transcript · g graph/);
   });
 });
 
@@ -200,9 +215,11 @@ test("the roster shows each worker's usage on its card and the swarm's total in 
   view.workers[0]!.usage = { input: 12_000, output: 3_400, cost: 0.12, context: 140_000, contextWindow: 200_000 };
   view.workers[1]!.usage = { input: 8_000, output: 600, cost: 1.88 };
   await harness(view).run(async (pane) => {
+    assert.doesNotMatch(plain(pane.render(120)), /\$0\.12|\$2\.00|↑20k/, "usage shows only with the details");
+    pane.handleInput("i");
     for (const width of [120, 60]) for (const line of pane.render(width)) assert.ok(visibleWidth(line) <= width, `${width}: ${line}`);
     const screen = plain(pane.render(120));
-    assert.match(screen, /Roster · 3 members, 0 waiting · ↑20k ↓4k · \$2\.00 · anthropic\/opus/);
+    assert.match(screen, /Roster · 3 members · ↑20k ↓4k · \$2\.00\s*$/m);
     assert.match(screen, /██░70% \$0\.12 ↑12k↓3\.4k/);
     assert.match(screen, /░░░- \$1\.88 ↑8k↓600/);
   });
@@ -214,7 +231,8 @@ test("a quota-paused worker's card says paused with its reason", async () => {
     const screen = plain(pane.render(120));
     assert.match(screen, /‖ paused/);
     assert.match(screen, /quota or rate limit: 429/);
-    assert.match(screen, /Build\s+██████████ 3\/3 Scout paused/);
+    pane.handleInput("i");
+    assert.match(plain(pane.render(120)), /Build\s+██████████ 3\/3 Scout paused/);
   });
 });
 
@@ -240,7 +258,7 @@ test("/ searches the posts with the author filter, enter keeps the query and esc
     pane.handleInput("/");
     for (const key of "BUILT") pane.handleInput(key);
     let screen = plain(pane.render(120));
-    assert.match(screen, /│ \/BUILT\s+│\n│ enter keeps · \S*escape\S* clears/);
+    assert.match(screen, /^ \/BUILT\s*\n enter keeps · \S*escape\S* clears/m);
     assert.match(screen, /Posts · 1 of 3 · matching "BUILT"/);
     // Keys go to the query while typing: g and p are text, not commands.
     pane.handleInput("\x7f"); pane.handleInput("\x7f"); pane.handleInput("\x7f"); pane.handleInput("\x7f"); pane.handleInput("\x7f");
@@ -258,7 +276,7 @@ test("/ searches the posts with the author filter, enter keeps the query and esc
     assert.match(plain(pane.render(120)), /No posts match\./);
     pane.handleInput(ESC);
     screen = plain(pane.render(120));
-    assert.match(screen, /Posts · 2 of 3 · by or for scout\s+│/);
+    assert.match(screen, /Posts · 2 of 3 · by or for scout\s*$/m);
     assert.equal(h.calls.closed, false, "escape while typing clears the query, not the pane");
   });
 });
@@ -309,7 +327,7 @@ test("in the graph ←/→ replay it one post at a time, space plays a post ever
   t.mock.timers.enable({ apis: ["setInterval"] });
   const h = harness({ ...board(), messages: [...board().messages, { seq: 4, workerId: "Scout", text: "@coder go", mentions: ["coder"], timestamp: at(4) }] });
   await h.run(async (pane) => {
-    const title = () => plain(pane.render(120)).match(/Mentions · [^│]*?(?=\s*│)/)?.[0];
+    const title = () => plain(pane.render(120)).match(/Mentions · .*?(?=\s*$)/m)?.[0];
     pane.handleInput("g");
     assert.equal(title(), "Mentions · 2 pairs · Live");
     assert.match(hintOf(pane.render(120)), /←\/→ replay · space play · l live · g board/);
@@ -363,43 +381,36 @@ test("the search line edits at the cursor, deletes words and takes focus from th
   });
 });
 
-test("the roster groups members, r shows the collapsed Retired group, and / in the roster searches members, not posts", async () => {
+test("the roster is one grid of every member, stopped ones last, and / in the roster searches members, not posts", async () => {
   const view = { ...board(), workers: [worker("w1", "Scout", { status: "waiting" }), worker("w2", "Coder"), worker("w3", "Old", { status: "stopped", active: false, model: "z/zed" })] };
   const h = harness(view);
-  await h.run(async (pane, tui) => {
-    // Tall enough for the overview and every roster row; a shorter pane scrolls the roster to the selected member.
-    tui.terminal.rows = 60;
-    const lines = () => plain(pane.render(120)).split("\n").map((line) => line.replace(/│/g, "").trim());
-    const headings = () => lines().filter((line) => /^(Active|Standing by|Retired) · /.test(line));
-    assert.deepEqual(headings(), ["Active · 2", "Standing by · 1", "Retired · 1 · r shows"]);
-    assert.ok(!lines().some((line) => line.includes(" Old")), "a collapsed group shows no cards");
-    assert.match(hintOf(pane.render(120)), /r show retired/);
-    pane.handleInput("r");
-    assert.deepEqual(headings().at(-1), "Retired · 1 · r hides");
-    assert.ok(lines().some((line) => /\bOld\b/.test(line)), "the retired card shows");
+  await h.run(async (pane) => {
+    // The names on the card rows, left to right, top to bottom.
+    const names = () => plain(pane.render(120)).split("\n").flatMap((line) => [...line.matchAll(/(?:▸| )(?:♛ )?(coordinator|Scout|Coder|Old)\b/g)].map((match) => match[1]));
+    assert.deepEqual(names().slice(0, 4), ["coordinator", "Coder", "Scout", "Old"]);
+    assert.match(plain(pane.render(120)), /Roster · 4 members, 1 waiting\s*$/m);
+    assert.doesNotMatch(plain(pane.render(120)), /Active ·|Standing by ·|Retired ·/);
     pane.handleInput(TAB); pane.handleInput(TAB);
     for (let index = 0; index < 3; index++) pane.handleInput(RIGHT);
-    assert.match(plain(pane.render(120)), /▸Old/, "the arrows reach a shown retired member, after the active and standing ones");
-    pane.handleInput("r");
-    assert.doesNotMatch(plain(pane.render(120)), /▸Old/, "hiding Retired moves the selection off it");
+    assert.match(plain(pane.render(120)), /▸Old/, "the arrows reach a stopped member, after the busy and waiting ones");
     pane.handleInput("/");
     for (const key of "ZED") pane.handleInput(key);
     let screen = plain(pane.render(120));
-    assert.match(screen, /│ members \/ZED\s+│\n│ by name or model · enter keeps/);
-    assert.match(screen, /Roster · 4 members, 1 waiting · [^│]*matching "ZED"/);
-    assert.deepEqual(headings(), ["Retired · 1 · r shows"]);
+    assert.match(screen, /^ members \/ZED\s*\n by name or model · enter keeps/m);
+    assert.match(screen, /Roster · 4 members, 1 waiting · matching "ZED"/);
+    assert.deepEqual(names().slice(0, 1), ["Old"]);
+    assert.doesNotMatch(screen, /▸?♛ coordinator/);
     assert.match(screen, /Posts · 3 total/, "the post search is untouched");
     pane.handleInput(ENTER);
-    pane.handleInput("r");
-    assert.match(plain(pane.render(120)), /▸Old/, "the only shown member is selected");
     pane.handleInput("/"); pane.handleInput(ESC);
-    assert.deepEqual(headings(), ["Active · 2", "Standing by · 1", "Retired · 1 · r hides"]);
+    assert.deepEqual(names().slice(0, 4), ["coordinator", "Coder", "Scout", "Old"]);
     assert.equal(h.calls.closed, false);
   });
 });
 
 test("a short pane drops the overview before the posts and keeps one roster row", async () => {
   await harness(board()).run(async (pane, tui) => {
+    pane.handleInput("i");
     tui.terminal.rows = 24;
     let screen = plain(pane.render(100));
     assert.doesNotMatch(screen, /Overview/);
@@ -418,6 +429,7 @@ test("the overview is left out without one, and a roster of many members wraps i
   const many = { ...board(), overview: undefined, workers: Array.from({ length: 6 }, (_, index) => worker(`w${index}`, `Bee${index}`, { status: "waiting" })) };
   const h = harness(many);
   await h.run(async (pane) => {
+    pane.handleInput("i");
     assert.doesNotMatch(plain(pane.render(100)), /Overview/);
     assert.match(plain(pane.render(100)), /Roster · 7 members, 6 waiting/);
     for (const line of pane.render(60)) assert.ok(visibleWidth(line) <= 60);
@@ -490,6 +502,7 @@ test("tab cycles the focus, enter hides and shows the message, space expands, z 
     pane.handleInput(" ");
     const after = plain(pane.render(120)).split("\n").findIndex((line) => /Message · #3/.test(line));
     assert.ok(after < before, "expanding gives the message more room");
+    pane.handleInput("i");
     pane.handleInput("z");
     const zoomed = plain(pane.render(120));
     assert.doesNotMatch(zoomed, /Overview|Roster ·/);
@@ -651,7 +664,7 @@ test("a parked command longer than the pane is allowed only after its end has be
 test("space in the graph of an empty board starts no replay: the graph stays live", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval"] });
   await harness({ ...board(), messages: [] }).run(async (pane) => {
-    const title = () => plain(pane.render(120)).match(/Mentions · [^│]*?(?=\s*│)/)?.[0];
+    const title = () => plain(pane.render(120)).match(/Mentions · .*?(?=\s*$)/m)?.[0];
     pane.handleInput("g");
     pane.handleInput(" ");
     assert.equal(title(), "Mentions · 0 pairs · Live");
@@ -864,6 +877,8 @@ test("n nudges and c compacts the selected member, @ posts as user with the memb
   const view = { ...board(), monitor: { lastCheck: new Date().toISOString(), asleep: false } };
   const h = harness(view);
   await h.run(async (pane) => {
+    assert.doesNotMatch(plain(pane.render(120)), /◇ monitor/, "the monitor shows only with the details");
+    pane.handleInput("i");
     let screen = plain(pane.render(120));
     assert.match(screen, /◇ monitor · last check just now · rule-based · 0 model calls/);
     assert.match(hintOf(pane.render(120)), /@ post · n nudge · c compact · escape\/ctrl\+c close/);
@@ -950,7 +965,7 @@ test("verification banner renders color-coded verified, stale, failed and unveri
   }
 });
 
-test("parkedReason places parked workers under Standing by and renders parked: <reason> on board cards and triage rows", async () => {
+test("parkedReason shows a parked worker as waiting with parked: <reason> on board cards and triage rows", async () => {
   const view: PaneView = {
     ...board(),
     workers: [
@@ -962,7 +977,6 @@ test("parkedReason places parked workers under Standing by and renders parked: <
     tui.terminal.rows = 50;
     for (const width of [120, 60]) for (const line of pane.render(width)) assert.ok(visibleWidth(line) <= width, `${width}: ${line}`);
     const screen = plain(pane.render(120));
-    assert.match(screen, /Standing by · 1/);
     assert.match(screen, /○ waiting/);
     assert.match(screen, /parked: awaiting @api s…/);
     assert.match(screen, /Roster · 3 members, 1 waiting/);

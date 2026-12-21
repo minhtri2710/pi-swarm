@@ -32,7 +32,7 @@ test("a worker's board wait parks across a restart until a post wakes it", async
   const { Harness, createRegistry } = await import("@earendil-works/pi-durable");
   const { openNodeSqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite/node");
   const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
-  const { appendMessage, createSwarmExtension, snapshot, Swarm } = await import("./index.ts");
+  const { appendMessage, createSwarmExtension } = await import("./board.ts"); const { snapshot, Swarm } = await import("./swarm-state.ts");
   const dir = await mkdtemp(join(tmpdir(), "pi-swarm-test-"));
   const faux = fauxProvider();
   const models = createModels();
@@ -97,12 +97,13 @@ test("add installs pi-guards' extensions in the worker's harness, also when pi-g
   await on.session_shutdown({ reason: "quit" }, ctx);
 });
 
-test("a reload that loads index.ts again keeps the session's board: the new copy finds the ref and board the old one made", async () => {
+test("a reload that loads the board module again keeps the session's board: the new copy finds the ref and board the old one made", async () => {
   const { loadTwice } = await import("@minhtri2710/pi-durable-shared/testing");
-  const [older, newer] = await loadTwice<typeof import("./index.ts")>(new URL("./index.ts", import.meta.url).href);
+  const [older, newer] = await loadTwice<typeof import("./board.ts")>(new URL("./board.ts", import.meta.url).href);
+  const { default: swarm } = await import("./index.ts");
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} } };
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-  older.default({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   try {
     await tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
     assert.equal(newer.refFor(ctx), older.refFor(ctx), "one ref per session across module copies");
@@ -111,7 +112,7 @@ test("a reload that loads index.ts again keeps the session's board: the new copy
 });
 
 test("after a reload a worker's post reaches the live coordinator, not the reloaded-away instance", async () => {
-  const { default: swarm, snapshot, Swarm } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { snapshot, Swarm } = await import("./swarm-state.ts");
   const { fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} } };
   // An instance whose pi Pi has invalidated throws on every call, as after /reload.
@@ -148,7 +149,7 @@ test("after a reload a worker's post reaches the live coordinator, not the reloa
 test("a post landing while a worker's wait expires reaches the worker", async () => {
   const { Harness, createRegistry, MemoryStorage } = await import("@earendil-works/pi-durable");
   const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
-  const { appendMessage, createSwarmExtension, Swarm } = await import("./index.ts");
+  const { appendMessage, createSwarmExtension } = await import("./board.ts"); const { Swarm } = await import("./swarm-state.ts");
   const faux = fauxProvider(), models = createModels();
   models.setProvider(faux.provider);
   faux.setResponses([fauxAssistantMessage(fauxToolCall("swarm", { action: "wait", timeoutMs: 100 }), { stopReason: "toolUse" }), fauxAssistantMessage("done")]);
@@ -180,7 +181,7 @@ test("a post landing while a worker's wait expires reaches the worker", async ()
 test("the pane's transcript of a worker follows its commits and stops at the stop", async () => {
   const { Harness, createRegistry, MemoryStorage } = await import("@earendil-works/pi-durable");
   const { createModels, fauxProvider, fauxAssistantMessage } = await import("@earendil-works/pi-ai");
-  const { createSwarmExtension, paneSource, Swarm } = await import("./index.ts");
+  const { createSwarmExtension } = await import("./board.ts"); const { paneSource } = await import("./swarm-view.ts"); const { Swarm } = await import("./swarm-state.ts");
   const faux = fauxProvider(), models = createModels();
   models.setProvider(faux.provider);
   faux.setResponses([fauxAssistantMessage("first answer"), fauxAssistantMessage("second answer")]);
@@ -231,7 +232,7 @@ test("a worker added before pi-guards arrives gets its guards once they are inst
   faux.setResponses(Array.from({ length: 4 }, () => abortableHang) as never);
   await tools.swarm.execute("id", { action: "add", name: "early", brief: "b", model: `${model.provider}/${model.id}` }, undefined, undefined, ctx);
   const runtime = await getDurableRuntime(ctx, "pi-swarm");
-  const early = (await runtime.harness.snapshot((await import("./index.ts")).Swarm, BACKGROUND_CONTEXT))!.workers[0];
+  const early = (await runtime.harness.snapshot((await import("./swarm-state.ts")).Swarm, BACKGROUND_CONTEXT))!.workers[0];
   // pi-guards arrives while the runtime stays open.
   (globalThis as any)[key] = { version: 1, extensions: () => [defineExtension({ name: "guard-late" })], opened: () => {}, closed: () => {}, pending: () => [] };
   await tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
@@ -242,7 +243,7 @@ test("a worker added before pi-guards arrives gets its guards once they are inst
 });
 
 test("a worker is recorded with its conversation: a refused add creates none, and a brief not yet sent goes out at the next session start", async () => {
-  const { default: swarm, Swarm } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts");
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
@@ -275,7 +276,7 @@ test("a worker is recorded with its conversation: a refused add creates none, an
 });
 
 test("a worker whose run fails with a peer's message queued answers that message instead of staying busy", async () => {
-  const { default: swarm, Swarm } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts");
   const { fauxProvider, fauxAssistantMessage } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel();
@@ -307,7 +308,7 @@ test("a worker whose run fails with a peer's message queued answers that message
 });
 
 test("a worker whose run hits a quota pauses, shows as paused, and a mention of it starts it again", async () => {
-  const { default: swarm, Swarm } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts");
   const { fauxProvider, fauxAssistantMessage } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel();
@@ -347,7 +348,7 @@ test("a worker whose run hits a quota pauses, shows as paused, and a mention of 
 });
 
 test("status shows each worker's tokens, cost and context from its conversation, and the swarm's total", async () => {
-  const { default: swarm, Swarm } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts");
   const { fauxProvider, fauxAssistantMessage } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const { UsageDoc } = await import("@earendil-works/pi-durable");
@@ -379,7 +380,7 @@ test("status shows each worker's tokens, cost and context from its conversation,
 test("a post after a wait's deadline, before its wake reads the board, reaches the worker once", async () => {
   const { Harness, createRegistry, MemoryStorage } = await import("@earendil-works/pi-durable");
   const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
-  const { createSwarmExtension, Swarm } = await import("./index.ts");
+  const { createSwarmExtension } = await import("./board.ts"); const { Swarm } = await import("./swarm-state.ts");
   const faux = fauxProvider(), models = createModels();
   models.setProvider(faux.provider);
   faux.setResponses([fauxAssistantMessage(fauxToolCall("swarm", { action: "wait", timeoutMs: 100 }), { stopReason: "toolUse" }), fauxAssistantMessage("done"), fauxAssistantMessage("again"), fauxAssistantMessage("again")]);
@@ -418,7 +419,7 @@ test("a post after a wait's deadline, before its wake reads the board, reaches t
 test("a mention posted right after another post woke a worker's wait reaches the worker once", async () => {
   const { Harness, createRegistry, MemoryStorage } = await import("@earendil-works/pi-durable");
   const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
-  const { createSwarmExtension, Swarm } = await import("./index.ts");
+  const { createSwarmExtension } = await import("./board.ts"); const { Swarm } = await import("./swarm-state.ts");
   const faux = fauxProvider(), models = createModels();
   models.setProvider(faux.provider);
   faux.setResponses([fauxAssistantMessage(fauxToolCall("swarm", { action: "wait", timeoutMs: 60000 }), { stopReason: "toolUse" }), fauxAssistantMessage("done"), fauxAssistantMessage("again"), fauxAssistantMessage("again")]);
@@ -448,7 +449,7 @@ test("a mention posted right after another post woke a worker's wait reaches the
 test("a mention a wait took over reaches the worker when the wait is aborted before returning it", async () => {
   const { Harness, createRegistry, MemoryStorage } = await import("@earendil-works/pi-durable");
   const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
-  const { createSwarmExtension, Swarm } = await import("./index.ts");
+  const { createSwarmExtension } = await import("./board.ts"); const { Swarm } = await import("./swarm-state.ts");
   const faux = fauxProvider(), models = createModels();
   models.setProvider(faux.provider);
   faux.setResponses([fauxAssistantMessage(fauxToolCall("swarm", { action: "wait", timeoutMs: 60000 }), { stopReason: "toolUse" }), fauxAssistantMessage("done"), fauxAssistantMessage("again"), fauxAssistantMessage("again")]);
@@ -492,7 +493,7 @@ test("a shutdown while an open is pending closes that runtime and does not reope
   await assert.rejects(opening, /closed while opening/);
   assert.equal(await hasDurableRuntime(ctx, "pi-swarm"), false);
   // A tool call racing the shutdown of an open runtime does not hand the closed one back to the board.
-  const { default: swarm, refFor } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { refFor } = await import("./board.ts");
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   await tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
@@ -546,7 +547,7 @@ test("reading models, status or a transcript creates no swarm database; only the
 test("a post from a conversation that is no swarm worker is refused", async () => {
   const { Harness, createRegistry, MemoryStorage } = await import("@earendil-works/pi-durable");
   const { createModels } = await import("@earendil-works/pi-ai");
-  const { createSwarmExtension, snapshot } = await import("./index.ts");
+  const { createSwarmExtension } = await import("./board.ts"); const { snapshot } = await import("./swarm-state.ts");
   const ref: any = {}, board = createSwarmExtension(ref), registry = createRegistry(), models = createModels();
   registry.install(board);
   const harness = await Harness.open(new MemoryStorage(), { models: () => models, registry }, BACKGROUND_CONTEXT);
@@ -558,7 +559,7 @@ test("a post from a conversation that is no swarm worker is refused", async () =
 });
 
 test("stopping a worker drops its returned waits", async () => {
-  const { default: swarm, Waiters } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Waiters } = await import("./swarm-state.ts");
   const { fauxProvider } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel();
@@ -569,7 +570,7 @@ test("stopping a worker drops its returned waits", async () => {
   faux.setResponses(Array.from({ length: 4 }, () => abortableHang) as never);
   await tools.swarm.execute("id", { action: "add", name: "early", brief: "b", model: `${model.provider}/${model.id}` }, undefined, undefined, ctx);
   const runtime = await getDurableRuntime(ctx, "pi-swarm");
-  const { Swarm: Roster } = await import("./index.ts");
+  const { Swarm: Roster } = await import("./swarm-state.ts");
   const earlyConversation = (await runtime.harness.snapshot(Roster, BACKGROUND_CONTEXT))!.workers.find((worker) => worker.name === "early")!.conversationId;
   // A returned wait of an earlier worker that had the same name (another conversation) is not this worker's.
   await runtime.harness.commit(async (tx) => { (await tx.doc(Waiters)).waiters.push({ taskId: 99, cursor: 0, name: "early", conversationId: earlyConversation, returned: true }, { taskId: 98, cursor: 0, name: "other", conversationId: -1, returned: true }, { taskId: 97, cursor: 0, name: "early", conversationId: -2, returned: true }); }, BACKGROUND_CONTEXT);
@@ -579,7 +580,7 @@ test("stopping a worker drops its returned waits", async () => {
 });
 
 test("a worker's board read in one session does not show another session's board", async () => {
-  const { default: swarm, Swarm } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts");
   const instance = () => {
     const tools: Record<string, any> = {}, on: Record<string, Function> = {};
     swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
@@ -602,7 +603,7 @@ test("a worker's board read in one session does not show another session's board
 });
 
 test("on session start a stopped worker that still runs is aborted, and a wait cut off before parking hands back its posts", async () => {
-  const { default: swarm, Swarm, Waiters } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm, Waiters } = await import("./swarm-state.ts");
   const { fauxProvider, fauxAssistantMessage } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel();
@@ -645,7 +646,7 @@ test("add with worktree gives the worker its own branch and checkout, and refuse
   const { execFileSync } = await import("node:child_process");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
-  const { default: swarm, snapshot } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { snapshot } = await import("./swarm-state.ts");
   const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
@@ -743,7 +744,7 @@ test("add with worktree gives the worker its own branch and checkout, and refuse
 });
 
 test("a worker's post answering the coordinator's wait is not also sent as a follow-up turn", async () => {
-  const { default: swarm, Swarm } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts");
   const { fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
   const faux = fauxProvider(), model = faux.getModel();
   // The session's registry: each swarm call syncs the runtime's models from it.
@@ -799,7 +800,7 @@ test("a worker post held while the coordinator ran reaches it after a quit and r
   const { mkdtemp, rm } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
-  const { default: swarm, appendMessage } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { appendMessage } = await import("./board.ts");
   const dir = await mkdtemp(join(tmpdir(), "pi-swarm-deliver-"));
   const ctx = { ...context("disk"), sessionManager: { getSessionId: () => `disk-${crypto.randomUUID()}`, getSessionDir: () => dir }, hasUI: false, ui: { setStatus: () => {} } };
   const id = ctx.sessionManager.getSessionId();
@@ -836,7 +837,7 @@ test("a worker post held while the coordinator ran reaches it after a quit and r
 });
 
 test("add posts the brief on the board once, hands the worker that post, and gives it grep and find", async () => {
-  const { default: swarm, Swarm } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts");
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
@@ -873,7 +874,7 @@ test("add posts the brief on the board once, hands the worker that post, and giv
 });
 
 test("a post whose follow-up fails to send stays unread and goes out on the next flush", async () => {
-  const { default: swarm, Swarm, appendMessage } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts"); const { appendMessage } = await import("./board.ts");
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
@@ -901,7 +902,7 @@ test("a post whose follow-up fails to send stays unread and goes out on the next
 });
 
 test("a batch add starts every worker or none, the default wake passes only mentions, and a fork starts from the peer's history", async () => {
-  const { default: swarm, Swarm, appendMessage, refFor } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts"); const { appendMessage, refFor } = await import("./board.ts");
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
@@ -971,7 +972,7 @@ test("a batch add starts every worker or none, the default wake passes only ment
 });
 
 test("a reload stops the stall timer of the old module and the new instance starts its own", async () => {
-  const { default: swarm, refFor } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { refFor } = await import("./board.ts");
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
@@ -995,7 +996,7 @@ test("a reload stops the stall timer of the old module and the new instance star
 });
 
 test("the stall monitor posts once for unread worker posts, wakes the coordinator through its filter, and a worker's status shows its cursors", async () => {
-  const { default: swarm, Swarm, refFor, stallTick, STALL_TICK_MS } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts"); const { refFor, stallTick, STALL_TICK_MS } = await import("./board.ts");
   const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel();
@@ -1031,7 +1032,7 @@ test("the stall monitor posts once for unread worker posts, wakes the coordinato
 });
 
 test("telling a worker to resume changes only the stored record, not the shared snapshot a caller holds", async () => {
-  const { default: swarm, Swarm } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts");
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
@@ -1055,7 +1056,7 @@ test("telling a worker to resume changes only the stored record, not the shared 
 });
 
 test("a flush that began while the coordinator was idle sends nothing once its turn has started", async () => {
-  const { default: swarm, appendMessage } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { appendMessage } = await import("./board.ts");
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
@@ -1081,7 +1082,7 @@ test("a flush that began while the coordinator was idle sends nothing once its t
 });
 
 test("a reload's shutdown leaves no coordinator notifier of the closed instance on the shared reference", async () => {
-  const { default: swarm, refFor } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { refFor } = await import("./board.ts");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const on: Record<string, Function> = {};
   swarm({ registerTool: () => {}, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
@@ -1146,7 +1147,7 @@ test("the status shows the title and notes without control characters", async ()
 });
 
 test("overview replaces the swarm's overview, is stored in the board doc, and a malformed one changes nothing", async () => {
-  const { default: swarm, snapshot } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { snapshot } = await import("./swarm-state.ts");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
@@ -1167,7 +1168,7 @@ test("overview replaces the swarm's overview, is stored in the board doc, and a 
 });
 
 test("a post that finds a parked wait already ended keeps the entry that holds earlier posts, so its cancel still hands them over", async () => {
-  const { appendMessage, Swarm, Waiters } = await import("./index.ts");
+  const { appendMessage } = await import("./board.ts"); const { Swarm, Waiters } = await import("./swarm-state.ts");
   const ctx = context(`memory-${crypto.randomUUID()}`);
   const runtime = await getDurableRuntime(ctx, "pi-swarm");
   try {
@@ -1186,7 +1187,7 @@ test("a post that finds a parked wait already ended keeps the entry that holds e
 
 
 test("a session that ends while its workers are being recovered starts no stall monitor", async () => {
-  const { default: swarm, refFor, Swarm } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { refFor } = await import("./board.ts"); const { Swarm } = await import("./swarm-state.ts");
   const { fauxProvider } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel();
@@ -1206,7 +1207,7 @@ test("a session that ends while its workers are being recovered starts no stall 
 
 
 test("a transcript page whose newest entries have no text still offers the cursor to the older ones", async () => {
-  const { default: swarm, Swarm } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts");
   const { fauxProvider } = await import("@earendil-works/pi-ai");
   const { defineEntry } = await import("@earendil-works/pi-durable");
   const Blank = defineEntry<{ n: number }>("test.blank");
@@ -1273,7 +1274,7 @@ test("review fixes: stopped model rejection, uncleaned stopped name reuse, and t
   const registry = { getAll: () => [model], getAvailable: () => [model], getProvider: () => undefined, find: (p: string, id: string) => p === model.provider && id === model.id ? model : undefined, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const fullCtx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
-  const { default: swarm, Swarm } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts");
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {}, setModel: async () => true, setThinkingLevel: () => {} } as any);
   try {
     await tools.swarm.execute("id", { action: "read" }, undefined, undefined, fullCtx);
@@ -1304,7 +1305,7 @@ test("review fixes: stopped model rejection, uncleaned stopped name reuse, and t
 });
 
 test("add with tools gives the worker those tools plus the swarm board, and an unknown tool starts nothing", async () => {
-  const { default: swarm, Swarm } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts");
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
@@ -1328,7 +1329,7 @@ test("add with tools gives the worker those tools plus the swarm board, and an u
 });
 
 test("the swarm codemode section renders its hint only when the request offers codemode", async () => {
-  const { codemodeSection: section } = await import("./index.ts");
+  const { codemodeSection: section } = await import("./board.ts");
   const input = (...names: string[]) => ({ agent: { tools: names.map((n) => ({ name: n })) } }) as never;
   assert.match(String(section.render(input("read", "codemode"))), /Promise\.allSettled/);
   assert.equal(section.render(input("read")), undefined);
@@ -1371,7 +1372,7 @@ test("an add whose worker options fail after its worktree was made removes the w
 });
 
 test("switching a worker's thinking leaves the board snapshot a caller holds as it was", async (t) => {
-  const { Swarm } = await import("./index.ts");
+  const { Swarm } = await import("./swarm-state.ts");
   const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
   const s = await swarmOn();
   t.after(() => s.shutdown());
@@ -1388,7 +1389,7 @@ test("switching a worker's thinking leaves the board snapshot a caller holds as 
 });
 
 test("a follow-up whose read record fails to commit is recorded by the next flush, and not sent again", async (t) => {
-  const { Swarm, appendMessage } = await import("./index.ts");
+  const { Swarm } = await import("./swarm-state.ts"); const { appendMessage } = await import("./board.ts");
   const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
   const s = await swarmOn();
   t.after(() => s.shutdown());
@@ -1409,7 +1410,7 @@ test("a follow-up whose read record fails to commit is recorded by the next flus
 });
 
 test("a worker whose run fails wakes a dormant stall monitor", async (t) => {
-  const { Swarm, refFor } = await import("./index.ts");
+  const { Swarm } = await import("./swarm-state.ts"); const { refFor } = await import("./board.ts");
   const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
   const s = await swarmOn();
   t.after(() => s.shutdown());
@@ -1428,7 +1429,7 @@ test("a worker whose run fails wakes a dormant stall monitor", async (t) => {
 });
 
 test("a board where the only working worker waits on the board goes dormant", async (t) => {
-  const { Swarm, Waiters, refFor, stallTick } = await import("./index.ts");
+  const { Swarm, Waiters } = await import("./swarm-state.ts"); const { refFor, stallTick } = await import("./board.ts");
   const { STALL_DORMANT_TICKS } = await import("./swarm-utils.ts");
   const { fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
   const s = await swarmOn();
@@ -1447,7 +1448,7 @@ test("a board where the only working worker waits on the board goes dormant", as
 
 
 test("add takes the least busy available model of a registered level (the first, when none is busy), a named model wins, and an unset level keeps the session's", async () => {
-  const { default: swarm, Swarm } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts");
   const { fauxProvider } = await import("@earendil-works/pi-ai");
   const faux = fauxProvider(), model = faux.getModel(), own = `${model.provider}/${model.id}`;
   const unregister = registerLevelsProvider(() => ({ hard: [{ model: "gone/x" }, { model: "locked/y" }, { model: `${model.provider}/big`, thinking: "high" }] }));
@@ -1471,7 +1472,7 @@ test("add takes the least busy available model of a registered level (the first,
 
 
 test("a worker whose run fails on its model with a transient error goes on in the same conversation on the next model of its levels, and fails naming them when none is left", async () => {
-  const { default: swarm, Swarm } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts");
   const { fauxProvider, fauxAssistantMessage } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider({ models: [{ id: "m1" }, { id: "m2" }] }), provider = faux.getModel().provider;
@@ -1510,7 +1511,7 @@ test("a worker whose run fails on its model with a transient error goes on in th
 });
 
 test("a worker repeating a failing tool call is reported as looping, opens the stall, and the triage lists it and nudges it", async () => {
-  const { default: swarm, Swarm, refFor, stallTick, triageSource, paneSource } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts"); const { refFor, stallTick } = await import("./board.ts"); const { triageSource, paneSource } = await import("./swarm-view.ts");
   const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel();
@@ -1555,7 +1556,7 @@ test("a worker repeating a failing tool call is reported as looping, opens the s
 });
 
 test("a plan is shown as a card the user starts, edits a brief of, or cancels; without a UI or with a bad member nothing is asked or started", async () => {
-  const { default: swarm, Swarm } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts");
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = { ...faux.getModel(), cost: { input: 3, output: 15, cacheRead: 0, cacheWrite: 0 } }, spec = `${model.provider}/${model.id}`;
@@ -1607,7 +1608,7 @@ test("a plan is shown as a card the user starts, edits a brief of, or cancels; w
 });
 
 test("a blind worker sees only its brief and posts naming it: not @all, not its group, not the whole board with since: 0, also in a wait", async () => {
-  const { default: swarm, Swarm, Waiters } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm, Waiters } = await import("./swarm-state.ts");
   const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel();
@@ -1643,7 +1644,7 @@ test("a blind worker sees only its brief and posts naming it: not @all, not its 
 });
 
 test("no worker is forked into or from a blind one, and a plan puts a blind verifier on a provider no builder uses, or warns", async () => {
-  const { default: swarm, Swarm } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
@@ -1675,7 +1676,7 @@ test("no worker is forked into or from a blind one, and a plan puts a blind veri
 });
 
 test("4.1 plan pins resolved model and thinking for every member so startBatch never re-resolves level or breaks blind diversity", async () => {
-  const { default: swarm, Swarm } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts");
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
   const { resetModelLoad, resetDemotedModels } = await import("@minhtri2710/pi-durable-shared/levels");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
@@ -1716,7 +1717,7 @@ test("4.1 plan pins resolved model and thinking for every member so startBatch n
 });
 
 test("4.2 blind worker ignores pre-join posts (since: 0, omitted since, wait since: 0) and other builders' briefs mentioning it", async () => {
-  const { default: swarm, Swarm, Waiters, appendMessage } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm, Waiters } = await import("./swarm-state.ts"); const { appendMessage } = await import("./board.ts");
   const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel();
@@ -1753,7 +1754,7 @@ test("4.2 blind worker ignores pre-join posts (since: 0, omitted since, wait sin
 });
 
 test("4.2 blind provider/family selection respects existing builders, level search, fallback thinking, and switchWorkerModel exclusion", async () => {
-  const { default: swarm, Swarm } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts");
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
   const { resetModelLoad, resetDemotedModels } = await import("@minhtri2710/pi-durable-shared/levels");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
@@ -1848,7 +1849,7 @@ test("intra-batch checkGroupClash rejects ambiguous base and <base>-k names in t
 });
 
 test("4.3 & 4.4 plan gate blocks add after /swarm <goal> in UI sessions without opening runtime, persists on cancel, clears on start, bypasses without UI, and View a brief notifies without mutating", async () => {
-  const { default: swarm, Swarm, refFor } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts"); const { refFor } = await import("./board.ts");
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
@@ -1891,7 +1892,7 @@ test("4.3 & 4.4 plan gate blocks add after /swarm <goal> in UI sessions without 
 });
 
 test("4.5 reusing a stopped worker name keeps the old record, transcript by id, active lookup by name, total usage and stoppedUsage cache", async () => {
-  const { default: swarm, Swarm, refFor } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts"); const { refFor } = await import("./board.ts");
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
@@ -1950,7 +1951,7 @@ test("4.5 reusing a stopped worker name keeps the old record, transcript by id, 
 });
 
 test("triageSource.deliver('coordinator') serializes through ref.flushing and never duplicates a follow-up", async () => {
-  const { default: swarm, appendMessage, triageSource, refFor } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { appendMessage, refFor } = await import("./board.ts"); const { triageSource } = await import("./swarm-view.ts");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
@@ -1971,7 +1972,7 @@ test("triageSource.deliver('coordinator') serializes through ref.flushing and ne
 });
 
 test("P1.1 structured evidence posts infer kinds, flag ungrounded claims, tag briefs, and filter read by kinds without skipping unread posts", async () => {
-  const { default: swarm, Swarm, appendMessage, paneSource } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts"); const { appendMessage } = await import("./board.ts"); const { paneSource } = await import("./swarm-view.ts");
   const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
@@ -2040,7 +2041,7 @@ test("P1.2 integrate uses isolated worktree, aborts conflicts cleanly, checks ou
   const { mkdtemp, rm, stat, writeFile, readFile } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
-  const { default: swarm, Swarm, paneSource } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts"); const { paneSource } = await import("./swarm-view.ts");
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const exec = promisify(execFile);
@@ -2154,7 +2155,7 @@ test("P1.3 park sleeps indefinitely on signal (mentionsOnly default true), survi
   const { Harness, createRegistry } = await import("@earendil-works/pi-durable");
   const { openNodeSqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite/node");
   const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
-  const { appendMessage, createSwarmExtension, paneSource, triageSource, refFor, Swarm, Waiters } = await import("./index.ts");
+  const { appendMessage, createSwarmExtension, refFor } = await import("./board.ts"); const { paneSource, triageSource } = await import("./swarm-view.ts"); const { Swarm, Waiters } = await import("./swarm-state.ts");
   const dir = await mkdtemp(join(tmpdir(), "pi-swarm-park-"));
   const faux = fauxProvider(), models = createModels();
   models.setProvider(faux.provider);
@@ -2239,7 +2240,7 @@ test("Wave 4: startBatch rollback deletes verifiedSha on failed detached verifie
   const { promisify } = await import("node:util");
   const { tmpdir } = await import("node:os");
   const { join, dirname, basename } = await import("node:path");
-  const { default: swarm, Swarm } = await import("./index.ts");
+  const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts");
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
   const exec = promisify(execFile);
   const git = async (cwd: string, ...args: string[]) => (await exec("git", args, { cwd })).stdout.trim();

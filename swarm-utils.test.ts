@@ -214,7 +214,7 @@ test("only a failed worker whose last run hit a quota or rate limit is paused, a
   assert.deepEqual([displayStatus({ status: "failed", lastError: quota }), displayStatus({ status: "failed", lastError: "failed: crashed" })], ["paused", "failed"]);
   const workers = [{ name: "api", id: "a", status: "failed" as const, lastError: quota }, { name: "ui", id: "u", status: "failed" as const, lastError: "auth: 401" }];
   assert.deepEqual(overview(workers, []), ["Overview · 2 workers · 1 paused · 1 failed", "  api · paused", "  ui · failed"]);
-  assert.deepEqual(widgetLines({ workers, messages: [] }).slice(1), [`  ‖ api · paused · ${quota}`, "  ✗ ui · failed · auth: 401"]);
+  assert.deepEqual(widgetLines({ workers, messages: [] }).slice(1), [`‖ Agent(worker: api)  paused · ${quota}`, "✗ Agent(worker: ui)  failed · auth: 401"]);
   assert.equal(statusBar([...workers, { status: "working" }, { status: "stopped" }], 2), "swarm 2 approval · 1 working · 1 paused · 1 failed · /swarm");
   assert.equal(statusBar([{ status: "stopped" }]), undefined);
 });
@@ -283,7 +283,7 @@ test("a clock reads local HH:MM, with seconds on request", () => {
   assert.equal(formatClock("nope"), "--:--");
 });
 
-test("the widget shows the swarm with its latest post, then live workers by state with their latest post", () => {
+test("the widget shows the swarm with its latest post, then an Agent row per live worker by state with its latest post and turn time", () => {
   const post = (seq: number, workerId: string, text: string) => ({ seq, id: String(seq), workerId, text, mentions: [], timestamp: "now" });
   const messages = [post(1, "api", "starting"), post(2, "ui", "done:\n  forms"), post(3, "verifier", "@api fix tests")];
   const workers = [
@@ -294,26 +294,26 @@ test("the widget shows the swarm with its latest post, then live workers by stat
     { name: "old", id: "o", status: "stopped" as const },
   ];
   assert.deepEqual(widgetLines({ title: "Perf", workers, messages }, new Set(["d"])), [
-    "● Swarm(Perf) · verifier: @api fix tests · 3 posts · alt+s board · alt+x dismiss",
-    "  ● api · working · #1: starting",
-    "  ! db · awaiting approval",
-    "  ○ ui · waiting · #2: done: forms",
-    "  ✗ verifier · failed · quota",
+    "● Swarm(Perf)  verifier: @api fix tests · 3 posts · alt+s board · alt+x dismiss",
+    "● Agent(worker: api)  working · #1: starting",
+    "! Agent(worker: db)  awaiting approval",
+    "○ Agent(worker: ui)  waiting · #2: done: forms",
+    "✗ Agent(worker: verifier)  failed · quota",
   ]);
   assert.deepEqual(widgetLines({ workers: [workers[4]], messages }), [], "no live worker, no widget");
   const now = Date.parse("2026-01-01T01:00:00.000Z");
   const timed = widgetLines({ workers: [{ ...workers[1], startedAt: "2026-01-01T00:56:48.000Z" }, { ...workers[2], startedAt: "2026-01-01T00:00:00.000Z" }, { ...workers[0], startedAt: "2026-01-01T00:56:48.000Z" }], messages }, new Set(["d"]), now);
-  assert.equal(timed[1], "  ● api · working · 3m12s · #1: starting", "a working row shows its turn time");
-  assert.equal(timed[2], "  ! db · awaiting approval", "an approval row shows no time");
-  assert.ok(!timed.some((line) => line.includes("ui · waiting") && /\d+m\d+s/.test(line)), "only a working row shows time");
+  assert.equal(timed[1], "● Agent(worker: api)  working · #1: starting · 3m12s", "a working row ends with its turn time");
+  assert.equal(timed[2], "! Agent(worker: db)  awaiting approval", "an approval row shows no time");
+  assert.ok(!timed.some((line) => line.includes("worker: ui") && /\d+m\d+s/.test(line)), "only a working row shows time");
   const seen: [string, string][] = [];
   widgetLines({ workers: [...workers.slice(0, 4), ...Array.from({ length: 4 }, (_, i) => ({ name: `x${i}`, id: `x${i}`, status: "waiting" as const }))], messages }, new Set(["d"]), now, (kind, text) => { seen.push([kind, text]); return text; });
   assert.deepEqual([...new Set(seen.map(([kind]) => kind))].sort(), ["approval", "detail", "failed", "header", "more", "waiting", "working"]);
   assert.ok(seen.every(([kind, text]) => kind === "detail" ? text.startsWith(" · ") : true), "detail is its own segment");
   const many = Array.from({ length: 8 }, (_, i) => ({ name: `w${i}`, id: `w${i}`, status: "waiting" as const }));
   const lines = widgetLines({ workers: many, messages: [] });
-  assert.equal(lines.length, 7);
-  assert.equal(lines.at(-1), "  … 3 more");
+  assert.deepEqual(lines.slice(1), ["○ Agent(worker: w0)  waiting", "○ Agent(worker: w1)  waiting", "○ Agent(worker: w2)  waiting", "○ Agent(worker: w3)  waiting", "○ Agent(worker: w4)  waiting", "↓ 3 more"]);
+  assert.equal(widgetLines({ workers: many.slice(0, 5), messages: [] }).length, 6, "five workers fit without a more row");
 });
 
 test("usage reads as short token counts, dollars and a context percent that turns yellow above 60% and red above 85%", () => {
@@ -326,14 +326,14 @@ test("usage reads as short token counts, dollars and a context percent that turn
   assert.equal(usageText({ input: 5, output: 1, cost: 1 }), "↑5 ↓1 · $1.00", "no known window: no context");
 });
 
-test("the widget shows each worker's context and cost, and the whole swarm's spend, stopped workers included", () => {
+test("the widget shows each live worker's context and cost, with no total row", () => {
   const workers = [{ name: "api", id: "a", status: "working" as const }, { name: "ui", id: "u", status: "waiting" as const }, { name: "old", id: "o", status: "stopped" as const }];
   const usage = { a: { input: 90_000, output: 4_000, cost: 1.5, context: 180_000, contextWindow: 200_000 }, u: { input: 1_000, output: 200, cost: 0.25 }, o: { input: 9_000, output: 800, cost: 0.25 } };
   const seen: [string, string][] = [];
   const lines = widgetLines({ workers, messages: [], usage }, new Set(), 0, (kind, text) => { seen.push([kind, text]); return text; });
-  assert.deepEqual(lines.slice(1), ["  ● api · working · ctx 90% · $1.50", "  ○ ui · waiting · $0.25", "  Σ ↑100k ↓5k · $2.00"]);
+  assert.deepEqual(lines.slice(1), ["● Agent(worker: api)  working · ctx 90% · $1.50", "○ Agent(worker: ui)  waiting · $0.25"]);
   assert.ok(seen.some(([kind, text]) => kind === "usage" && text === " · ctx 90% · $1.50"), "usage is its own segment");
-  assert.equal(widgetLines({ workers, messages: [] }).length, 3, "no usage loaded yet: no usage cells and no total");
+  assert.deepEqual(widgetLines({ workers, messages: [] }).slice(1), ["● Agent(worker: api)  working", "○ Agent(worker: ui)  waiting"], "no usage loaded yet: no usage cells");
 });
 
 test("@coordinator, @monitor and @user wake only that author, never a batch worker named after it, and no worker may take those names", () => {
@@ -390,7 +390,7 @@ test("waitersOn follows waits through chains: a member whose newest post names a
 
 test("an open stall shows in the widget and the status bar with the triage key", () => {
   const workers = [{ name: "api", id: "a", status: "working" as const }];
-  assert.equal(widgetLines({ title: "Perf", stall: "api", workers, messages: [] })[0], "● Swarm(Perf) · ⚠ stall @api · alt+t · 0 posts · alt+s board · alt+x dismiss");
+  assert.equal(widgetLines({ title: "Perf", stall: "api", workers, messages: [] })[0], "● Swarm(Perf)  ⚠ stall @api · alt+t · 0 posts · alt+s board · alt+x dismiss");
   assert.equal(statusBar(workers, 0, "api"), "swarm 1 working · ⚠ stall @api · alt+t · /swarm");
   assert.equal(statusBar(workers), "swarm 1 working · /swarm");
 });
@@ -588,9 +588,9 @@ test("P1.3 parked workers display as waiting across displayStatus, statusBar, wi
     workers: [parked, active],
     messages: [],
   }, new Set(), now);
-  assert.equal(lines[0], "● Swarm(Demo) · verification: stale (verified @2222222, head @3333333) · 0 posts · alt+s board · alt+x dismiss");
-  assert.equal(lines[1], "  ● api · working · 2m00s");
-  assert.equal(lines[2], "  ○ ui · waiting · parked: waiting on api schema");
+  assert.equal(lines[0], "● Swarm(Demo)  verification: stale (verified @2222222, head @3333333) · 0 posts · alt+s board · alt+x dismiss");
+  assert.equal(lines[1], "● Agent(worker: api)  working · 2m00s");
+  assert.equal(lines[2], "○ Agent(worker: ui)  waiting · parked: waiting on api schema");
   assert.doesNotMatch(lines[2]!, /10m00s/);
   assert.deepEqual(overview([parked, active], []), [
     "Overview · 2 workers · 1 working · 1 waiting",

@@ -419,7 +419,8 @@ type OverviewWorker = { name: string; id: string; status: WorkerSubmission["stat
 // earlier worker of that name.
 const postOf = (worker: OverviewWorker, messages: readonly BoardMessage[]) => messages.findLast((message) => message.seq > (worker.joined ?? 0) && message.workerId.toLowerCase() === worker.name.toLowerCase());
 const GLYPH = { working: "●", approval: "!", waiting: "○", paused: "‖", failed: "✗", stopped: "·" } as const;
-const MAX_WIDGET_WORKERS = 6;
+/** Worker rows the widget shows before it folds the rest into `↓ N more`. */
+const MAX_WIDGET_WORKERS = 5;
 /** The parts of the widget that take their own colour; `paint` wraps one whole segment, never text inside a post. */
 export type WidgetKind = "header" | "working" | "approval" | "waiting" | "paused" | "failed" | "usage" | "detail" | "more";
 /** A worker's usage in a widget row: `ctx 42% · $0.12`, the context left out when its model's window is unknown. */
@@ -428,29 +429,28 @@ const usageCell = (usage: WorkerUsage) => {
   return `${usage.contextWindow === undefined ? "" : `ctx ${percent === undefined ? "-" : `${percent}%`} · `}${formatCost(usage.cost)}`;
 };
 /**
- * The compact widget above the editor: the swarm with its post count and latest post, then each live worker with its
- * state, its context and cost once `usage` has them, and latest post, working ones first, then the whole swarm's spend.
+ * The compact widget below the editor: `● Swarm(<title>)` with its badges, latest post and post count, then a row
+ * `<glyph> Agent(worker: <name>)` per live worker with its state, its context and cost once `usage` has them, its error,
+ * parked reason or latest post, and its turn time while it works; working ones first, the rest folded into `↓ N more`.
  * `approval` names the workers whose call pi-guards parked.
  */
 export function widgetLines(state: { title?: string; stall?: string; verification?: VerificationSummary; workers: readonly (OverviewWorker & { lastError?: string; startedAt?: string })[]; messages: readonly BoardMessage[]; usage?: Readonly<Record<string, WorkerUsage>> }, approval: ReadonlySet<string> = new Set(), nowMs = Date.now(), paint: (kind: WidgetKind, text: string) => string = (_kind, text) => text): string[] {
   const live = state.workers.filter((worker) => worker.status !== "stopped");
   if (!live.length) return [];
   const latest = state.messages.at(-1);
-  const head = [`● Swarm(${oneLine(state.title ?? "swarm", 60)})`, ...(state.stall ? [stallBadge(state.stall)] : []), ...(state.verification ? [verificationBadge(state.verification)] : []), ...(latest ? [`${latest.workerId}: ${oneLine(latest.text, 80)}`] : []), `${state.messages.length} posts`, "alt+s board · alt+x dismiss"].join(" · ");
+  const head = `● Swarm(${oneLine(state.title ?? "swarm", 60)})  ${[...(state.stall ? [stallBadge(state.stall)] : []), ...(state.verification ? [verificationBadge(state.verification)] : []), ...(latest ? [`${latest.workerId}: ${oneLine(latest.text, 80)}`] : []), `${state.messages.length} posts`, "alt+s board · alt+x dismiss"].join(" · ")}`;
   const stateOf = (worker: OverviewWorker) => worker.status === "working" && approval.has(worker.id) ? "approval" : displayStatus(worker);
   const rows = [...live].sort((a, b) => ORDER.indexOf(stateOf(a)) - ORDER.indexOf(stateOf(b))).map((worker) => {
     const label = stateOf(worker) as Exclude<ReturnType<typeof stateOf>, "stopped">, post = postOf(worker, state.messages);
     const started = worker.startedAt ? Date.parse(worker.startedAt) : NaN;
-    const elapsed = label === "working" && !Number.isNaN(started) ? ` · ${formatElapsed(nowMs - started)}` : "";
+    const elapsed = label === "working" && !Number.isNaN(started) ? paint(label, ` · ${formatElapsed(nowMs - started)}`) : "";
     let detail = "";
     if ((label === "failed" || label === "paused") && worker.lastError) detail = worker.lastError; else if (worker.status === "working" && worker.parkedReason && label === "waiting") detail = `parked: ${worker.parkedReason}`; else if (post) detail = `#${post.seq}: ${post.text}`;
     const usage = state.usage?.[worker.id];
-    return paint(label, `  ${GLYPH[label]} ${worker.name} · ${label === "approval" ? "awaiting approval" : label}${elapsed}`) + (usage ? paint("usage", ` · ${usageCell(usage)}`) : "") + (detail ? paint("detail", ` · ${oneLine(detail, 100)}`) : "");
+    return paint(label, `${GLYPH[label]} Agent(worker: ${worker.name})  ${label === "approval" ? "awaiting approval" : label}`) + (usage ? paint("usage", ` · ${usageCell(usage)}`) : "") + (detail ? paint("detail", ` · ${oneLine(detail, 100)}`) : "") + elapsed;
   });
   const hidden = rows.length - MAX_WIDGET_WORKERS;
-  // Every worker's spend, the stopped ones too: what the swarm has cost so far.
-  const total = state.usage && state.workers.some((worker) => state.usage![worker.id]) ? [paint("usage", `  Σ ${usageText(sumUsage(state.workers.map((worker) => state.usage![worker.id])))}`)] : [];
-  return [paint("header", head), ...(hidden > 0 ? [...rows.slice(0, MAX_WIDGET_WORKERS - 1), paint("more", `  … ${hidden + 1} more`)] : rows), ...total];
+  return [paint("header", head), ...rows.slice(0, MAX_WIDGET_WORKERS), ...(hidden > 0 ? [paint("more", `↓ ${hidden} more`)] : [])];
 }
 /** What the widget and the status bar show while a stall of `subject` is open. */
 const stallBadge = (subject: string) => `⚠ stall @${oneLine(subject, 48)} · alt+t`;

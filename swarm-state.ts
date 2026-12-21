@@ -1,0 +1,57 @@
+import { Type } from "typebox";
+import { type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
+import { defineDoc, defineSignal, type Extension } from "@earendil-works/pi-durable";
+import { type Tracked } from "@minhtri2710/pi-durable-shared/status";
+import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
+import { POST_KINDS, type BoardMessage, type IntegrationState, type StallHistory, type SwarmOverview, type VerificationRecord, type WorkerUsage } from "./swarm-utils.ts";
+import { type TriageView } from "./triage-pane.ts";
+
+/** The swarm and waiter documents, the board tool's schemas, and the per-session runtime reference shape. */
+/**
+ * `joined`: the board's sequence when it was added; earlier posts under its name are a predecessor's.  `lastReadSeq`,
+ * `lastPostSeq`: the newest post it read and wrote; `lastError`: why its last run failed (quota, auth or other), until it works again.
+ * `blind`: a verifier reached only by posts naming it itself (see `reaches`), never forked from or into.
+ * `attemptedModels`: the models its runs failed on with a transient error since its last answer, each left for the next of its levels.
+ */
+export type WorkerRecord = { id: string; name: string; blind?: true; model: string; thinking: string; brief: string; conversationId: number; submissionId: number; status: "working" | "waiting" | "stopped" | "failed"; joined?: number; lastReadSeq?: number; lastPostSeq?: number; lastError?: string; startedAt?: string; cwd?: string; branch?: string; verifiedSha?: string; attemptedModels?: string[] };
+/**
+ * `delivered`: every worker post up to it was handed to the coordinator, by a follow-up turn or a read or wait before one;
+ * with `coordinatorWake` `mentions`, a post that names neither it nor @all is passed over, left to a read or the stall
+ * monitor. `coordinatorLastReadSeq`: every post up to it the coordinator has read or been sent; `coordinatorSeen`: those
+ * after it that it has, so a restart neither sends them again nor reports them unread.
+ */
+export type SwarmState = { workers: WorkerRecord[]; messages: BoardMessage[]; sequence: number; delivered: number; coordinatorWake: "mentions" | "all"; coordinatorLastReadSeq: number; coordinatorSeen: number[]; title?: string; overview?: SwarmOverview; planPending?: boolean; integration?: IntegrationState; verifications?: VerificationRecord[] } & Record<string, JsonValue>;
+const initialSwarm = (): SwarmState => ({ workers: [], messages: [], sequence: 0, delivered: 0, coordinatorWake: "mentions", coordinatorLastReadSeq: 0, coordinatorSeen: [] });
+export const Swarm = defineDoc<SwarmState>({ kind: "swarm.state", version: 1, scope: "session", initial: initialSwarm, checkpointWhen: (_value, _ops, info) => info.deltasSinceBase > 64 });
+/**
+ * A parked wait; `held` are the posts it took over from a steer, which its cancel delivers. A wait that read the board
+ * stays listed as `returned` (no post is due to it), as an abort may still drop its result; the worker's next wait
+ * replaces it.
+ */
+export type Waiter = { taskId: number; cursor: number; name?: string; conversationId?: number; mentionsOnly?: true; held?: number[]; returned?: true; reason?: string; indefinite?: true };
+export const Waiters = defineDoc<{ waiters: Waiter[] } & Record<string, JsonValue>>({ kind: "swarm.waiters", version: 1, scope: "session", initial: () => ({ waiters: [] }), checkpointWhen: (_value, _ops, info) => info.deltasSinceBase > 64 });
+export const BoardPosted = defineSignal({ name: "swarm.board-posted", version: 1, schema: Type.Object({ seq: Type.Integer() }) });
+export type WaitCheckpoint = { cursor: number };
+export const MAX_WORKERS = 16;
+export const MAX_MESSAGES = 10_000;
+/** A brief is posted as `@<name> <brief>`, which appendMessage caps at 8000: 8000 less the 48-character name, the @ and the space. */
+export const MAX_BRIEF = 7_950;
+/** Models ask for longer waits than this; one is shortened rather than refused, which costs a turn to retry. */
+const MAX_WAIT_MS = 120_000;
+export const waitMs = (timeoutMs: number | undefined) => Math.min(timeoutMs ?? 30000, MAX_WAIT_MS);
+export const SHA_RE = /^[0-9a-f]{7,40}$/i;
+export const postKindSchema = Type.Union([Type.Literal("brief"), Type.Literal("evidence"), Type.Literal("hypothesis"), Type.Literal("contract"), Type.Literal("blocker"), Type.Literal("review"), Type.Literal("fix"), Type.Literal("result")]);
+export const postSourceSchema = Type.Object({ file: Type.Optional(Type.String({ minLength: 1, maxLength: 300 })), line: Type.Optional(Type.Integer({ minimum: 1 })), commit: Type.Optional(Type.String({ minLength: 7, maxLength: 40 })), check: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })), exitCode: Type.Optional(Type.Integer()) });
+export const shaSchema = Type.String({ minLength: 7, maxLength: 40, pattern: "^[0-9a-fA-F]{7,40}$" });
+export const verdictSchema = Type.Union([Type.Literal("pass"), Type.Literal("fail")]);
+export const mentionsOnly = Type.Optional(Type.Boolean({ description: "read, wait, park: only posts that name you or @all (default true for park)" }));
+export const stateSchema = Type.Object({ mentionsOnly, action: Type.Union([Type.Literal("post"), Type.Literal("read"), Type.Literal("wait"), Type.Literal("park"), Type.Literal("status"), Type.Literal("verify")]), text: Type.Optional(Type.String({ maxLength: 8000 })), summary: Type.Optional(Type.String({ maxLength: 8000, description: "verify: concise verification summary (alias for text)" })), since: Type.Optional(Type.Integer({ minimum: 0, description: "read: only posts after this number; without it, the posts you have not read, and 0 is the whole board. wait/park: start after this number" })), timeoutMs: Type.Optional(Type.Integer({ minimum: 100, description: "wait: at most 120000; a longer wait ends then" })), reason: Type.Optional(Type.String({ maxLength: 200, description: "park, wait: short reason why the worker is waiting" })), kind: Type.Optional(postKindSchema), kinds: Type.Optional(Type.Array(postKindSchema, { minItems: 1, maxItems: POST_KINDS.length, description: "read: only posts of these kinds" })), sources: Type.Optional(Type.Array(postSourceSchema, { maxItems: 32, description: "post, verify: structured evidence citations" })), sha: Type.Optional(shaSchema), verdict: Type.Optional(verdictSchema), checks: Type.Optional(Type.Array(Type.String({ maxLength: 200 }), { maxItems: 32, description: "verify: checks run" })) });
+/**
+ * `openStall`: the stall the last check found, and since when it names that member; `lastCheck`: when the stall rules last ran; `redrawStatus`: redraws the status bar and widget.
+ * `usage`: each worker's spend and context by id, as the widget last loaded it; `waits`: the coordinator's open board waits; `seen`: posts a read, wait or follow-up showed the coordinator in this
+ * process, known before `noteRead` commits them as `coordinatorSeen`; `busy`: between its run's start and Pi settling; `flushing`: the follow-up hand-over running now.
+ */
+export type RuntimeRef = { value?: DurableRuntime; cwd?: string; modelRegistry?: ExtensionContext["modelRegistry"]; notifyCoordinator?: (messages: BoardMessage[]) => void; flushUsage?: () => Promise<void>; board?: Extension; waits?: Set<{ cursor: number; unseen: boolean; mentionsOnly: boolean; take: (rows: BoardMessage[]) => void }>; seen?: Set<number>; usage?: Readonly<Record<string, WorkerUsage>>; stoppedUsage?: Map<string, WorkerUsage>; usageLoad?: "loading" | "again"; busy?: boolean; flushing?: Promise<void>; monitor?: ReturnType<typeof setInterval>; stall?: StallHistory; openStall?: TriageView["stall"]; lastCheck?: string; redrawStatus?: () => void; tracked?: Tracked; state?: Readonly<SwarmState>; parkedWaiters?: ReadonlyMap<number, string>; dismissedSeq?: number; planPending?: boolean; widget?: { sync(): void } };
+export async function snapshot(runtime: DurableRuntime) { return await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT) ?? initialSwarm(); }
