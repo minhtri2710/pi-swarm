@@ -2561,3 +2561,21 @@ test("multi-repo workspace: repo option supports worktree, plan, integrate, veri
     await rm(outsideRepo, { recursive: true, force: true });
   }
 });
+
+test("post cap rejects messages over 8000 characters with split guidance", async () => {
+  const { default: swarm } = await import("./index.ts");
+  const { appendMessage } = await import("./board.ts");
+  const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => [model], getAvailable: async () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  faux.setResponses(Array.from({ length: 6 }, () => fauxAssistantMessage("done")));
+  await tools.swarm.execute("id", { action: "add", name: "verifier", brief: "verify", model: spec }, undefined, undefined, ctx);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  try {
+    await assert.rejects(appendMessage(runtime, "coordinator", "x".repeat(8001)), /exceeds 8000 characters \(got 8001\).*split/i);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});

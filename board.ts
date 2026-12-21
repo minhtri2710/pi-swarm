@@ -8,7 +8,7 @@ import { fallbackModel, isTransientModelError, readLevels, reportModelFallback, 
 import { codemodeSection as codemodeSectionFor } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { syncRuntimeModels, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { boardBatch, boardLine, boardRow, boardView, reaches, describeFailure, displayStatus, evaluateStall, hasEvidenceSource, inferPostKind, loopOf, modelFamily, providerOfSpec, toolOutcomes, verificationBadge, verificationStatus, mentions, mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, type BoardMessage, type Loop, type PostMeta, type PostSource, type Stall, type VerificationRecord } from "./swarm-utils.ts";
-import { BoardPosted, MAX_MESSAGES, type RuntimeRef, SHA_RE, Swarm, type SwarmState, type WaitCheckpoint, type Waiter, Waiters, type WorkerRecord, snapshot, stateSchema, waitMs } from "./swarm-state.ts";
+import { BoardPosted, MAX_MESSAGES, MAX_POST_LENGTH, type RuntimeRef, SHA_RE, Swarm, type SwarmState, type WaitCheckpoint, type Waiter, Waiters, type WorkerRecord, snapshot, stateSchema, waitMs } from "./swarm-state.ts";
 import { refreshIntegration } from "./swarm-git.ts";
 
 /** The peer board: posts and their delivery to workers and the coordinator, waits, the stall monitor, worker settling. */
@@ -201,7 +201,7 @@ export async function nextBoardRows(ref: RuntimeRef, runtime: DurableRuntime, cu
  */
 export async function appendMessage(runtime: DurableRuntime, workerId: string, text: string, requestId?: string, meta?: PostMeta) {
   if (!text.trim()) throw new Error("post requires non-empty text");
-  if (text.length > 8000) throw new Error("Swarm message exceeds 8000 characters");
+  if (text.length > MAX_POST_LENGTH) throw new Error(`Swarm message exceeds ${MAX_POST_LENGTH} characters (got ${text.length}); split a long report across several posts (e.g. part 1/2, part 2/2) or summarize and cite file:line`);
   if (meta?.sha !== undefined && !SHA_RE.test(meta.sha)) throw new Error(`Invalid commit SHA: ${JSON.stringify(meta.sha)}`);
   const cleanSources = meta?.sources?.map((source): PostSource => ({
     ...(source.file !== undefined ? { file: source.file } : {}),
