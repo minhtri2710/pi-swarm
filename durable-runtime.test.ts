@@ -2579,3 +2579,79 @@ test("post cap rejects messages over 8000 characters with split guidance", async
     await assert.rejects(appendMessage(runtime, "coordinator", "x".repeat(8001)), /exceeds 8000 characters \(got 8001\).*split/i);
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });
+
+test("explicit repo must lie inside cwd with its whole repository, an implicit subdirectory keeps working, and a base belongs to one repository and branch", async () => {
+  const { mkdtemp, mkdir, realpath, rm, writeFile } = await import("node:fs/promises");
+  const { execFileSync } = await import("node:child_process");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { resolveRepoDir } = await import("./swarm-git.ts");
+  const { integrateBranch } = await import("./workers.ts");
+  const { stallInput } = await import("./board.ts");
+  const { Swarm } = await import("./swarm-state.ts");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-swarm-scope-")));
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...args], { cwd, encoding: "utf8" }).trim();
+  const initRepo = async (dir: string, file: string) => { await mkdir(dir, { recursive: true }); git(dir, "init", "-b", "main"); await writeFile(join(dir, file), file); git(dir, "add", "."); git(dir, "commit", "-m", "init"); };
+  const parent = join(root, "parent"), work = join(parent, "work"), inner = join(work, "inner"), a = join(root, "ws", "a"), b = join(root, "ws", "b");
+  await initRepo(parent, "p.txt");
+  await mkdir(inner, { recursive: true });
+  await initRepo(a, "a.txt");
+  await initRepo(b, "b.txt");
+  const ctx = context(`memory-${crypto.randomUUID()}`);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  try {
+    // A directory under cwd that belongs to a parent repository is not an explicit repo inside cwd.
+    await assert.rejects(resolveRepoDir(work, "inner", "integrate"), /belongs to the git repository .*not inside/);
+    await assert.rejects(integrateBranch(runtime, work, undefined, [], undefined, "inner"), /not inside/);
+    // Implicit: cwd inside a repository resolves to its ancestor root, which is not stored as an explicit repo and replays.
+    const implicit = await integrateBranch(runtime, work, undefined, []);
+    assert.equal(implicit.integration.repo, undefined);
+    assert.equal((await resolveRepoDir(work, undefined, "verifyIntegration")).repoTop, parent);
+    // Another repository on the same branch name starts its own base.
+    const first = await integrateBranch(runtime, join(root, "ws"), undefined, [], undefined, "a");
+    const baseA = first.integration.baseSha;
+    git(a, "commit", "--allow-empty", "-m", "more");
+    const again = await integrateBranch(runtime, join(root, "ws"), undefined, [], undefined, "a");
+    assert.equal(again.integration.baseSha, baseA);
+    const second = await integrateBranch(runtime, join(root, "ws"), undefined, [], undefined, "b");
+    assert.equal(second.integration.baseSha, git(b, "rev-parse", "HEAD"));
+    assert.notEqual(second.integration.baseSha, baseA);
+    // The monitor reads git, not the cached head: a commit after the verification makes the pass stale.
+    git(b, "branch", "swarm/integration");
+    const head = second.integration.headSha;
+    await runtime.harness.commit(async (tx) => { const doc = await tx.doc(Swarm); doc.verifications = [...doc.verifications ?? [], { id: "v", sha: head, verifier: "v", verdict: "pass", summary: "ok", at: "t" }]; }, BACKGROUND_CONTEXT);
+    const ref: any = { cwd: join(root, "ws") };
+    assert.equal((await stallInput(ref, runtime)).input.integration?.headSha, head);
+    git(b, "checkout", "-q", "swarm/integration");
+    git(b, "commit", "--allow-empty", "-m", "newer");
+    const refreshed = (await stallInput(ref, runtime)).input;
+    assert.equal(refreshed.integration?.headSha, git(b, "rev-parse", "HEAD"));
+    assert.notEqual(refreshed.integration?.headSha, head);
+  } finally {
+    await closeDurableRuntime(ctx.sessionManager.getSessionId(), "pi-swarm").catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the tool schemas let a post over 8000 characters reach appendMessage, whose error says how to split", async () => {
+  const { validateToolArguments, fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
+  const { default: swarm } = await import("./index.ts");
+  const { stateSchema } = await import("./swarm-state.ts");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel();
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const long = "@verifier " + "x".repeat(8000);
+  for (const [action, field] of [["post", "text"], ["verify", "summary"]] as const) {
+    const call = { type: "toolCall" as const, id: "1", name: "swarm", arguments: { action, [field]: long, ...(action === "verify" ? { sha: "abcdef1", verdict: "pass" } : {}) } };
+    assert.doesNotThrow(() => validateToolArguments(tools.swarm, call));
+    assert.doesNotThrow(() => validateToolArguments({ name: "swarm", description: "d", parameters: stateSchema } as any, call));
+  }
+  const registry = { getAll: () => [model], getAvailable: async () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  void fauxAssistantMessage;
+  try {
+    await assert.rejects(tools.swarm.execute("id", { action: "post", text: long }, undefined, undefined, ctx), /exceeds 8000 characters \(got 8010\).*split/);
+    await assert.rejects(tools.swarm.execute("id", { action: "verify", summary: long, sha: "abcdef1", verdict: "pass" }, undefined, undefined, ctx), /split/);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
