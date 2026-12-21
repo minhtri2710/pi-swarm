@@ -9,7 +9,7 @@ import { codemodeSection as codemodeSectionFor } from "@minhtri2710/pi-durable-s
 import { syncRuntimeModels, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { boardBatch, boardLine, boardRow, boardView, reaches, describeFailure, displayStatus, evaluateStall, hasEvidenceSource, inferPostKind, loopOf, modelFamily, providerOfSpec, toolOutcomes, verificationBadge, verificationStatus, mentions, mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, type BoardMessage, type Loop, type PostMeta, type PostSource, type Stall, type VerificationRecord } from "./swarm-utils.ts";
 import { BoardPosted, MAX_MESSAGES, MAX_POST_LENGTH, type RuntimeRef, SHA_RE, Swarm, type SwarmState, type WaitCheckpoint, type Waiter, Waiters, type WorkerRecord, snapshot, stateSchema, waitMs } from "./swarm-state.ts";
-import { refreshIntegration } from "./swarm-git.ts";
+import { integrationHead, refreshIntegration } from "./swarm-git.ts";
 
 /** The peer board: posts and their delivery to workers and the coordinator, waits, the stall monitor, worker settling. */
 /**
@@ -133,10 +133,13 @@ export async function stallInput(ref: RuntimeRef, runtime: DurableRuntime) {
   const state = await refreshIntegration(runtime, ref.cwd), parked = await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT), loops = await loopsOf(runtime, state.workers);
   const sequence = Math.max(0, ...state.messages.filter((message) => message.workerId !== "monitor").map((message) => message.seq));
   ref.lastCheck = new Date().toISOString();
+  // Dormancy may rest only on a head git confirms now: a missing branch ref or an unreadable repository leaves the stored integration alone but unconfirmed.
+  const confirmed = await integrationHead(state.integration, ref.cwd);
+  const integration = confirmed && confirmed === state.integration?.headSha ? state.integration : undefined;
   const parkedMap = parkedReasonsMap(parked?.waiters);
   const waiting = new Set((parked?.waiters ?? []).filter((waiter) => !waiter.returned && waiter.name).map((waiter) => waiter.name!.toLowerCase()));
   const workers = state.workers.map((worker) => loops.has(worker.id) ? { ...worker, loop: loops.get(worker.id) } : worker);
-  return { state, parkedMap, input: { workers, messages: state.messages, sequence, coordinatorLastReadSeq: state.coordinatorLastReadSeq, coordinatorSeen: [...state.coordinatorSeen, ...ref.seen ?? []], coordinatorBusy: ref.busy === true, waiting, overview: state.overview, integration: state.integration, verifications: state.verifications } };
+  return { state, parkedMap, input: { workers, messages: state.messages, sequence, coordinatorLastReadSeq: state.coordinatorLastReadSeq, coordinatorSeen: [...state.coordinatorSeen, ...ref.seen ?? []], coordinatorBusy: ref.busy === true, waiting, overview: state.overview, integration, verifications: state.verifications } };
 }
 /** Starts the monitor's timer if it is not running; a new post or worker calls it, so a dormant monitor wakes. */
 export function ensureMonitor(ref: RuntimeRef) {

@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { promisify } from "node:util";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
+import { type IntegrationState } from "./swarm-utils.ts";
 import { SHA_RE, Swarm, type SwarmState, snapshot } from "./swarm-state.ts";
 
 /** Git helpers for swarm worktrees and the integration branch. */
@@ -47,6 +48,7 @@ const isInside = (root: string, path: string) => { const rel = relative(root, pa
  */
 export async function resolveRepoDir(cwd: string, repo: string | undefined, purpose: string, signal?: AbortSignal): Promise<{ targetDir: string; repoTop: string }> {
   const baseReal = await realpath(cwd);
+  if (repo !== undefined && !repo.trim()) throw new Error(`${purpose} repo must not be blank: omit it to use cwd`);
   const trimmed = repo?.trim();
   let targetDir = baseReal;
   if (trimmed) {
@@ -67,6 +69,15 @@ export async function resolveRepoDir(cwd: string, repo: string | undefined, purp
   // An explicit repo must have its whole repository inside cwd: a directory of a parent repository would let git act outside it.
   if (trimmed && !isInside(baseReal, await realpath(repoTop))) throw new Error(`${purpose} repo ${JSON.stringify(trimmed)} belongs to the git repository ${repoTop}, which is not inside ${baseReal}`);
   return { targetDir, repoTop };
+}
+/** The integration branch head as git reports it now; undefined when the repository or the branch ref cannot be read (a branchless integration recorded HEAD, which is no branch head). */
+export async function integrationHead(integration: IntegrationState | undefined, cwd: string | undefined, signal?: AbortSignal): Promise<string | undefined> {
+  const target = integration?.repo ?? cwd;
+  if (!integration || !target) return undefined;
+  try {
+    const repoTop = await runGitWith(await realpath(target), ["rev-parse", "--show-toplevel"], { signal });
+    return (await runGitWith(repoTop, ["rev-parse", "--verify", `refs/heads/${integration.branch}^{commit}`], { signal })) || undefined;
+  } catch { return undefined; }
 }
 /** Refreshes `doc.integration.headSha` from real git when `doc.integration` is present so direct commits flip verification status to `stale`. */
 export async function refreshIntegration(runtime: DurableRuntime, cwd: string | undefined, signal?: AbortSignal): Promise<SwarmState> {
