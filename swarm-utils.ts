@@ -9,7 +9,7 @@ export type PostSource = { file?: string; line?: number; commit?: string; check?
 /** Optional metadata accepted when appending a structured board post. */
 export type PostMeta = { kind?: PostKind; sources?: PostSource[]; sha?: string; verdict?: "pass" | "fail"; checks?: string[] };
 /** Integration branch state anchored to real git commit SHAs. */
-export type IntegrationState = { branch: string; baseSha: string; headSha: string; updatedAt: string };
+export type IntegrationState = { branch: string; baseSha: string; headSha: string; updatedAt: string; repo?: string };
 /** Recorded verification verdict anchored to a specific commit SHA. */
 export type VerificationRecord = { id: string; sha: string; branch?: string; verifier: string; verdict: "pass" | "fail"; summary: string; checks?: string[]; ungrounded?: true; seq?: number; at: string };
 /** Derived verification status comparing the integration branch head against recorded verdicts. */

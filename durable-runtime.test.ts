@@ -2486,3 +2486,78 @@ test("leading-only routing wakes only addressees and ignores mid-sentence @names
     assert.match(unaddressed.content[0].text, /notified no workers\./);
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });
+
+test("multi-repo workspace: repo option supports worktree, plan, integrate, verifySha, and clear errors when not a git repo", async () => {
+  const { mkdtemp, mkdir, realpath, rm, stat, writeFile } = await import("node:fs/promises");
+  const { execFileSync } = await import("node:child_process");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { default: swarm } = await import("./index.ts");
+  const { Swarm } = await import("./swarm-state.ts");
+  const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => [model], getAvailable: async () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const workspace = await realpath(await mkdtemp(join(tmpdir(), "pi-swarm-multi-")));
+  const subRepo = join(workspace, "sub-a");
+  const notRepo = join(workspace, "plain-dir");
+  const outsideRepo = await realpath(await mkdtemp(join(tmpdir(), "pi-swarm-outside-")));
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...args], { cwd, encoding: "utf8" }).trim();
+  await mkdir(subRepo, { recursive: true });
+  await mkdir(notRepo, { recursive: true });
+  git(subRepo, "init", "-b", "main");
+  await writeFile(join(subRepo, "a.txt"), "base\n");
+  git(subRepo, "add", ".");
+  git(subRepo, "commit", "-m", "chore: init");
+  git(subRepo, "checkout", "-b", "feat-sub");
+  await writeFile(join(subRepo, "a.txt"), "sub-change\n");
+  git(subRepo, "add", ".");
+  git(subRepo, "commit", "-m", "feat: sub");
+  const featSha = git(subRepo, "rev-parse", "HEAD");
+  git(subRepo, "checkout", "main");
+  git(outsideRepo, "init", "-b", "main");
+  git(outsideRepo, "commit", "--allow-empty", "-m", "init");
+
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), cwd: workspace, model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  faux.setResponses(Array.from({ length: 6 }, () => fauxAssistantMessage("done")));
+  try {
+    // 1. Clear errors when cwd is not a git repo and repo is omitted, non-git, or outside cwd.
+    await assert.rejects(tools.swarm.execute("id", { action: "add", name: "w0", brief: "b", model: spec, worktree: true }, undefined, undefined, ctx), /not a git repository.*pass repo:/);
+    await assert.rejects(tools.swarm.execute("id", { action: "add", name: "w0", brief: "b", model: spec, worktree: true, repo: "plain-dir" }, undefined, undefined, ctx), /is not inside a git repository/);
+    await assert.rejects(tools.swarm.execute("id", { action: "add", name: "w0", brief: "b", model: spec, worktree: true, repo: outsideRepo }, undefined, undefined, ctx), /must be inside/);
+
+    // 2. add with worktree:true + repo creates worktree beside sub-a, and stop cleanup works even when ctx.cwd is not a git repo.
+    const added = await tools.swarm.execute("id", { action: "add", name: "subw", brief: "edit sub-a", model: spec, worktree: true, repo: "sub-a" }, undefined, undefined, ctx);
+    assert.ok((added.details.cwd as string).startsWith(`${subRepo}.swarm-worktrees`));
+    assert.match(added.details.branch, /^swarm\/subw-/);
+    assert.ok((await stat(added.details.cwd)).isDirectory());
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    const deadline = Date.now() + 5000;
+    while ((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers[0]!.status === "working" && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    const stopped = await tools.swarm.execute("id", { action: "stop", name: "subw", cleanup: true, force: true }, undefined, undefined, ctx);
+    assert.match(stopped.content[0].text, /Removed .* and branch swarm\/subw-/);
+
+    // 3. plan member with worktree:true + repo creates worktree from that repo.
+    const uiCtx = { ...ctx, hasUI: true, ui: { setStatus: () => {}, select: async () => "Start", notify: () => {} } };
+    const planned = await tools.swarm.execute("id", { action: "plan", goal: "Multi-repo", members: [{ name: "planw", brief: "work in sub-a", model: spec, worktree: true, repo: "sub-a" }] }, undefined, undefined, uiCtx);
+    assert.match(planned.content[0].text, /Swarm plan started: planw/);
+    assert.match(planned.content[0].text, /sub-a\.swarm-worktrees/);
+    await tools.swarm.execute("id", { action: "stop", name: "planw", cleanup: true, force: true }, undefined, undefined, uiCtx);
+
+    // 4. integrate with repo merges feat-sub in sub-a and verifySha with repo checks out featSha detached.
+    const integrated = await tools.swarm.execute("id", { action: "integrate", repo: "sub-a", branches: ["feat-sub"] }, undefined, undefined, ctx);
+    assert.equal(integrated.details.integration.headSha, featSha);
+    assert.equal(integrated.details.integration.repo, subRepo);
+    const verified = await tools.swarm.execute("id", { action: "add", name: "judge", brief: "check commit", model: spec, verifySha: featSha, repo: "sub-a" }, undefined, undefined, ctx);
+    assert.equal(verified.details.verifiedSha, featSha);
+    assert.equal(git(verified.details.cwd, "rev-parse", "HEAD"), featSha);
+    await tools.swarm.execute("id", { action: "stop", name: "judge", cleanup: true, force: true }, undefined, undefined, ctx);
+  } finally {
+    await on.session_shutdown({ reason: "quit" }, ctx);
+    await rm(`${subRepo}.swarm-worktrees`, { recursive: true, force: true });
+    await rm(workspace, { recursive: true, force: true });
+    await rm(outsideRepo, { recursive: true, force: true });
+  }
+});
