@@ -104,6 +104,11 @@ test("briefLine shows the leading addressees and the first PROBLEM line, or the 
   assert.equal(briefLine("@swarm-ui @verifier\nPROBLEM: the board hides its overview\nmore\nOWNS: pane.ts"), "brief → @swarm-ui @verifier · the board hides its overview");
   assert.equal(briefLine("@scout\n\nlook at index.ts\nthen report"), "brief → @scout · look at index.ts");
   assert.equal(briefLine("no addressee\nsecond"), "brief → ? · no addressee");
+  // The problem may start on a line of its own under the label, and never spills into the next section.
+  assert.equal(briefLine("@audit\nPROBLEM:\n  Investigate stalls\nOWNS: tests"), "brief → @audit · Investigate stalls");
+  assert.equal(briefLine("@audit\nPROBLEM:\n\nOWNS: tests\nDONE MEANS: green"), "brief → @audit");
+  assert.equal(briefLine("@audit\nPROBLEM:\nMUST NOT TOUCH: board.ts"), "brief → @audit");
+  assert.doesNotMatch(briefLine("@x\nPROBLEM:\n  a \u001b[31mred\u001b[0m b"), /\u001b/, "a problem under its label loses its control characters too");
   assert.doesNotMatch(briefLine("@x\nPROBLEM: a \u001b[31mred\u001b[0m b"), /\u001b/, "untrusted text loses its control characters");
 });
 

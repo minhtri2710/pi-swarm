@@ -128,12 +128,21 @@ export function liveActivity(live: { generation?: { retry?: unknown }; tools?: r
   if (live.generation) return live.generation.retry ? "retrying the model" : "answering";
   return undefined;
 }
-/** A brief as one list row: `brief → @a @b · <first line of its PROBLEM>` (or of its text when it has none). */
+/** A brief's section label line, as `OWNS:` or `DONE MEANS:`, which ends the section before it. */
+const SECTION = /^\s*[A-Z][A-Z ]*:/;
+/**
+ * A brief as one list row: `brief → @a @b · <first line of its PROBLEM>`, that line on the label's own line or the
+ * first nonempty one under it before the next section; without a PROBLEM, the first line of its text.
+ */
 export function briefLine(text: string): string {
   const lead = /^\s*((?:@[a-z0-9_-]+[\s,]*)+)/i.exec(text);
   const to = lead ? flat(lead[1]!.replace(/,/g, " ")) : "";
   const rest = text.slice(lead?.[0].length ?? 0);
-  const summary = flat(/PROBLEM:[ \t]*([^\n]*)/i.exec(rest)?.[1] ?? rest.split("\n").find((line) => line.trim()) ?? "");
+  const problem = /PROBLEM:([^\n]*)((?:\n[^\n]*)*)/i.exec(rest);
+  const below = problem?.[2]!.split("\n").slice(1) ?? [];
+  const end = below.findIndex((line) => SECTION.test(line));
+  const section = end < 0 ? below : below.slice(0, end);
+  const summary = flat(problem ? [problem[1]!, ...section].find((line) => line.trim()) ?? "" : rest.split("\n").find((line) => line.trim()) ?? "");
   return [`brief → ${to || "?"}`, summary].filter(Boolean).join(" · ");
 }
 /** A thin progress track: done in `color`, the rest a muted line, so an untouched group reads as empty rather than as a grey block. */
