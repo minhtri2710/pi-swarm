@@ -259,6 +259,9 @@ export async function appendMessage(runtime: DurableRuntime, workerId: string, t
   const verdict = meta?.verdict;
   const record = meta?.verification;
   if (record && (!sha || !verdict)) throw new Error("A verification needs sha and verdict");
+  // A pass that cites a failing check contradicts itself, posted or verified.
+  const failing = verdict === "pass" ? cleanSources?.filter((source) => source.exitCode !== undefined && source.exitCode !== 0) : undefined;
+  if (failing?.length) throw new Error(`A pass cannot cite a failing check: ${failing.map((source) => `${source.check ?? source.file ?? "source"} (exit ${source.exitCode})`).join(", ")}`);
   const id = randomUUID();
   let message!: BoardMessage;
   let workers: WorkerRecord[] = [];
@@ -540,7 +543,8 @@ export async function verifyCommit(runtime: DurableRuntime, input: { verifier: s
   if (args.verdict !== "pass" && args.verdict !== "fail") throw new Error("verify requires verdict: 'pass' or 'fail'");
   const short = args.sha?.trim();
   if (!short || !SHA_RE.test(short)) throw new Error("verify requires a valid 7-40 hex commit sha");
-  const commands = (args.checks ?? []).map((command) => command.trim()).filter(Boolean);
+  if (args.checks?.some((command) => !command.trim())) throw new Error("verify checks must not be blank");
+  const commands = (args.checks ?? []).map((command) => command.trim());
   if (args.verdict === "pass" && !commands.length) throw new Error("A pass needs checks: the commands (test, typecheck, lint, build) the runtime runs in a clean checkout of the commit");
   if (commands.length > MAX_CHECKS) throw new Error(`verify runs at most ${MAX_CHECKS} checks (got ${commands.length})`);
   const state = await snapshot(runtime);

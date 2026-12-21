@@ -2216,6 +2216,10 @@ test("P1.2 integrate uses isolated worktree, aborts conflicts cleanly, checks ou
     const pane = async () => (await paneSource(runtime, ctx as any).load()).verification?.[0]?.state;
     const verify = (args: object) => tools.swarm.execute("id", { action: "verify", sha: realSha, ...args }, undefined, undefined, ctx);
     await assert.rejects(verify({ verdict: "pass", summary: "npm test passed, exit 0", sources: [{ check: "npm test", exitCode: 0 }] }), /A pass needs checks/);
+    // A blank check is refused, not dropped; a pass citing a failing check contradicts itself, verified or posted (F1).
+    await assert.rejects(verify({ verdict: "pass", summary: "fine", checks: ["true", "  "] }), /checks must not be blank/);
+    await assert.rejects(verify({ verdict: "pass", summary: "fine", checks: ["true"], sources: [{ check: "npm test", exitCode: 1 }] }), /A pass cannot cite a failing check: npm test \(exit 1\)/);
+    await assert.rejects(tools.swarm.execute("id", { action: "post", kind: "review", sha: realSha, verdict: "pass", text: "fine", sources: [{ check: "lint", exitCode: 2 }] }, undefined, undefined, ctx), /cannot cite a failing check: lint \(exit 2\)/);
     assert.equal(await pane(), "unverified");
     // A check that exits nonzero refuses the pass, with its exit code and output; nothing is recorded.
     await assert.rejects(verify({ verdict: "pass", summary: "fine", checks: ["test -f app.txt", "echo broken >&2; exit 3", "touch never-run"] }), /echo broken >&2; exit 3 exited 3 after \d+ ms\nbroken/);
