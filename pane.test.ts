@@ -1012,14 +1012,20 @@ test("verification banner renders color-coded verified, stale, failed and unveri
   assert.equal(verificationLine({ state: "verified", headSha: "9d41e07abcdef", verifier: "verifier", verdict: "pass" }, paint), "<success>verifier · @9d41e07 · pass</success>");
   assert.equal(verificationLine({ state: "failed", headSha: "3f2c1ab999999", verifier: "auditor", verdict: "fail" }, paint), "<error>auditor · @3f2c1ab · fail</error>");
   assert.equal(verificationLine({ state: "stale", headSha: "deadbeef12345", verifiedSha: "9d41e07abcdef", verifier: "verifier", verdict: "pass" }, paint), "<warning>verifier · @9d41e07 · stale → @deadbee</warning>");
-  assert.equal(verificationLine({ state: "unverified", headSha: "abc1234567890", ungrounded: true }, paint), "<dim>verifier · @abc1234 · unverified</dim> <warning>[ungrounded]</warning>");
+  assert.equal(verificationLine({ state: "unverified", headSha: "abc1234567890" }, paint), "<dim>verifier · @abc1234 · unverified</dim>");
+  // Per repository: its name and branch lead the line, and a head git cannot read is unknown, in warning color.
+  assert.equal(verificationLine({ repo: "/w/app", branch: "swarm/integration", state: "unknown", verifiedSha: "9d41e07abcdef", verifier: "judge" }, paint), "<warning>app swarm/integration · judge · @9d41e07 · unknown head</warning>");
+  await harness({ ...board(), verification: [{ repo: "/w/api", branch: "swarm/integration", state: "verified", headSha: "9d41e07abcdef", verifier: "judge" }, { repo: "/w/web", branch: "swarm/integration", state: "stale", headSha: "deadbeef12345", verifiedSha: "9d41e07abcdef", verifier: "judge" }] }, {}, theme).run(async (pane) => {
+    const header = pane.render(200).slice(0, 6).join("\n");
+    assert.match(header, /<success>api swarm\/integration · judge · @9d41e07 · pass<\/success>.*<warning>web swarm\/integration · judge · @9d41e07 · stale → @deadbee<\/warning>/);
+  });
 
   for (const [verification, expected] of [
     [{ state: "verified" as const, headSha: "9d41e07abcdef", verifier: "verifier", verdict: "pass" as const }, /<success>verifier · @9d41e07 · pass<\/success>/],
     [{ state: "stale" as const, headSha: "deadbeef12345", verifiedSha: "9d41e07abcdef", verifier: "verifier", verdict: "pass" as const }, /<warning>verifier · @9d41e07 · stale → @deadbee<\/warning>/],
     [{ state: "failed" as const, headSha: "3f2c1ab999999", verifier: "verifier", verdict: "fail" as const }, /<error>verifier · @3f2c1ab · fail<\/error>/],
   ] as const) {
-    const view: PaneView = { ...board(), verification };
+    const view: PaneView = { ...board(), verification: [verification] };
     await harness(view, {}, theme).run(async (pane) => {
       const header = pane.render(120).slice(0, 6).join("\n");
       assert.match(header, expected);

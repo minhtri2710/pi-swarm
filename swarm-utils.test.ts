@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { POST_KINDS, inferPostKind, hasEvidenceSource, verificationStatus, verificationBadge, boardRow, isPaused, displayStatus, statusBar, loopOf, stallRules, toolOutcomes, waitEdges, waitersOn, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, modelFamily, overview, planCard, reaches, boardView, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, BRIEF_DISCIPLINE, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, widgetLines, formatTokens, formatCost, contextPercent, contextLevel, usageText } from "./swarm-utils.ts";
+import { POST_KINDS, inferPostKind, hasEvidenceSource, unfinishedWork, pickIntegration, verificationStatus, verificationBadge, boardRow, isPaused, displayStatus, statusBar, loopOf, stallRules, toolOutcomes, waitEdges, waitersOn, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, modelFamily, overview, planCard, reaches, boardView, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, BRIEF_DISCIPLINE, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type SwarmTask, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, overviewOf, openRequiredTasks, applyTaskItems, taskPosts, widgetLines, formatTokens, formatCost, contextPercent, contextLevel, usageText } from "./swarm-utils.ts";
 
 const rows = [
   { seq: 1, id: "a", workerId: "lead", text: "hello", mentions: ["worker"], timestamp: "now" },
@@ -140,6 +140,8 @@ test("a fork's digest keeps the newest messages within the budget", () => {
 });
 
 const board = (...rows: [number, string, string][]) => rows.map(([seq, workerId, text]) => ({ seq, id: String(seq), workerId, text, mentions: mentionsIn(text), timestamp: "t" }));
+const H1 = "1".repeat(40), H2 = "2".repeat(40), H3 = "3".repeat(40);
+const task = (id: string, over: Partial<SwarmTask> = {}): SwarmTask => ({ id, title: id, group: "g1", owner: "builder", status: "open", required: true, ...over });
 const stall = (over: object) => evaluateStall({ workers: [{ name: "builder", status: "waiting", joined: 0 }, { name: "verifier", status: "waiting", joined: 0 }], messages: [], sequence: 0, coordinatorLastReadSeq: 0, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), ...over });
 
 test("a stall names unread posts, then an unanswered mention judged by the member's last post, then plain idleness", () => {
@@ -179,21 +181,19 @@ test("evaluateStall and stallRules stop nagging once stopped, overview done, ver
   const stoppedVerifier = [{ name: "builder", status: "waiting" as const, joined: 0 }, { name: "verifier", status: "stopped" as const, joined: 0 }];
   assert.equal((stall({ workers: stoppedVerifier, messages: ping, sequence: 1, coordinatorLastReadSeq: 1 }) as Stall).sig, "idle:1");
   assert.equal(stallRules({ workers: stoppedVerifier, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set() }).get("verifier"), undefined);
-  // Overview groups all done (done === total, total > 0) suppresses unanswered pings and goes dormant once unread posts are read.
-  const doneOverview = { goal: "Ship", groups: [{ id: "g1", title: "Core", done: 2, total: 2 }, { id: "g2", title: "Tests", done: 1, total: 1 }] };
-  assert.equal(stall({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, overview: doneOverview }), "dormant");
-  assert.equal(stallRules({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), overview: doneOverview }).get("verifier"), undefined);
-  // Incomplete overview still reports the unanswered ping.
-  const partialOverview = { goal: "Ship", groups: [{ id: "g1", title: "Core", done: 1, total: 2 }] };
-  assert.equal((stall({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, overview: partialOverview }) as Stall).sig, "mention:verifier:1");
-  // Latest verification is "verified" for the current integration head -> dormant, no unanswered ping.
-  const integration = { branch: "swarm/integration", baseSha: "1111111", headSha: "2222222", updatedAt: "t" };
-  const verifiedPass = [{ id: "v1", sha: "2222222", verifier: "verifier", verdict: "pass" as const, summary: "npm test passed", at: "t" }];
-  assert.equal(stall({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, integration, verifications: verifiedPass }), "dormant");
-  assert.equal(stallRules({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), integration, verifications: verifiedPass }).get("verifier"), undefined);
-  // Stale verification (head moved past verified SHA) still reports the unanswered ping.
-  const movedHead = { ...integration, headSha: "3333333" };
-  assert.equal((stall({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, integration: movedHead, verifications: verifiedPass }) as Stall).sig, "mention:verifier:1");
+  // All required tasks done suppresses unanswered pings and goes dormant once unread posts are read.
+  const doneTasks = [task("t1", { status: "done" }), task("t2", { status: "done" }), task("t3", { status: "open", required: false })];
+  assert.equal(stall({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, tasks: doneTasks }), "dormant");
+  assert.equal(stallRules({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), tasks: doneTasks }).get("verifier"), undefined);
+  // An open required task still reports the unanswered ping.
+  const partialTasks = [task("t1", { status: "done" }), task("t2", { status: "review" })];
+  assert.equal((stall({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, tasks: partialTasks }) as Stall).sig, "mention:verifier:1");
+  // Every integration "verified" at its live head -> dormant, no unanswered ping.
+  const at = (state: "verified" | "stale" | "unknown", repo = "/r/a") => ({ repo, branch: "swarm/integration", state, headSha: H2 });
+  assert.equal(stall({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, verification: [at("verified")] }), "dormant");
+  assert.equal(stallRules({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), verification: [at("verified")] }).get("verifier"), undefined);
+  // Stale verification (head moved past verified SHA), an unknown head, or one repository of two not verified still reports the unanswered ping.
+  for (const verification of [[at("stale")], [at("unknown")], [at("verified"), at("stale", "/r/b")]]) assert.equal((stall({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, verification }) as Stall).sig, "mention:verifier:1");
   // Monitor posts alone do not trigger an unread stall for the coordinator.
   const monitorOnly = board([1, "builder", "done"], [2, "monitor", "@verifier [stall] #1 names you"], [3, "monitor", "@coordinator [stall] idle"]);
   assert.equal((stall({ workers: baseWorkers, messages: monitorOnly, sequence: 1, coordinatorLastReadSeq: 1 }) as Stall).sig, "idle:1");
@@ -315,24 +315,70 @@ test("a brief names the problem, what it owns and must not touch, and when it is
   for (const part of ["PROBLEM", "OWNS", "MUST NOT TOUCH", "DONE MEANS", "not a step-by-step recipe", "proposal the worker weighs"]) assert.ok(BRIEF_DISCIPLINE.includes(part), part);
 });
 
-test("an overview is trimmed, stripped of control characters and has its assignees deduplicated", () => {
-  const next = normalizeOverview({ goal: "  ship\u001b[2J it ", subtitle: "  ", groups: [{ id: "a", title: "Build\u0007", done: 1, total: 3, assignees: [" lead ", "lead", "", "coder"] }, { id: "b", title: "Docs", done: 0, total: 0 }] });
+test("an overview is trimmed and stripped of control characters", () => {
+  const next = normalizeOverview({ goal: "  ship\u001b[2J it ", subtitle: "  ", groups: [{ id: "a", title: "Build\u0007" }, { id: "b", title: "Docs" }] });
   assert.equal(next.goal.includes("\u001b"), false);
   assert.equal(next.subtitle, undefined);
   assert.equal(next.groups[0].title.includes("\u0007"), false);
-  assert.deepEqual(next.groups[0].assignees, ["lead", "coder"]);
-  assert.equal("assignees" in next.groups[1], false);
+  assert.deepEqual(next.groups[1], { id: "b", title: "Docs" });
 });
 
-test("an overview is refused for an empty goal, too many or duplicate groups, and counts out of range", () => {
-  const group = { id: "a", title: "T", done: 0, total: 1 };
+test("the overview's done, total and assignees are counted from the tasks of each group", () => {
+  const spec = normalizeOverview({ goal: "g", groups: [{ id: "g1", title: "Core" }, { id: "g2", title: "Docs" }] });
+  const tasks = [task("a", { status: "done" }), task("b", { status: "review", owner: "coder" }), task("c", { status: "done", owner: "builder" }), task("d", { group: "g2", status: "blocked" })];
+  assert.deepEqual(overviewOf(spec, tasks)!.groups, [{ id: "g1", title: "Core", done: 2, total: 3, assignees: ["builder", "coder"] }, { id: "g2", title: "Docs", done: 0, total: 1, assignees: ["builder"] }]);
+  const moved = overviewOf(spec, tasks.map((item) => item.id === "b" ? { ...item, status: "done" as const } : item))!;
+  assert.equal(moved.groups[0].done, 3, "a status change moves the count");
+  assert.deepEqual(overviewOf(spec, undefined)!.groups.map((group) => [group.done, group.total]), [[0, 0], [0, 0]]);
+  assert.equal(overviewOf(undefined, tasks), undefined);
+});
+
+test("openRequiredTasks lists required tasks that are not done, and ignores optional and done ones", () => {
+  const tasks = [task("a", { status: "done" }), task("b", { status: "blocked" }), task("c", { required: false }), task("d", { status: "in_progress" })];
+  assert.deepEqual(openRequiredTasks({ tasks }).map((item) => item.id), ["b", "d"]);
+  assert.deepEqual(openRequiredTasks({}), []);
+  assert.deepEqual(openRequiredTasks({ tasks: [task("a", { status: "done" }), task("c", { required: false })] }), []);
+});
+
+test("task items create a task with an owner, change only the fields given, and refuse anything malformed", () => {
+  const groups = new Set(["g1"]), owners = ["Builder", "Coder"];
+  const made = applyTaskItems([], [{ id: "t1", title: "Parse", group: "g1", owner: "builder" }, { id: "t2", title: "Docs", group: "g1", owner: "Coder", required: false, dependsOn: ["t1"] }], groups, owners);
+  assert.deepEqual(made.tasks[0], { id: "t1", title: "Parse", group: "g1", owner: "Builder", status: "open", required: true });
+  assert.deepEqual(made.tasks[1].dependsOn, ["t1"]);
+  const next = applyTaskItems(made.tasks, [{ id: "t1", status: "review", owner: "coder" }], groups, owners);
+  assert.deepEqual(next.changed, [{ id: "t1", title: "Parse", group: "g1", owner: "Coder", status: "review", required: true }]);
+  assert.equal(made.tasks[0].status, "open", "the list it was given is not changed");
+  assert.throws(() => applyTaskItems([], [{ id: "t", title: "x", group: "g1" }], groups, owners), /owner is required/);
+  assert.throws(() => applyTaskItems([], [{ id: "t", title: "x", group: "nope", owner: "coder" }], groups, owners), /not a group/);
+  assert.throws(() => applyTaskItems([], [{ id: "t", title: "x", group: "g1", owner: "ghost" }], groups, owners), /not a worker/);
+  assert.throws(() => applyTaskItems(made.tasks, [{ id: "t1", status: "finished" }], groups, owners), /status is one of/);
+  assert.throws(() => applyTaskItems(made.tasks, [{ id: "t1", dependsOn: ["ghost"] }], groups, owners), /depends on ghost/);
+  assert.throws(() => applyTaskItems(made.tasks, [{ id: "t1" }, { id: "t1" }], groups, owners), /Duplicate/);
+});
+
+test("task dependencies may not form a cycle, however long", () => {
+  const groups = new Set(["g1"]), owners = ["Builder"];
+  const chain = applyTaskItems([], [{ id: "a", title: "a", group: "g1", owner: "builder" }, { id: "b", title: "b", group: "g1", owner: "builder", dependsOn: ["a"] }, { id: "c", title: "c", group: "g1", owner: "builder", dependsOn: ["a", "b"] }], groups, owners);
+  assert.equal(chain.tasks.length, 3, "a diamond is no cycle");
+  assert.throws(() => applyTaskItems(chain.tasks, [{ id: "a", dependsOn: ["c"] }], groups, owners), /cycle/);
+  assert.throws(() => applyTaskItems(chain.tasks, [{ id: "a", dependsOn: ["b"] }], groups, owners), /cycle/);
+});
+
+test("task posts hold one owner's tasks each and split under the cap, never losing a line", () => {
+  const tasks = Array.from({ length: 10 }, (_, index) => task(`t${index}`, { title: "T".repeat(100), owner: index % 2 ? "coder" : "builder" }));
+  const posts = taskPosts(tasks, 400);
+  assert.ok(posts.every((post) => post.text.length <= 400 && post.text.startsWith(`@${post.owner} tasks:`)));
+  assert.ok(new Set(posts.map((post) => post.owner)).size === 2 && posts.length > 2);
+  assert.equal(posts.map((post) => post.text).join("\n").match(/ · T{100}/g)!.length, 10);
+  assert.throws(() => taskPosts([task("x", { title: "T".repeat(500) })], 400), /too long/);
+});
+
+test("an overview is refused for an empty goal, too many or duplicate groups, and an empty title", () => {
+  const group = { id: "a", title: "T" };
   assert.throws(() => normalizeOverview({ goal: "  " }), /goal/);
   assert.throws(() => normalizeOverview({ goal: "g", groups: Array.from({ length: 13 }, (_, index) => ({ ...group, id: String(index) })) }), /0 to 12/);
   assert.equal(normalizeOverview({ goal: "g", groups: Array.from({ length: 12 }, (_, index) => ({ ...group, id: String(index) })) }).groups.length, 12);
   assert.throws(() => normalizeOverview({ goal: "g", groups: [group, group] }), /Duplicate/);
-  assert.throws(() => normalizeOverview({ goal: "g", groups: [{ ...group, done: 2 }] }), /done/);
-  assert.throws(() => normalizeOverview({ goal: "g", groups: [{ ...group, done: -1 }] }), /done/);
-  assert.throws(() => normalizeOverview({ goal: "g", groups: [{ ...group, total: 1.5 }] }), /total/);
   assert.throws(() => normalizeOverview({ goal: "g", groups: [{ ...group, title: " " }] }), /title/);
 });
 
@@ -615,30 +661,32 @@ test("P1.1 POST_KINDS, inferPostKind, hasEvidenceSource, kinds filter, and backw
   assert.equal(boardRow({ seq: 5, workerId: "coordinator", text: "x", kind: "brief", ungrounded: true }), "#5 coordinator [brief] [ungrounded]: x");
 });
 
-test("P1.2 verificationStatus handles prefix SHAs, ungrounded passes, fails, and stale integration heads", () => {
-  const integration = { branch: "swarm/integration", baseSha: "1111111aaaaaaa", headSha: "2222222bbbbbbb", updatedAt: "t" };
-  assert.deepEqual(verificationStatus(undefined, undefined), { state: "unverified" });
-  assert.deepEqual(verificationStatus(integration, []), { state: "unverified", headSha: integration.headSha });
+test("P1.2 verificationStatus matches full SHAs of one repository and branch, ignores records of no branch, handles fails, stale and unknown heads", () => {
+  const integration = { repo: "/w/app", branch: "swarm/integration", baseSha: H1, updatedAt: "t" }, key = { repo: "/w/app", branch: "swarm/integration" };
+  assert.deepEqual(verificationStatus(integration, H2, []), { ...key, state: "unverified", headSha: H2 });
 
-  const passOld = { id: "v1", sha: "2222222", verifier: "judge", verdict: "pass" as const, summary: "npm test passed", at: "t1" };
-  assert.deepEqual(verificationStatus(integration, [passOld]), { state: "verified", headSha: integration.headSha, verifiedSha: "2222222", verifier: "judge", verdict: "pass" });
-  assert.match(verificationBadge(verificationStatus(integration, [passOld])), /^verification: verified @2222222 \(judge\)$/);
+  const passOld = { id: "v1", ...key, sha: H2, verifier: "judge", verdict: "pass" as const, summary: "npm test passed", at: "t1" };
+  assert.deepEqual(verificationStatus(integration, H2, [passOld]), { ...key, state: "verified", headSha: H2, verifiedSha: H2, verifier: "judge", verdict: "pass" });
+  assert.match(verificationBadge(verificationStatus(integration, H2, [passOld])), /^verification: app swarm\/integration verified @2222222 \(judge\)$/);
+  // Matching is exact: a record of a 7-character prefix is not the head.
+  assert.notEqual(verificationStatus(integration, H2, [{ ...passOld, sha: H2.slice(0, 7) }]).state, "verified");
 
-  const ungroundedPass = { id: "v2", sha: integration.headSha, verifier: "judge", verdict: "pass" as const, summary: "lgtm", ungrounded: true as const, at: "t2" };
-  assert.equal(verificationStatus(integration, [ungroundedPass]).state, "unverified");
-  assert.equal(verificationStatus(integration, [ungroundedPass]).ungrounded, true);
-  assert.match(verificationBadge(verificationStatus(integration, [ungroundedPass])), /unverified @2222222 \(ungrounded\)/);
+  // A record of the commit that names no branch (the commit was not on the integration branch) does not count for it.
+  const { branch: _, ...unbranched } = passOld;
+  assert.equal(verificationStatus(integration, H2, [unbranched]).state, "unverified");
 
-  const failHead = { id: "v3", sha: "2222222BBBBBBB", verifier: "judge", verdict: "fail" as const, summary: "exit 1", at: "t3" };
-  assert.deepEqual(verificationStatus(integration, [passOld, failHead]), { state: "failed", headSha: integration.headSha, verifiedSha: "2222222BBBBBBB", verifier: "judge", verdict: "fail" });
+  const failHead = { id: "v3", ...key, sha: H2, verifier: "judge", verdict: "fail" as const, summary: "exit 1", at: "t3" };
+  assert.deepEqual(verificationStatus(integration, H2, [passOld, failHead]), { ...key, state: "failed", headSha: H2, verifiedSha: H2, verifier: "judge", verdict: "fail" });
 
-  const advanced = { ...integration, headSha: "3333333ccccccc" };
-  assert.deepEqual(verificationStatus(advanced, [passOld]), { state: "stale", headSha: "3333333ccccccc", verifiedSha: "2222222", verifier: "judge", verdict: "pass" });
-  assert.match(verificationBadge(verificationStatus(advanced, [passOld])), /^verification: stale \(verified @2222222, head @3333333\)$/);
+  assert.deepEqual(verificationStatus(integration, H3, [passOld]), { ...key, state: "stale", headSha: H3, verifiedSha: H2, verifier: "judge", verdict: "pass" });
+  assert.match(verificationBadge(verificationStatus(integration, H3, [passOld])), /^verification: app swarm\/integration stale \(verified @2222222, head @3333333\)$/);
 
-  // Without integration doc, latest record wins.
-  assert.deepEqual(verificationStatus(undefined, [passOld]), { state: "verified", verifiedSha: "2222222", verifier: "judge", verdict: "pass" });
-  assert.deepEqual(verificationStatus(undefined, [passOld, failHead]), { state: "failed", verifiedSha: "2222222BBBBBBB", verifier: "judge", verdict: "fail" });
+  // A head git cannot read is unknown, never verified, whatever was recorded.
+  assert.deepEqual(verificationStatus(integration, undefined, [passOld]), { ...key, state: "unknown", verifiedSha: H2, verifier: "judge", verdict: "pass" });
+  assert.match(verificationBadge(verificationStatus(integration, undefined, [passOld])), /unknown/);
+  // Another repository's or branch's pass at the same SHA does not count here.
+  assert.equal(verificationStatus(integration, H2, [{ ...passOld, repo: "/w/other" }]).state, "unverified");
+  assert.equal(verificationStatus(integration, H2, [{ ...passOld, branch: "release" }]).state, "unverified");
 });
 
 test("P1.3 parked workers display as waiting across displayStatus, statusBar, widgetLines, and overview without elapsed timer", () => {
@@ -651,11 +699,11 @@ test("P1.3 parked workers display as waiting across displayStatus, statusBar, wi
   assert.equal(statusBar([parked]), "swarm 0 working · /swarm");
   const lines = widgetLines({
     title: "Demo",
-    verification: { state: "stale", headSha: "3333333ccc", verifiedSha: "2222222bbb" },
+    verification: [{ repo: "/w/app", branch: "swarm/integration", state: "stale", headSha: "3333333ccc", verifiedSha: "2222222bbb" }],
     workers: [parked, active],
     messages: [],
   }, new Set(), now);
-  assert.equal(lines[0], "● Swarm(Demo)  verification: stale (verified @2222222, head @3333333) · 0 posts · alt+s board · alt+x dismiss");
+  assert.equal(lines[0], "● Swarm(Demo)  verification: app swarm/integration stale (verified @2222222, head @3333333) · 0 posts · alt+s board · alt+x dismiss");
   assert.equal(lines[1], "● Agent(worker: api)  working · 2m00s");
   assert.equal(lines[2], "○ Agent(worker: ui)  waiting · parked: waiting on api schema");
   assert.doesNotMatch(lines[2]!, /10m00s/);
@@ -666,20 +714,49 @@ test("P1.3 parked workers display as waiting across displayStatus, statusBar, wi
   ]);
 });
 
-test("work counts as done only for a verified current head or a nonempty finished overview, and done is checked before any alert", () => {
+test("work counts as done only for a verified current head or a nonempty list of finished required tasks, and done is checked before any alert", () => {
   const ping = board([1, "coordinator", "@verifier please check"]);
-  const verifiedPass = [{ id: "v1", sha: "2222222", verifier: "verifier", verdict: "pass" as const, summary: "ok", at: "t" }];
-  // A pass with no integration head says nothing about current work: the ping stays.
-  assert.equal((stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, verifications: verifiedPass }) as Stall).sig, "mention:verifier:1");
-  assert.equal(stallRules({ workers: [{ name: "verifier", status: "waiting", joined: 0 }], messages: ping, sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), verifications: verifiedPass }).get("verifier")?.[0], "unanswered: #1");
-  // A valid 0/0 overview is not done.
-  assert.equal((stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, overview: { goal: "g", groups: [{ id: "a", title: "A", done: 0, total: 0 }] } }) as Stall).sig, "mention:verifier:1");
-  // A finished overview wins over unread worker posts and loops.
-  const done = { goal: "g", groups: [{ id: "a", title: "A", done: 1, total: 1 }] };
+  // No integration says nothing about current work: the ping stays.
+  assert.equal((stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, verification: [] }) as Stall).sig, "mention:verifier:1");
+  assert.equal(stallRules({ workers: [{ name: "verifier", status: "waiting", joined: 0 }], messages: ping, sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), verification: [] }).get("verifier")?.[0], "unanswered: #1");
+  // No required task is not done: an empty list and a list of optional tasks prove nothing.
+  assert.equal((stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, tasks: [] }) as Stall).sig, "mention:verifier:1");
+  assert.equal((stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, tasks: [task("t1", { status: "open", required: false })] }) as Stall).sig, "mention:verifier:1");
+  // Finished required tasks win over unread worker posts and loops.
+  const done = [task("t1", { status: "done" })];
   const unread = board([1, "builder", "finished"], [2, "coordinator", "@verifier please check"]);
-  assert.equal(stall({ messages: unread, sequence: 2, overview: done }), "dormant");
+  assert.equal(stall({ messages: unread, sequence: 2, tasks: done }), "dormant");
   const looping = [{ name: "builder", status: "working" as const, joined: 0, loop: { tool: "bash", count: 3, from: 1 } }];
   assert.notEqual(stall({ workers: looping, messages: ping, sequence: 1, coordinatorLastReadSeq: 1 }), "dormant");
-  assert.equal(stall({ workers: looping, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, overview: done }), "dormant");
-  assert.equal(stallRules({ workers: looping, messages: unread, sequence: 2, coordinatorLastReadSeq: 0, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), overview: done }).size, 0);
+  assert.equal(stall({ workers: looping, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, tasks: done }), "dormant");
+  assert.equal(stallRules({ workers: looping, messages: unread, sequence: 2, coordinatorLastReadSeq: 0, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), tasks: done }).size, 0);
 });
+
+test("pickIntegration defaults to the only integration and names the choices when there are several", () => {
+  const a = { repo: "/w/a", branch: "swarm/integration", baseSha: H1, updatedAt: "t" }, b = { ...a, repo: "/w/b" };
+  assert.equal(pickIntegration([a], undefined, "verify"), a);
+  assert.throws(() => pickIntegration([a, b], undefined, "verify"), /several repositories are integrated \(\/w\/a, \/w\/b\)/);
+  assert.equal(pickIntegration([a, b], "/w/b", "verify"), b);
+  assert.throws(() => pickIntegration([a], "/w/c", "verify"), /\/w\/c has no integration branch; integrated: \/w\/a/);
+  assert.throws(() => pickIntegration([], undefined, "verify"), /run action: "integrate" first/);
+});
+
+
+test("work is done only when no required task is open and every integration is verified at its live head, with at least one of them to prove it", () => {
+  const ping = board([1, "coordinator", "@verifier please check"]);
+  const repo = (state: "verified" | "stale" | "unknown", name = "/w/app") => ({ repo: name, branch: "swarm/integration", state, headSha: H2 });
+  const done = [task("t1", { status: "done" })], open = [task("t1", { status: "done" }), task("t2", { status: "review", owner: "coder" })];
+  // A verified integration no longer outweighs an open required task, nor done tasks an unverified integration.
+  assert.deepEqual(unfinishedWork({ tasks: open, verification: [repo("verified")] }), ["1 required task open: t2 (review, coder)"]);
+  assert.equal((stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, tasks: open, verification: [repo("verified")] }) as Stall).sig, "mention:verifier:1");
+  assert.deepEqual(unfinishedWork({ tasks: done, verification: [repo("verified"), repo("unknown", "/w/api")] }), ["api swarm/integration is unknown: git cannot read its head"]);
+  assert.equal((stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, tasks: done, verification: [repo("stale")] }) as Stall).sig, "mention:verifier:1");
+  // Either alone proves it when the other is absent; both holding proves it.
+  for (const input of [{ tasks: done }, { verification: [repo("verified")] }, { tasks: done, verification: [repo("verified")] }]) {
+    assert.deepEqual(unfinishedWork(input), []);
+    assert.equal(stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, ...input }), "dormant");
+  }
+  // Nothing to prove it: no task, only optional ones, or no integration.
+  for (const input of [{}, { tasks: [task("t1", { required: false, status: "done" })] }, { tasks: [], verification: [] }]) assert.deepEqual(unfinishedWork(input), ["nothing to prove it: no required task and no integration"]);
+});
+

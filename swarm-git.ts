@@ -1,11 +1,12 @@
-import { execFile } from "node:child_process";
-import { mkdir, realpath } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { constants } from "node:fs";
+import { cp, lstat, mkdir, readdir, realpath, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
-import { type IntegrationState } from "./swarm-utils.ts";
-import { SHA_RE, Swarm, type SwarmState, snapshot } from "./swarm-state.ts";
+import { type CheckRun, type IntegrationState, type VerificationSummary, verificationStatus } from "./swarm-utils.ts";
+import { SHA_RE, type SwarmState } from "./swarm-state.ts";
 
 /** Git helpers for swarm worktrees and the integration branch. */
 const GIT_TIMEOUT_MS = 30_000;
@@ -70,32 +71,23 @@ export async function resolveRepoDir(cwd: string, repo: string | undefined, purp
   if (trimmed && !isInside(baseReal, await realpath(repoTop))) throw new Error(`${purpose} repo ${JSON.stringify(trimmed)} belongs to the git repository ${repoTop}, which is not inside ${baseReal}`);
   return { targetDir, repoTop };
 }
-/** The integration branch head as git reports it now; undefined when the repository or the branch ref cannot be read (a branchless integration recorded HEAD, which is no branch head). */
-export async function integrationHead(integration: IntegrationState | undefined, cwd: string | undefined, signal?: AbortSignal): Promise<string | undefined> {
-  const target = integration?.repo ?? cwd;
-  if (!integration || !target) return undefined;
-  try {
-    const repoTop = await runGitWith(await realpath(target), ["rev-parse", "--show-toplevel"], { signal });
-    return (await runGitWith(repoTop, ["rev-parse", "--verify", `refs/heads/${integration.branch}^{commit}`], { signal })) || undefined;
-  } catch { return undefined; }
+/** The head of each integration branch as git reads it now, in order; undefined where git cannot read the repository or the branch. */
+export async function integrationHeads(integrations: readonly IntegrationState[] | undefined, signal?: AbortSignal): Promise<(string | undefined)[]> {
+  return await Promise.all((integrations ?? []).map((item) => runGitWith(item.repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${item.branch}^{commit}`], { signal }).then((sha) => sha || undefined, () => undefined)));
 }
-/** Refreshes `doc.integration.headSha` from real git when `doc.integration` is present so direct commits flip verification status to `stale`. */
-export async function refreshIntegration(runtime: DurableRuntime, cwd: string | undefined, signal?: AbortSignal): Promise<SwarmState> {
-  const current = await snapshot(runtime);
-  const target = current.integration?.repo ?? cwd;
-  if (!current.integration || !target) return current;
-  let headSha: string;
-  try {
-    const here = await realpath(target);
-    const repoTop = await runGitWith(here, ["rev-parse", "--show-toplevel"], { signal });
-    headSha = await runGitWith(repoTop, ["rev-parse", "--verify", `refs/heads/${current.integration.branch}^{commit}`], { signal });
-  } catch { return current; }
-  if (!headSha || headSha === current.integration.headSha) return current;
-  await runtime.harness.commit(async (tx) => {
-    const doc = await tx.doc(Swarm);
-    if (doc.integration && doc.integration.headSha !== headSha) doc.integration = { ...doc.integration, headSha, updatedAt: new Date().toISOString() };
-  }, BACKGROUND_CONTEXT);
-  return await snapshot(runtime);
+/** Every integration's verification at its live head: the one reading of git that status, the pane, the widget, the monitor and finish share. */
+export async function verificationSummaries(state: Pick<SwarmState, "integrations" | "verifications">, signal?: AbortSignal): Promise<VerificationSummary[]> {
+  const heads = await integrationHeads(state.integrations, signal);
+  return (state.integrations ?? []).map((item, index) => verificationStatus(item, heads[index], state.verifications));
+}
+/** The full 40-hex commit `sha` names in `repo`; throws for a commit git does not know or a prefix of several. */
+export async function resolveCommit(repo: string, sha: string, signal?: AbortSignal): Promise<string> {
+  if (!SHA_RE.test(sha)) throw new Error(`Invalid commit SHA: ${JSON.stringify(sha)}`);
+  try { return await runGitWith(repo, ["rev-parse", "--verify", "--end-of-options", `${sha}^{commit}`], { signal }); }
+  catch (error) {
+    const detail = String((error as { stderr?: string }).stderr ?? "");
+    throw new Error(/ambiguous/i.test(detail) ? `Commit ${sha} is ambiguous in ${repo}: give more of its SHA` : `Commit ${sha} not found in ${repo}`);
+  }
 }
 /** Creates a clean detached worktree at `sha` beside the repository for independent verification. */
 export async function createDetachedWorktree(cwd: string, name: string, sha: string, signal?: AbortSignal, repo?: string) {
@@ -115,6 +107,126 @@ export async function createDetachedWorktree(cwd: string, name: string, sha: str
     repoTop: top,
     sha: fullSha,
     branch: undefined as string | undefined,
-    undo: async () => { await runGit(top, "worktree", "remove", "--force", path).catch(() => {}); await runGit(top, "worktree", "prune").catch(() => {}); },
+    /** Removes the worktree, a locked one too (`--force` twice), then prunes; reports a failure instead of hiding it. */
+    remove: async (): Promise<{ ok: true } | { ok: false; error: string }> => {
+      try { await runGitWith(top, ["worktree", "remove", "--force", "--force", path]); }
+      catch (error) { await runGitWith(top, ["worktree", "prune"]).catch(() => {}); return { ok: false, error: error instanceof Error ? error.message : String(error) }; }
+      await runGitWith(top, ["worktree", "prune"]).catch(() => {});
+      return { ok: true };
+    },
+    /** Removes it on a rollback, where the error that caused the rollback is the one to report (as the shared `createWorktree`'s `undo` does). */
+    undo: async () => { await runGitWith(top, ["worktree", "remove", "--force", "--force", path]).catch(() => {}); await runGitWith(top, ["worktree", "prune"]).catch(() => {}); },
   };
+}
+/** The main repository of `dir` (a repository or one of its worktrees), as a top-level path; undefined outside git. */
+export async function mainRepoOf(dir: string, signal?: AbortSignal): Promise<string | undefined> {
+  try { return await realpath(dirname(await runGitWith(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"], { signal }))); }
+  catch { return undefined; }
+}
+/** Whether `sha` is `head` or one of its ancestors in `repo`. */
+export async function isAncestor(repo: string, sha: string, head: string, signal?: AbortSignal): Promise<boolean> {
+  try { await runGitWith(repo, ["merge-base", "--is-ancestor", sha, head], { signal }); return true; }
+  catch { return false; }
+}
+/** How long one verify check may run before it is killed. */
+export const CHECK_TIMEOUT_MS = 10 * 60_000;
+const CHECK_TAIL = 2_000;
+/**
+ * Runs `command` through `/bin/sh -c` in `cwd`, in a process group of its own, and reports its exit code, duration
+ * and the end of its combined output. A run the timeout or `signal` ended is a failure whatever the shell returned
+ * (`exitCode` null). When the shell ends, for any reason, its whole group is killed, so nothing it started in the
+ * background outlives the check.
+ */
+export function runCheck(cwd: string, command: string, signal?: AbortSignal, timeoutMs = CHECK_TIMEOUT_MS): Promise<CheckRun> {
+  const started = Date.now();
+  return new Promise((resolve) => {
+    let output = "", settled = false, stopped: string | undefined;
+    const keep = (chunk: Buffer) => { output = (output + chunk.toString("utf8")).slice(-CHECK_TAIL * 2); };
+    const child = spawn("/bin/sh", ["-c", command], { cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const killGroup = () => { try { if (child.pid) process.kill(-child.pid, "SIGKILL"); } catch { /* the group is gone */ } };
+    const stop = (why: string) => { stopped ??= why; killGroup(); };
+    const timer = setTimeout(() => stop(`killed after ${timeoutMs} ms`), timeoutMs);
+    const onAbort = () => stop("aborted");
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) onAbort();
+    child.stdout.on("data", keep);
+    child.stderr.on("data", keep);
+    const done = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      killGroup();
+      if (stopped) output += `\n[${stopped}]`;
+      resolve({ command, exitCode: stopped ? null : code, durationMs: Date.now() - started, outputTail: output.slice(-CHECK_TAIL) });
+    };
+    child.on("error", (error) => { output += `\n${error.message}`; done(null); });
+    // "exit", not "close": a background child holding the pipes open must not keep the check running.
+    child.on("exit", (code) => done(code));
+  });
+}
+/**
+ * Makes the copied \`node_modules\` at \`copy\` private. A link that resolves inside \`root\` (the checkout the copy is in)
+ * stays; one that leads out of it (an absolute link, or a relative one that escapes, as \`file:\` and workspace
+ * dependencies are) is replaced by a copy of what it led to in \`source\`, the tree \`copy\` was copied from, which is
+ * made private the same way. A link that cannot be read, or that leads to a directory already on the stack of trees
+ * being copied (`source` first), fails closed.
+ */
+async function privatizeLinks(copy: string, source: string, root: string, chain: ReadonlySet<string> = new Set([source])): Promise<void> {
+  for (const entry of await readdir(copy, { withFileTypes: true })) {
+    const at = join(copy, entry.name), from = join(source, entry.name);
+    if (entry.isDirectory()) { await privatizeLinks(at, from, root, chain); continue; }
+    if (!entry.isSymbolicLink()) continue;
+    const here = await realpath(at).catch(() => undefined);
+    if (here !== undefined && within(root, here)) continue;
+    const target = await realpath(from).catch((error: Error) => { throw new Error(`node_modules link ${at} cannot be read: ${error.message}`); });
+    // Only a directory already being copied is a cycle; a file, or a directory beside the stack, is copied.
+    if (chain.has(target) && (await lstat(target)).isDirectory()) throw new Error(`node_modules link ${at} leads back into ${target}, a cycle`);
+    await rm(at);
+    await cp(target, at, { recursive: true, mode: constants.COPYFILE_FICLONE, verbatimSymlinks: true });
+    if ((await lstat(at)).isDirectory()) await privatizeLinks(at, target, root, new Set([...chain, target]));
+  }
+}
+const within = (dir: string, path: string) => path === dir || path.startsWith(dir + sep);
+/**
+ * Runs `commands` in order in a clean detached worktree of `repo` at the full commit `sha`, made for the run and
+ * removed after it, stopping at the first that does not exit 0. The repository's top-level `node_modules`, when it has
+ * one and the commit does not track it, is cloned in (a copy-on-write clone where the file system has them), so checks
+ * need no install and cannot change the repository's own. A check that leaves a tracked or untracked change in the
+ * checkout (`node_modules` aside), or moves its HEAD off `sha`, fails the verify, as later checks would test something
+ * else. Links in the copy that lead out of the checkout are replaced by copies (`privatizeLinks`). The checkout is removed
+ * even when a check locked it; a removal that still fails fails the verify, naming the path left behind.
+ */
+export async function runChecksAt(repo: string, sha: string, commands: readonly string[], signal?: AbortSignal, timeoutMs?: number): Promise<CheckRun[]> {
+  const tree = await createDetachedWorktree(repo, `check-${sha.slice(0, 7)}-${Date.now().toString(36)}`, sha, signal);
+  let failure: unknown;
+  try {
+    const source = join(repo, "node_modules"), copy = join(tree.path, "node_modules");
+    if (await lstat(source).then((stat) => stat.isDirectory(), () => false) && !await lstat(copy).then(() => true, () => false)) {
+      await cp(source, copy, { recursive: true, mode: constants.COPYFILE_FICLONE, verbatimSymlinks: true });
+      await privatizeLinks(copy, await realpath(source), await realpath(tree.path));
+    }
+    const runs: CheckRun[] = [];
+    for (const command of commands) {
+      signal?.throwIfAborted();
+      const run = await runCheck(tree.cwd, command, signal, timeoutMs);
+      runs.push(run);
+      if (run.exitCode !== 0) break;
+      const head = (await git("git", ["rev-parse", "HEAD"], { cwd: tree.path, signal }).catch(() => ({ stdout: "" }))).stdout.trim();
+      if (head !== sha) throw new Error(`check moved HEAD: ${command}: ${head || "unreadable"} is not ${sha}`);
+      // -z keeps each entry's two status letters intact (a trimmed first line would lose a leading space) and paths unquoted.
+      const changed = (await git("git", ["status", "--porcelain", "-z", "--untracked-files=all", "--", ".", ":(exclude)node_modules", ":(exclude)**/node_modules"], { cwd: tree.path, signal })).stdout.split("\0").filter(Boolean).map((entry) => entry.slice(3));
+      if (changed.length) throw new Error(`check modified the checkout: ${command}: ${changed.join(", ")}`);
+    }
+    signal?.throwIfAborted();
+    return runs;
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    const removed = await tree.remove();
+    // A failed check or abort is the error to report; a checkout left behind is still named.
+    if (!removed.ok && failure === undefined) throw new Error(`could not remove the check checkout ${tree.path}: ${removed.error}`);
+    if (!removed.ok && failure instanceof Error) failure.message += ` (and could not remove the check checkout ${tree.path}: ${removed.error})`;
+  }
 }

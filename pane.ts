@@ -10,10 +10,10 @@ type PaneCall = { taskId: number; command: string; reason: string };
 /** `status` is what the worker is doing as the coordinator reads it ("working", "waiting", "paused", "failed", "stopped"); `active`: it can still be stopped; `lastReadSeq`: its board read cursor; `usage`: its spend and context. */
 type PaneWorker = { id: string; name: string; status: string; active: boolean; model: string; branch?: string; lastError?: string; parked: readonly PaneCall[]; parkedReason?: string; joined?: number; lastPostSeq?: number; lastReadSeq?: number; usage?: WorkerUsage; blind?: boolean; startedAt?: string; activity?: string };
 export type PaneMessage = { seq: number; workerId: string; text: string; mentions: readonly string[]; timestamp?: string; kind?: string; ungrounded?: boolean; sha?: string; verdict?: "pass" | "fail" };
-export type PaneVerification = { state: "verified" | "failed" | "stale" | "unverified"; headSha?: string; verifiedSha?: string; verifier?: string; verdict?: "pass" | "fail"; ungrounded?: boolean };
+export type PaneVerification = { repo?: string; branch?: string; state: "verified" | "failed" | "stale" | "unverified" | "unknown"; headSha?: string; verifiedSha?: string; verifier?: string; verdict?: "pass" | "fail" };
 /** The stall monitor: when its rules last ran, and whether its timer sleeps until the next post. */
 type PaneMonitor = { lastCheck?: string; asleep: boolean };
-export type PaneView = { title?: string; overview?: SwarmOverview; coordinatorModel?: string; coordinatorStatus?: "working" | "waiting"; coordinatorLastReadSeq?: number; monitor?: PaneMonitor; verification?: PaneVerification; workers: PaneWorker[]; messages: PaneMessage[] };
+export type PaneView = { title?: string; overview?: SwarmOverview; coordinatorModel?: string; coordinatorStatus?: "working" | "waiting"; coordinatorLastReadSeq?: number; monitor?: PaneMonitor; verification?: readonly PaneVerification[]; workers: PaneWorker[]; messages: PaneMessage[] };
 export type PaneSource = {
   load(): Promise<PaneView>;
   /** Calls `listener` when workers, the board, their parked calls or their usage change; returns the unsubscribe. */
@@ -164,7 +164,7 @@ const postTags = (message: Pick<PaneMessage, "kind" | "ungrounded">, fg: Fg): st
 export function verificationLine(verification: PaneVerification, fg: Fg = (_color, text) => text): string {
   const color = verification.state === "verified" ? "success"
     : verification.state === "failed" ? "error"
-      : verification.state === "stale" ? "warning"
+      : verification.state === "stale" || verification.state === "unknown" ? "warning"
         : "dim";
   const who = verification.verifier ? flat(verification.verifier) : "verifier";
   const shaSource = verification.state === "stale" ? (verification.verifiedSha ?? verification.headSha) : (verification.headSha ?? verification.verifiedSha);
@@ -173,9 +173,9 @@ export function verificationLine(verification: PaneVerification, fg: Fg = (_colo
     : verification.state === "failed" ? "fail"
       : verification.state === "stale"
         ? (verification.headSha && verification.verifiedSha ? `stale → @${flat(verification.headSha).slice(0, 7)}` : "stale")
-        : "unverified";
-  const main = fg(color, [who, sha, status].filter(Boolean).join(" · "));
-  return verification.ungrounded ? `${main} ${fg("warning", "[ungrounded]")}` : main;
+        : verification.state === "unknown" ? "unknown head" : "unverified";
+  const where = verification.repo ? `${flat(verification.repo.split(/[\\/]/).filter(Boolean).at(-1) ?? verification.repo)}${verification.branch ? ` ${flat(verification.branch)}` : ""}` : undefined;
+  return fg(color, [where, who, sha, status].filter(Boolean).join(" · "));
 }
 const CTX_BAR = 3;
 const CTX_COLOR = { ok: "success", warn: "warning", full: "error" } as const;
@@ -562,7 +562,8 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         const bee = renderHeaderBee(mode, all.every((member) => member.state === "waiting" || member.state === "stopped"));
         const heading = fg("accent", `Swarm board${view.title ? ` "${flat(view.title)}"` : ""}`) + fg("dim", ` · ${view.messages.length} posts · follow: ${follow ? "on" : "off"}`);
         // The title beside the bee's body, below its crown; then the verification and any approvals waiting.
-        const text = ["", heading, view.verification ? verificationLine(view.verification, fg) : "", waiting ? fg("warning", `${waiting} awaiting approval`) : ""];
+        // One integration per repository, side by side on the verification row.
+        const text = ["", heading, (view.verification ?? []).map((item) => verificationLine(item, fg)).join(fg("dim", "  │  ")), waiting ? fg("warning", `${waiting} awaiting approval`) : ""];
         const top = [rule(), ...bee.map((line, index) => row(`${line}  ${text[index] ?? ""}`)), rule()];
 
         const keyHints = ["tab switch pane", focus === "roster" ? "enter filter posts" : hidden ? "enter show message" : "enter hide message", "space expand", "p filter", "/ search", "f follow", "z zoom", "i details", transcriptOn ? "t message" : "t transcript", graphOn ? "←/→ replay · space play · l live · g board" : "g graph", next && source.decide ? "a/d allow/deny" : "", "@ post", current.worker?.active || current.coordinator ? "n nudge · c compact" : "", current.worker?.active ? "x stop" : "", `${keys(keybindings, "tui.select.cancel")} ${zoom ? "back" : "close"}`].filter(Boolean).join(" · ");

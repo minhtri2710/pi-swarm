@@ -1157,17 +1157,113 @@ test("overview replaces the swarm's overview, is stored in the board doc, and a 
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), hasUI: false, ui: { setStatus: () => {} }, modelRegistry: { getAll: () => [], getProvider: () => undefined } };
   try {
-    const first = await tools.swarm.execute("id", { action: "overview", goal: "ship\u001b[2J it", subtitle: "phase 1", groups: [{ id: "build", title: "Build", done: 1, total: 4, assignees: ["lead", "lead"] }] }, undefined, undefined, ctx);
+    const first = await tools.swarm.execute("id", { action: "overview", goal: "ship\u001b[2J it", subtitle: "phase 1", groups: [{ id: "build", title: "Build" }] }, undefined, undefined, ctx);
     assert.doesNotMatch(first.content[0].text, /\u001b/);
-    assert.match(first.content[0].text, /1 of 4 tasks done/);
+    assert.match(first.content[0].text, /0 of 0 tasks done/);
     const runtime = await getDurableRuntime(ctx, "pi-swarm");
     const stored = (await snapshot(runtime)).overview!;
     assert.doesNotMatch(stored.goal, /\u001b/);
-    assert.deepEqual({ ...stored, goal: "" }, { goal: "", subtitle: "phase 1", groups: [{ id: "build", title: "Build", done: 1, total: 4, assignees: ["lead"] }] });
-    await assert.rejects(tools.swarm.execute("id", { action: "overview", goal: "x", groups: [{ id: "a", title: "A", done: 5, total: 2 }] }, undefined, undefined, ctx), /done/);
+    assert.deepEqual({ ...stored, goal: "" }, { goal: "", subtitle: "phase 1", groups: [{ id: "build", title: "Build" }] });
+    await assert.rejects(tools.swarm.execute("id", { action: "overview", goal: "x", groups: [{ id: "a", title: " " }] }, undefined, undefined, ctx), /title/);
     assert.equal((await snapshot(runtime)).overview?.goal, stored.goal);
     await tools.swarm.execute("id", { action: "overview", goal: "next", groups: [] }, undefined, undefined, ctx);
     assert.deepEqual((await snapshot(runtime)).overview, { goal: "next", groups: [] });
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
+test("the task action creates tasks for workers, tells each owner, and drives the overview's counts and the finish gate", async () => {
+  const { default: swarm } = await import("./index.ts"); const { snapshot, Swarm } = await import("./swarm-state.ts"); const { openRequiredTasks, overviewOf } = await import("./swarm-utils.ts");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), hasUI: false, ui: { setStatus: () => {} }, modelRegistry: { getAll: () => [], getProvider: () => undefined } };
+  const run = (params: object) => tools.swarm.execute("id", params, undefined, undefined, ctx);
+  try {
+    await assert.rejects(run({ action: "task", items: [{ id: "t1", title: "x", group: "build", owner: "lead" }] }), /overview/);
+    await run({ action: "overview", goal: "ship", groups: [{ id: "build", title: "Build" }, { id: "docs", title: "Docs" }] });
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Lead", model: "m", thinking: "off", brief: "b", conversationId: 0, submissionId: 0, status: "waiting" }); }, BACKGROUND_CONTEXT);
+    await assert.rejects(run({ action: "task", items: [{ id: "t1", title: "x", group: "build", owner: "ghost" }] }), /not a worker/);
+    await run({ action: "task", items: [{ id: "t1", title: "Parse", group: "build", owner: "lead" }, { id: "t2", title: "Guide", group: "docs", owner: "lead", required: false }] });
+    const state = await snapshot(runtime);
+    assert.deepEqual(state.tasks!.map((item) => [item.id, item.owner, item.status, item.required]), [["t1", "Lead", "open", true], ["t2", "Lead", "open", false]]);
+    assert.match(state.messages.at(-1)!.text, /^@Lead tasks:\nt1 · build · open · @Lead · Parse/);
+    assert.deepEqual(overviewOf(state.overview, state.tasks)!.groups.map((group) => [group.id, group.done, group.total]), [["build", 0, 1], ["docs", 0, 1]]);
+    assert.deepEqual(openRequiredTasks(state).map((item) => item.id), ["t1"]);
+    await run({ action: "task", items: [{ id: "t1", status: "done" }] });
+    const done = await snapshot(runtime);
+    assert.deepEqual(overviewOf(done.overview, done.tasks)!.groups.map((group) => group.done), [1, 0]);
+    assert.deepEqual(openRequiredTasks(done), []);
+    // The overview cannot drop a group that holds tasks.
+    await assert.rejects(run({ action: "overview", goal: "ship", groups: [{ id: "build", title: "Build" }] }), /docs/);
+    assert.equal((await snapshot(runtime)).overview?.groups.length, 2);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
+test("a worker sets the status of its own tasks only, and sees them in its status", async () => {
+  const { Harness, createRegistry, MemoryStorage } = await import("@earendil-works/pi-durable");
+  const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const { createSwarmExtension } = await import("./board.ts"); const { Swarm, snapshot } = await import("./swarm-state.ts");
+  const faux = fauxProvider(), models = createModels();
+  models.setProvider(faux.provider);
+  const ref: any = {}, board = createSwarmExtension(ref), registry = createRegistry();
+  registry.install(board);
+  const harness = await Harness.open(new MemoryStorage(), { models: () => models, registry }, BACKGROUND_CONTEXT);
+  ref.value = { harness, registry, models, settling: new Set() };
+  harness.resume();
+  const model = faux.getModel();
+  const spawn = () => harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [board] } }, BACKGROUND_CONTEXT);
+  const [scout, coder] = [await spawn(), await spawn()];
+  await harness.commit(async (tx) => {
+    const doc = await tx.doc(Swarm);
+    doc.workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: scout.id, submissionId: 0, status: "waiting" }, { id: "w2", name: "Coder", model: "m", thinking: "off", brief: "b", conversationId: coder.id, submissionId: 0, status: "waiting" });
+    doc.tasks = [{ id: "t1", title: "Map", group: "g", owner: "Scout", status: "open", required: true }, { id: "t2", title: "Build", group: "g", owner: "Coder", status: "open", required: true }];
+  }, BACKGROUND_CONTEXT);
+  const turn = async (conversation: typeof scout, calls: object[]) => {
+    faux.setResponses([...calls.map((call) => fauxAssistantMessage(fauxToolCall("swarm", call as any), { stopReason: "toolUse" })), fauxAssistantMessage("ok")]);
+    await (await conversation.submit({ type: "input", content: "go" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+    return JSON.stringify((await conversation.context(BACKGROUND_CONTEXT)).messages);
+  };
+  const seen = await turn(scout, [{ action: "task", taskId: "t2", taskStatus: "done" }, { action: "task", taskId: "nope", taskStatus: "done" }]);
+  // A task of another worker and one that does not exist are refused alike, so a guess learns no owner.
+  assert.equal(seen.match(/No task t2 of yours; yours: t1/g)?.length, 1);
+  assert.equal(seen.match(/No task nope of yours; yours: t1/g)?.length, 1);
+  assert.doesNotMatch(seen, /Coder/);
+  assert.deepEqual((await snapshot(ref.value)).tasks!.map((item) => item.status), ["open", "open"]);
+  const own = await turn(scout, [{ action: "task", taskId: "t1", taskStatus: "review" }, { action: "status" }]);
+  assert.match(own, /t1 · g · review · @Scout · Map/);
+  assert.match(own, /Your tasks:/);
+  assert.doesNotMatch(own, /Your tasks:[^"]*t2 ·/);
+  assert.deepEqual((await snapshot(ref.value)).tasks!.map((item) => item.status), ["review", "open"]);
+  // A stopped worker's conversation cannot move the task of its same-name replacement.
+  await harness.commit(async (tx) => {
+    const doc = await tx.doc(Swarm);
+    doc.workers.find((item) => item.id === "w1")!.status = "stopped";
+    doc.workers.push({ id: "w3", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: coder.id + 1000, submissionId: 0, status: "waiting" });
+  }, BACKGROUND_CONTEXT);
+  assert.match(await turn(scout, [{ action: "task", taskId: "t1", taskStatus: "done" }]), /Only an active swarm worker/);
+  assert.equal((await snapshot(ref.value)).tasks![0].status, "review");
+  await harness.close(BACKGROUND_CONTEXT);
+});
+
+test("a task batch too long for one post is split under the cap", async () => {
+  const { default: swarm } = await import("./index.ts"); const { snapshot, Swarm } = await import("./swarm-state.ts");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), hasUI: false, ui: { setStatus: () => {} }, modelRegistry: { getAll: () => [], getProvider: () => undefined } };
+  const run = (params: object) => tools.swarm.execute("id", params, undefined, undefined, ctx);
+  try {
+    await run({ action: "overview", goal: "g", groups: [{ id: "build", title: "Build" }] });
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Lead", model: "m", thinking: "off", brief: "b", conversationId: 0, submissionId: 0, status: "waiting" }); }, BACKGROUND_CONTEXT);
+    const item = (index: number) => ({ id: `task-${String(index).padStart(2, "0")}-${"i".repeat(30)}`, title: "T".repeat(200), group: "build", owner: "lead" });
+    await run({ action: "task", items: Array.from({ length: 32 }, (_, index) => item(index)) });
+    const state = await snapshot(runtime);
+    assert.equal(state.tasks!.length, 32);
+    const posts = state.messages.filter((message) => message.text.startsWith("@Lead tasks:"));
+    assert.ok(posts.length > 1 && posts.every((post) => post.text.length <= 8000));
+    assert.equal(posts.map((post) => post.text).join("\n").match(/task-\d\d-/g)!.length, 32, "every task is in some post");
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });
 
@@ -1639,7 +1735,7 @@ test("a blind worker sees only its brief and posts naming it: not @all, not its 
     await post("@all builders: done");
     assert.ok((await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT))!.waiters.some((waiter) => waiter.conversationId === worker.id && !waiter.returned), "@all does not end a blind wait");
     await post("@check-1 also run npm test");
-    await until(async () => /"done"/.test(await seen()));
+    await until(async () => /"text":"done"/.test(await seen()));
     const text = await seen();
     assert.match(text, /#3 coordinator: @check-1 verify abc123/);
     assert.match(text, /also run npm test/);
@@ -2042,7 +2138,7 @@ test("P1.1 structured evidence posts infer kinds, flag ungrounded claims, tag br
 test("P1.2 integrate uses isolated worktree, aborts conflicts cleanly, checks out detached SHA with cleanup, verifies pass/fail, and flips stale on new commit", async () => {
   const { execFile } = await import("node:child_process");
   const { promisify } = await import("node:util");
-  const { mkdtemp, rm, stat, writeFile, readFile } = await import("node:fs/promises");
+  const { mkdtemp, realpath, rm, stat, writeFile, readFile } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts"); const { paneSource } = await import("./swarm-view.ts");
@@ -2081,14 +2177,15 @@ test("P1.2 integrate uses isolated worktree, aborts conflicts cleanly, checks ou
     // 1. Integrate feat-a into swarm/integration inside isolated worktree.
     const integrated = await tools.swarm.execute("id", { action: "integrate", branches: ["feat-a"] }, undefined, undefined, ctx);
     const runtime = await getDurableRuntime(ctx, "pi-swarm");
-    const integration = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.integration!;
+    const [integration] = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.integrations!;
     const realSha = await git(repo, "rev-parse", "swarm/integration");
-    assert.equal(integration.branch, "swarm/integration");
-    assert.equal(integration.headSha, realSha);
-    assert.notEqual(integration.headSha, baseSha);
+    assert.equal(integration!.branch, "swarm/integration");
+    assert.equal(integration!.repo, await realpath(repo));
+    assert.equal(integrated.details.headSha, realSha);
+    assert.notEqual(integrated.details.headSha, baseSha);
     assert.equal(await readFile(join(repo, "app.txt"), "utf8"), "base\n", "main working copy must stay untouched");
     assert.equal(await git(repo, "status", "--porcelain"), "", "main working copy must stay clean");
-    assert.match(integrated.content[0].text, /verification: unverified/);
+    assert.match(integrated.content[0].text, /verification: pi-swarm-git-\w+ swarm\/integration unverified/);
     const contractMsg = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.messages.at(-1)!;
     assert.equal(contractMsg.kind, "contract");
     assert.match(contractMsg.text, new RegExp(realSha));
@@ -2115,36 +2212,68 @@ test("P1.2 integrate uses isolated worktree, aborts conflicts cleanly, checks ou
     assert.match(stopped.content[0].text, /Removed /);
     await assert.rejects(stat(judgeCwd), /ENOENT/);
 
-    // 4. Ungrounded verify pass stays unverified; grounded verify pass marks verified; review fail marks failed.
-    await tools.swarm.execute("id", { action: "verify", sha: realSha, verdict: "pass", summary: "looks great" }, undefined, undefined, ctx);
+    // 4. The runtime runs a pass's checks itself in a clean checkout of the commit; text, sources or a short list prove nothing.
+    const pane = async () => (await paneSource(runtime, ctx as any).load()).verification?.[0]?.state;
+    const verify = (args: object) => tools.swarm.execute("id", { action: "verify", sha: realSha, ...args }, undefined, undefined, ctx);
+    await assert.rejects(verify({ verdict: "pass", summary: "npm test passed, exit 0", sources: [{ check: "npm test", exitCode: 0 }] }), /A pass needs checks/);
+    // A blank check is refused, not dropped; a pass citing a failing check contradicts itself, verified or posted (F1).
+    await assert.rejects(verify({ verdict: "pass", summary: "fine", checks: ["true", "  "] }), /checks must not be blank/);
+    await assert.rejects(verify({ verdict: "pass", summary: "fine", checks: ["true"], sources: [{ check: "npm test", exitCode: 1 }] }), /A pass cannot cite a failing check: npm test \(exit 1\)/);
+    await assert.rejects(tools.swarm.execute("id", { action: "post", kind: "review", sha: realSha, verdict: "pass", text: "fine", sources: [{ check: "lint", exitCode: 2 }] }, undefined, undefined, ctx), /cannot cite a failing check: lint \(exit 2\)/);
+    assert.equal(await pane(), "unverified");
+    // A check that exits nonzero refuses the pass, with its exit code and output; nothing is recorded.
+    await assert.rejects(verify({ verdict: "pass", summary: "fine", checks: ["test -f app.txt", "echo broken >&2; exit 3", "touch never-run"] }), /echo broken >&2; exit 3 exited 3 after \d+ ms\nbroken/);
+    assert.equal(await pane(), "unverified");
+    // Every check exits 0: verified, with each run recorded, from a short SHA resolved to the full one.
+    const grounded = await verify({ sha: realSha.slice(0, 7), verdict: "pass", summary: "tests pass", checks: ["test \"$(cat app.txt)\" = from-a", "test ! -e extra.txt && pwd"] });
+    const record = grounded.details.verification;
+    assert.equal(record.sha, realSha, "a short SHA resolves to the full one");
+    assert.equal(record.branch, "swarm/integration");
+    assert.deepEqual(record.checks.map((check: any) => [check.command, check.exitCode]), [["test \"$(cat app.txt)\" = from-a", 0], ["test ! -e extra.txt && pwd", 0]]);
+    assert.equal(typeof record.checks[0].durationMs, "number");
+    assert.match(record.checks[1].outputTail, /\.swarm-worktrees\/check-[0-9a-f]{7}-/, "the check ran in its own checkout");
+    assert.deepEqual((await git(repo, "worktree", "list", "--porcelain")).split("\n").filter((line) => line.includes("/check-")), [], "the checkout is removed after the run");
     let statusRes = await tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
-    assert.equal(statusRes.details.verification.state, "unverified");
-    assert.equal(statusRes.details.verification.ungrounded, true);
+    assert.equal(statusRes.details.verification[0].state, "verified");
+    assert.match(statusRes.content[0].text, /verification: .* verified @/);
+    assert.equal(await pane(), "verified");
+    // A dirty file in the integration worktree does not reach the clean checkout the runtime makes.
+    await writeFile(join(intWt, "app.txt"), "dirty\n");
+    await assert.rejects(verify({ verdict: "pass", summary: "fine", checks: ["test \"$(cat app.txt)\" = dirty"] }), /exited 1/);
+    await git(intWt, "checkout", "--", "app.txt");
 
-    await tools.swarm.execute("id", { action: "verify", sha: realSha.slice(0, 7), verdict: "pass", summary: "npm test passed", sources: [{ check: "npm test", exitCode: 0 }], checks: ["npm test"] }, undefined, undefined, ctx);
-    statusRes = await tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
-    assert.equal(statusRes.details.verification.state, "verified");
-    assert.match(statusRes.content[0].text, /verification: verified @/);
-    assert.equal((await paneSource(runtime, ctx as any).load()).verification?.state, "verified");
-
-    // Review post with sha + verdict automatically records VerificationRecord.
+    // A review post is only a post: verdicts are recorded by verify alone. A fail stands on its text.
     await tools.swarm.execute("id", { action: "post", kind: "review", sha: realSha, verdict: "fail", text: "app.txt:1 regression found" }, undefined, undefined, ctx);
-    assert.equal((await paneSource(runtime, ctx as any).load()).verification?.state, "failed");
+    assert.equal(await pane(), "verified");
+    const failed = await verify({ verdict: "fail", summary: "app.txt:1 regression found" });
+    assert.equal(failed.details.verification.checks, undefined);
+    assert.equal(await pane(), "failed");
+    // A fail may carry the checks that failed.
+    assert.equal((await verify({ verdict: "fail", summary: "lint fails", checks: ["exit 2"] })).details.verification.checks[0].exitCode, 2);
 
-    // Re-verify pass, then advance swarm/integration directly in git -> refreshIntegration flips to stale!
-    await tools.swarm.execute("id", { action: "verify", sha: realSha, verdict: "pass", summary: "app.txt:1 verified ok" }, undefined, undefined, ctx);
-    assert.equal((await paneSource(runtime, ctx as any).load()).verification?.state, "verified");
+    // Re-verify pass, then advance swarm/integration directly in git: the live head makes it stale.
+    await verify({ verdict: "pass", summary: "app.txt:1 verified ok", checks: ["true"] });
+    assert.equal(await pane(), "verified");
+    // Unknown SHAs are refused.
+    await assert.rejects(verify({ sha: "0000000", verdict: "fail", summary: "x" }), /Commit 0000000 not found/);
 
     await writeFile(join(intWt, "extra.txt"), "direct commit\n");
     await git(intWt, "add", "extra.txt");
     await git(intWt, "commit", "-m", "feat: advance integration");
     const newSha = await git(intWt, "rev-parse", "HEAD");
     statusRes = await tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
-    assert.equal(statusRes.details.verification.state, "stale");
-    assert.equal(statusRes.details.verification.verifiedSha, realSha);
-    assert.equal(statusRes.details.verification.headSha, newSha);
-    assert.match(statusRes.content[0].text, /verification: stale/);
-    assert.equal((await paneSource(runtime, ctx as any).load()).verification?.state, "stale");
+    assert.equal(statusRes.details.verification[0].state, "stale");
+    assert.equal(statusRes.details.verification[0].verifiedSha, realSha);
+    assert.equal(statusRes.details.verification[0].headSha, newSha);
+    assert.match(statusRes.content[0].text, /verification: .* stale/);
+    assert.equal(await pane(), "stale");
+    // A deleted integration branch is unknown in status and the pane, never verified (F2).
+    await git(intWt, "checkout", "-q", "--detach");
+    await git(repo, "branch", "-D", "swarm/integration");
+    statusRes = await tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
+    assert.equal(statusRes.details.verification[0].state, "unknown");
+    assert.match(statusRes.content[0].text, /unknown \(git cannot read the head\)/);
+    assert.equal(await pane(), "unknown");
   } finally {
     await on.session_shutdown({ reason: "quit" }, ctx);
     await rm(worktreesDir, { recursive: true, force: true });
@@ -2476,7 +2605,7 @@ test("leading-only routing wakes only addressees and ignores mid-sentence @names
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const registry = { getAll: () => [model], getAvailable: async () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
-  faux.setResponses(Array.from({ length: 6 }, () => fauxAssistantMessage("done")));
+  faux.setResponses(Array.from({ length: 8 }, () => fauxAssistantMessage("done")));
   await tools.swarm.execute("id", { action: "add", name: "verifier", brief: "verify", model: spec }, undefined, undefined, ctx);
   await tools.swarm.execute("id", { action: "add", name: "copy-i18n", brief: "i18n", model: spec }, undefined, undefined, ctx);
   try {
@@ -2521,7 +2650,7 @@ test("multi-repo workspace: repo option supports worktree, plan, integrate, veri
   git(outsideRepo, "commit", "--allow-empty", "-m", "init");
 
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), cwd: workspace, model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
-  faux.setResponses(Array.from({ length: 6 }, () => fauxAssistantMessage("done")));
+  faux.setResponses(Array.from({ length: 8 }, () => fauxAssistantMessage("done")));
   try {
     // 1. Clear errors when cwd is not a git repo and repo is omitted, non-git, or outside cwd.
     await assert.rejects(tools.swarm.execute("id", { action: "add", name: "w0", brief: "b", model: spec, worktree: true }, undefined, undefined, ctx), /not a git repository.*pass repo:/);
@@ -2548,12 +2677,25 @@ test("multi-repo workspace: repo option supports worktree, plan, integrate, veri
 
     // 4. integrate with repo merges feat-sub in sub-a and verifySha with repo checks out featSha detached.
     const integrated = await tools.swarm.execute("id", { action: "integrate", repo: "sub-a", branches: ["feat-sub"] }, undefined, undefined, ctx);
-    assert.equal(integrated.details.integration.headSha, featSha);
+    assert.equal(integrated.details.headSha, featSha);
     assert.equal(integrated.details.integration.repo, subRepo);
     const verified = await tools.swarm.execute("id", { action: "add", name: "judge", brief: "check commit", model: spec, verifySha: featSha, repo: "sub-a" }, undefined, undefined, ctx);
     assert.equal(verified.details.verifiedSha, featSha);
     assert.equal(git(verified.details.cwd, "rev-parse", "HEAD"), featSha);
     await tools.swarm.execute("id", { action: "stop", name: "judge", cleanup: true, force: true }, undefined, undefined, ctx);
+
+    // 5. A worker given repo and no worktree records where it runs; its verify takes that repository, and stop keeps the repository.
+    const plain = await tools.swarm.execute("id", { action: "add", name: "reader", brief: "read sub-a", model: spec, repo: "sub-a" }, undefined, undefined, ctx);
+    const reader = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers.find((item) => item.name === "reader")!;
+    assert.equal(reader.cwd, subRepo);
+    assert.equal(reader.repo, subRepo);
+    assert.equal(plain.details.branch, undefined);
+    const { verifyCommit } = await import("./board.ts");
+    const record = (await verifyCommit(runtime, { verifier: "reader", home: workspace, cwd: reader.cwd, args: { sha: featSha, verdict: "pass", summary: "ok", checks: ["grep -q sub-change a.txt"] } })).verification!;
+    assert.equal(record.repo, subRepo);
+    const kept = await tools.swarm.execute("id", { action: "stop", name: "reader", cleanup: true, force: true }, undefined, undefined, ctx);
+    assert.match(kept.content[0].text, /has no worktree/);
+    assert.ok((await stat(join(subRepo, "a.txt"))).isFile(), "the repository itself is never removed");
   } finally {
     await on.session_shutdown({ reason: "quit" }, ctx);
     await rm(`${subRepo}.swarm-worktrees`, { recursive: true, force: true });
@@ -2572,7 +2714,7 @@ test("post cap rejects messages over 8000 characters with split guidance", async
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const registry = { getAll: () => [model], getAvailable: async () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
-  faux.setResponses(Array.from({ length: 6 }, () => fauxAssistantMessage("done")));
+  faux.setResponses(Array.from({ length: 8 }, () => fauxAssistantMessage("done")));
   await tools.swarm.execute("id", { action: "add", name: "verifier", brief: "verify", model: spec }, undefined, undefined, ctx);
   const runtime = await getDurableRuntime(ctx, "pi-swarm");
   try {
@@ -2603,9 +2745,9 @@ test("explicit repo must lie inside cwd with its whole repository, an implicit s
     // A directory under cwd that belongs to a parent repository is not an explicit repo inside cwd.
     await assert.rejects(resolveRepoDir(work, "inner", "integrate"), /belongs to the git repository .*not inside/);
     await assert.rejects(integrateBranch(runtime, work, undefined, [], undefined, "inner"), /not inside/);
-    // Implicit: cwd inside a repository resolves to its ancestor root, which is not stored as an explicit repo and replays.
+    // Implicit: cwd inside a repository resolves to its ancestor root, which keys the integration like an explicit repo.
     const implicit = await integrateBranch(runtime, work, undefined, []);
-    assert.equal(implicit.integration.repo, undefined);
+    assert.equal(implicit.integration.repo, parent);
     assert.equal((await resolveRepoDir(work, undefined, "verifyIntegration")).repoTop, parent);
     // Another repository on the same branch name starts its own base.
     const first = await integrateBranch(runtime, join(root, "ws"), undefined, [], undefined, "a");
@@ -2616,19 +2758,24 @@ test("explicit repo must lie inside cwd with its whole repository, an implicit s
     const second = await integrateBranch(runtime, join(root, "ws"), undefined, [], undefined, "b");
     assert.equal(second.integration.baseSha, git(b, "rev-parse", "HEAD"));
     assert.notEqual(second.integration.baseSha, baseA);
-    // The monitor reads git, not the cached head: a commit after the verification makes the pass stale.
+    // Each repository keeps its own integration.
+    assert.deepEqual((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.integrations!.map((item) => item.repo), [parent, a, b]);
+    // The monitor reads git, not a cached head: a commit after the verification makes the pass stale.
     git(b, "branch", "swarm/integration");
-    const head = second.integration.headSha;
-    await runtime.harness.commit(async (tx) => { const doc = await tx.doc(Swarm); doc.verifications = [...doc.verifications ?? [], { id: "v", sha: head, verifier: "v", verdict: "pass", summary: "ok", at: "t" }]; }, BACKGROUND_CONTEXT);
+    const head = second.headSha;
+    await runtime.harness.commit(async (tx) => { const doc = await tx.doc(Swarm); doc.verifications = [...doc.verifications ?? [], { id: "v", repo: b, branch: "swarm/integration", sha: head, verifier: "v", verdict: "pass", summary: "ok", at: "t" }]; }, BACKGROUND_CONTEXT);
     const ref: any = { cwd: join(root, "ws") };
-    assert.equal((await stallInput(ref, runtime)).input.integration?.headSha, head);
+    const forB = async () => (await stallInput(ref, runtime)).input.verification.find((item) => item.repo === b)!;
+    assert.equal((await forB()).headSha, head);
+    assert.equal((await forB()).state, "verified");
     git(b, "checkout", "-q", "swarm/integration");
     git(b, "commit", "--allow-empty", "-m", "newer");
-    const refreshed = (await stallInput(ref, runtime)).input;
-    assert.equal(refreshed.integration?.headSha, git(b, "rev-parse", "HEAD"));
-    assert.notEqual(refreshed.integration?.headSha, head);
+    const refreshed = await forB();
+    assert.equal(refreshed.headSha, git(b, "rev-parse", "HEAD"));
+    assert.notEqual(refreshed.headSha, head);
+    assert.equal(refreshed.state, "stale");
   } finally {
-    await closeDurableRuntime(ctx.sessionManager.getSessionId(), "pi-swarm").catch(() => {});
+    await closeDurableRuntime(ctx, "pi-swarm");
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -2680,28 +2827,294 @@ test("stall dormancy needs a head git confirms now: a missing or deleted integra
     const { input } = await stallInput({ cwd: root } as any, runtime);
     return evaluateStall({ ...input, workers: [{ name: "a", status: "waiting", joined: 0 }], messages: ping, sequence: 1, coordinatorLastReadSeq: 1 });
   };
-  const verify = (sha: string) => runtime.harness.commit(async (tx) => { const doc = await tx.doc(Swarm); doc.verifications = [...doc.verifications ?? [], { id: "v" + sha.slice(0, 4), sha, verifier: "v", verdict: "pass", summary: "ok", at: "t" }]; }, BACKGROUND_CONTEXT);
+  const verify = (sha: string) => runtime.harness.commit(async (tx) => { const doc = await tx.doc(Swarm); doc.verifications = [...doc.verifications ?? [], { id: "v" + sha.slice(0, 4), repo: root, branch: "swarm/integration", sha, verifier: "v", verdict: "pass", summary: "ok", at: "t" }]; }, BACKGROUND_CONTEXT);
   try {
     // A branchless integrate records HEAD, but no integration ref exists: the verified pass is unconfirmed and the ping stays.
     const branchless = await integrateBranch(runtime, root, undefined, []);
-    await verify(branchless.integration.headSha);
+    await verify(branchless.headSha);
     const open = await verdict();
     assert.equal(typeof open, "object");
     assert.match((open as { sig: string }).sig, /^mention:a:1/);
-    assert.equal((await stallInput({ cwd: root } as any, runtime)).state.integration?.headSha, branchless.integration.headSha);
+    assert.equal((await stallInput({ cwd: root } as any, runtime)).input.verification[0]!.state, "unknown");
     // With the ref present and matching the verified head, the work is done.
     git(root, "branch", "swarm/integration");
     assert.equal(await verdict(), "dormant");
     // Deleting the branch makes the head unreadable again: the ping returns and the stored integration stays.
     git(root, "branch", "-D", "swarm/integration");
     assert.match(((await verdict()) as { sig: string }).sig, /^mention:a:1/);
-    assert.ok((await stallInput({ cwd: root } as any, runtime)).state.integration);
+    assert.equal((await stallInput({ cwd: root } as any, runtime)).state.integrations?.length, 1);
+    assert.equal((await stallInput({ cwd: root } as any, runtime)).input.verification[0]!.state, "unknown");
     // An explicitly blank repo is an error, not the implicit path.
     for (const blank of ["", " ", "\t"]) await assert.rejects(resolveRepoDir(root, blank, "integrate"), /must not be blank/);
     await assert.rejects(integrateBranch(runtime, root, undefined, [], undefined, " "), /must not be blank/);
     assert.equal((await resolveRepoDir(root, undefined, "integrate")).repoTop, root);
   } finally {
-    await closeDurableRuntime(ctx.sessionManager.getSessionId(), "pi-swarm").catch(() => {});
+    await closeDurableRuntime(ctx, "pi-swarm");
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("two repositories verify independently, even at the same commit; a re-integration starts unverified; verify needs no integration", async () => {
+  const { mkdtemp, mkdir, realpath, rm, writeFile } = await import("node:fs/promises");
+  const { execFileSync } = await import("node:child_process");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { integrateBranch } = await import("./workers.ts");
+  const { stallInput, verifyCommit } = await import("./board.ts");
+  const { Swarm } = await import("./swarm-state.ts");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-swarm-two-")));
+  // A fixed author, committer and date make the same tree the same commit in both repositories.
+  const env = { ...process.env, GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z" };
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...args], { cwd, encoding: "utf8", env }).trim();
+  const a = join(root, "a"), b = join(root, "b");
+  for (const dir of [a, b]) { await mkdir(dir); git(dir, "init", "-q", "-b", "main"); await writeFile(join(dir, "f.txt"), "same\n"); git(dir, "add", "."); git(dir, "commit", "-q", "-m", "init"); git(dir, "branch", "swarm/integration"); }
+  const sha = git(a, "rev-parse", "HEAD");
+  assert.equal(git(b, "rev-parse", "HEAD"), sha, "both repositories hold the same commit");
+  const ctx = context(`memory-${crypto.randomUUID()}`);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  // Passes only in a checkout of the named repository: its git common dir is that repository's.
+  const inRepo = (name: string) => `test "$(basename "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")")" = ${name}`;
+  const verify = (args: object, cwd?: string) => verifyCommit(runtime, { verifier: "judge", home: root, ...(cwd ? { cwd } : {}), args: { sha, verdict: "pass", summary: "ok", ...args } });
+  const states = async () => Object.fromEntries((await stallInput({ cwd: root } as any, runtime)).input.verification.map((item) => [item.repo, item.state]));
+  try {
+    // Before any integrate, a verify of a repository is recorded under it alone, with no branch.
+    const standalone = await verify({ repo: "a", checks: [inRepo("a")] });
+    assert.equal(standalone.verification!.repo, a);
+    assert.equal(standalone.verification!.branch, undefined);
+    assert.equal(standalone.status, undefined);
+    await integrateBranch(runtime, root, undefined, [], undefined, "a");
+    await integrateBranch(runtime, root, undefined, [], undefined, "b");
+    assert.deepEqual(await states(), { [a]: "unverified", [b]: "unverified" }, "a record with no branch does not count for the integration");
+    // Two integrations and no checkout of its own: verify must be told which repository.
+    await assert.rejects(verify({ checks: ["true"] }), /several repositories are integrated/);
+    // A verifier working in a checkout of a verifies a without naming it.
+    const passA = await verify({ sha: sha.slice(0, 7), checks: [inRepo("a")] }, a);
+    assert.equal(passA.verification!.repo, a);
+    assert.equal(passA.verification!.sha, sha, "a short SHA resolves to the full one");
+    assert.equal(passA.verification!.branch, "swarm/integration");
+    assert.deepEqual(await states(), { [a]: "verified", [b]: "unverified" });
+    // The same check against b runs in b's checkout, where it fails: the pass is refused and b stays unverified.
+    await assert.rejects(verify({ repo: "b", checks: [inRepo("a")] }), /exited 1/);
+    assert.deepEqual(await states(), { [a]: "verified", [b]: "unverified" });
+    // A fail in b leaves a verified.
+    await verify({ repo: "b", verdict: "fail", summary: "broken" });
+    assert.deepEqual(await states(), { [a]: "verified", [b]: "failed" });
+    // A commit that is not on the integration branch is recorded with no branch and changes nothing there.
+    git(b, "checkout", "-q", "-b", "side"); git(b, "commit", "-q", "--allow-empty", "-m", "side");
+    const side = await verify({ repo: "b", sha: git(b, "rev-parse", "HEAD"), checks: ["true"] });
+    assert.equal(side.verification!.branch, undefined);
+    assert.deepEqual(await states(), { [a]: "verified", [b]: "failed" });
+    // Integrating a onto another branch replaces its integration; the pass of swarm/integration at the same SHA does not carry over.
+    git(a, "branch", "release");
+    await integrateBranch(runtime, root, "release", [], undefined, "a");
+    const integrations = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.integrations!;
+    assert.deepEqual(integrations.map((item) => [item.repo, item.branch]), [[b, "swarm/integration"], [a, "release"]]);
+    assert.deepEqual(await states(), { [a]: "unverified", [b]: "failed" });
+    // A commit the repository does not hold is refused.
+    await assert.rejects(verify({ repo: "a", sha: "abcdef0", checks: ["true"] }), /Commit abcdef0 not found/);
+  } finally {
+    await closeDurableRuntime(ctx, "pi-swarm");
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("finish refuses with every unmet condition and, once all hold, posts [done], records finished and rests the monitor", async () => {
+  const { mkdtemp, realpath, rm, writeFile } = await import("node:fs/promises");
+  const { execFileSync } = await import("node:child_process");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { integrateBranch } = await import("./workers.ts");
+  const { finishSwarm, stallInput, verifyCommit } = await import("./board.ts");
+  const { Swarm } = await import("./swarm-state.ts");
+  const { evaluateStall } = await import("./swarm-utils.ts");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-swarm-finish-")));
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...args], { cwd: root, encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main"); await writeFile(join(root, "f.txt"), "x\n"); git("add", "."); git("commit", "-q", "-m", "init"); git("branch", "swarm/integration");
+  const ctx = context(`memory-${crypto.randomUUID()}`);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  const ref: any = { cwd: root, monitor: setInterval(() => {}, 1_000_000) };
+  const edit = (fn: (doc: any) => void) => runtime.harness.commit(async (tx) => { fn(await tx.doc(Swarm)); }, BACKGROUND_CONTEXT);
+  const worker = { id: "w1", name: "coder", model: "m", thinking: "off", brief: "b", conversationId: 999, submissionId: 0, status: "working", joined: 0 };
+  try {
+    // Nothing tracked yet, and a worker is still working.
+    assert.deepEqual(await finishSwarm(ref, runtime), { finished: false, reasons: ["nothing to prove it: no required task and no integration"] });
+    await edit((doc) => { doc.workers = [worker]; doc.overview = { goal: "g", groups: [{ id: "g1", title: "G" }] }; doc.tasks = [{ id: "t1", title: "T", group: "g1", owner: "coder", status: "review", required: true }]; });
+    const { integration } = await integrateBranch(runtime, root, undefined, []);
+    const refused = await finishSwarm(ref, runtime);
+    assert.equal(refused.finished, false);
+    assert.deepEqual((refused as { reasons: string[] }).reasons, ["still working: coder", "1 required task open: t1 (review, coder)", `${root.split("/").at(-1)} swarm/integration is unverified at @${git("rev-parse", "HEAD").slice(0, 7)}`]);
+    assert.equal((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.finished, undefined, "a refusal records nothing");
+    // The worker finishes and the task is done, but the head has only a fail: still refused.
+    await edit((doc) => { doc.workers[0].status = "waiting"; doc.tasks[0].status = "done"; });
+    await verifyCommit(runtime, { verifier: "judge", home: root, args: { sha: git("rev-parse", "HEAD"), verdict: "fail", summary: "broken" } });
+    assert.match((await finishSwarm(ref, runtime) as { reasons: string[] }).reasons.join(), /is failed/);
+    // A pass whose checks the runtime ran; now it finishes.
+    await verifyCommit(runtime, { verifier: "judge", home: root, args: { sha: git("rev-parse", "HEAD"), verdict: "pass", summary: "checked", checks: ["test -f f.txt"] } });
+    const done = await finishSwarm(ref, runtime);
+    assert.equal(done.finished, true);
+    const state = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!;
+    assert.equal(state.finished!.seq, (done as { seq: number }).seq);
+    assert.match(state.messages.at(-1)!.text, /^\[done\] finish: .* swarm\/integration verified @[0-9a-f]{7}; 1 required tasks done\.$/);
+    assert.equal(ref.monitor, undefined, "the monitor timer is stopped");
+    assert.equal(evaluateStall((await stallInput(ref, runtime)).input), "dormant");
+    void integration;
+  } finally {
+    clearInterval(ref.monitor);
+    await closeDurableRuntime(ctx, "pi-swarm");
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+
+test("finish judges workers, waits, tasks and verdicts in the commit that posts [done], so a change landing meanwhile refuses it; a task-only swarm finishes", async () => {
+  const { finishSwarm, appendMessage } = await import("./board.ts");
+  const { Swarm, Waiters } = await import("./swarm-state.ts");
+  const ctx = context(`memory-${crypto.randomUUID()}`);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  const ref: any = {};
+  const edit = (fn: (doc: any) => void) => runtime.harness.commit(async (tx) => { fn(await tx.doc(Swarm)); }, BACKGROUND_CONTEXT);
+  try {
+    // A task-only swarm with no Waiters doc yet finishes, and does not hang.
+    assert.equal(await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT), undefined);
+    await edit((doc) => { doc.overview = { goal: "g", groups: [{ id: "g1", title: "G" }] }; doc.tasks = [{ id: "t1", title: "T", group: "g1", owner: "coder", status: "done", required: true }]; });
+    // A task reopened after finish read the state, but before its commit, refuses it: the commit judges its own state.
+    const harness = runtime.harness, commit = harness.commit.bind(harness);
+    let raced = false;
+    (harness as any).commit = async (fn: any, context: any) => {
+      if (!raced) { raced = true; await commit(async (tx: any) => { (await tx.doc(Swarm)).tasks[0].status = "review"; }, context); }
+      return commit(fn, context);
+    };
+    const refused = await finishSwarm(ref, runtime);
+    (harness as any).commit = commit;
+    assert.deepEqual(refused, { finished: false, reasons: ["1 required task open: t1 (review, coder)"] });
+    const after = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!;
+    assert.equal(after.finished, undefined, "nothing recorded");
+    assert.equal(after.messages.some((message) => message.text.startsWith("[done]")), false, "nothing posted");
+    // Done again: it finishes, the [done] post and the record in one commit.
+    await edit((doc) => { doc.tasks[0].status = "done"; });
+    const done = await finishSwarm(ref, runtime);
+    assert.equal(done.finished, true);
+    const state = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!;
+    assert.equal(state.finished!.seq, state.messages.at(-1)!.seq);
+    assert.match(state.messages.at(-1)!.text, /^\[done\] finish: no integration; 1 required tasks done\.$/);
+    // A post's own text still meets the cap and the blank check when built in the commit.
+    await assert.rejects(appendMessage(runtime, "coordinator", () => " "), /non-empty/);
+  } finally {
+    await closeDurableRuntime(ctx, "pi-swarm");
+  }
+});
+
+test("verify isolates its checks: a timeout fails even after the shell exits, background writers die, node_modules is a private copy, a change to the checkout fails, a locked checkout is removed", async () => {
+  const { mkdtemp, mkdir, realpath, rm, writeFile, readFile, readdir, stat } = await import("node:fs/promises");
+  const { execFileSync } = await import("node:child_process");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { runCheck, runChecksAt } = await import("./swarm-git.ts");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-swarm-iso-")));
+  const repo = join(root, "app");
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...args], { cwd: repo, encoding: "utf8" }).trim();
+  await mkdir(join(repo, "node_modules", "dep"), { recursive: true });
+  git("init", "-q", "-b", "main");
+  await writeFile(join(repo, ".gitignore"), "node_modules\n"); await writeFile(join(repo, "a.txt"), "a\n"); await writeFile(join(repo, "node_modules", "dep", "index.js"), "original\n");
+  git("add", "."); git("commit", "-q", "-m", "init");
+  const sha = git("rev-parse", "HEAD");
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const checkouts = async () => (await readdir(`${repo}.swarm-worktrees`).catch(() => [] as string[])).filter((name) => name.startsWith("check-"));
+  try {
+    // The shell exits 0 before the timeout fires, but its background child holds on: the timeout still fails it.
+    const marker = join(root, "late.txt");
+    const timed = await runCheck(repo, `(sleep 1; echo late > ${marker}) & exit 0`, undefined, 300);
+    assert.equal(timed.exitCode, 0, "the shell itself exited 0 before the timeout");
+    await sleep(1500);
+    await assert.rejects(stat(marker), /ENOENT/, "the background writer died with its group");
+    const slow = await runCheck(repo, "sleep 5", undefined, 200);
+    assert.equal(slow.exitCode, null);
+    assert.match(slow.outputTail, /killed after 200 ms/);
+    // An abort fails the run too.
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 100);
+    assert.equal((await runCheck(repo, "sleep 5", controller.signal)).exitCode, null);
+    // A check that writes into node_modules changes its own copy, never the repository's.
+    const wrote = await runChecksAt(repo, sha, ["echo changed > node_modules/dep/index.js && test ! -L node_modules"]);
+    assert.equal(wrote[0]!.exitCode, 0);
+    assert.equal(await readFile(join(repo, "node_modules", "dep", "index.js"), "utf8"), "original\n");
+    // A check that edits a tracked file, or adds one, fails the verify, naming the files; later checks never run.
+    await assert.rejects(runChecksAt(repo, sha, ["echo x >> a.txt", "touch never"]), /check modified the checkout: echo x >> a\.txt: a\.txt/);
+    await assert.rejects(runChecksAt(repo, sha, ["touch new.txt"]), /check modified the checkout: touch new\.txt: new\.txt/);
+    // A check that locks its checkout does not leak it.
+    assert.equal((await runChecksAt(repo, sha, ["git worktree lock --reason test ."]))[0]!.exitCode, 0);
+    assert.deepEqual(await checkouts(), [], "every checkout is removed, the locked one too");
+    assert.equal(git("worktree", "list", "--porcelain").split("\n").filter((line) => line.includes("/check-")).length, 0);
+  } finally {
+    await rm(`${repo}.swarm-worktrees`, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("verify keeps HEAD at the commit, gives the checkout private copies of links leading out of it, and posts every check it ran", async () => {
+  const { mkdtemp, mkdir, realpath, rm, writeFile, readFile, symlink, readdir } = await import("node:fs/promises");
+  const { execFileSync } = await import("node:child_process");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { runChecksAt } = await import("./swarm-git.ts");
+  const { verifyCommit } = await import("./board.ts");
+  const { Swarm, MAX_POST_LENGTH } = await import("./swarm-state.ts");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-swarm-links-")));
+  const repo = join(root, "app"), local = join(root, "local-dep");
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...args], { cwd: repo, encoding: "utf8" }).trim();
+  await mkdir(join(repo, "node_modules", "pkg"), { recursive: true }); await mkdir(join(repo, "node_modules", ".bin"), { recursive: true }); await mkdir(local, { recursive: true });
+  git("init", "-q", "-b", "main");
+  await writeFile(join(repo, ".gitignore"), "node_modules\n"); await writeFile(join(repo, "a.txt"), "a\n");
+  await writeFile(join(repo, "node_modules", "pkg", "index.js"), "pkg\n"); await writeFile(join(local, "index.js"), "local\n");
+  // A relative link inside the tree, an absolute one leading out of it, and a relative one escaping with ../../.
+  await symlink("../pkg/index.js", join(repo, "node_modules", ".bin", "pkg"));
+  await symlink(local, join(repo, "node_modules", "abs-dep"));
+  await symlink("../../local-dep", join(repo, "node_modules", "rel-dep"));
+  git("add", "."); git("commit", "-q", "-m", "one");
+  const first = git("rev-parse", "HEAD");
+  await writeFile(join(repo, "a.txt"), "b\n"); git("commit", "-q", "-am", "two");
+  const ctx = context(`memory-${crypto.randomUUID()}`);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  try {
+    // Writes through both escaping links reach only the copies; the link inside the tree stays a link.
+    const wrote = await runChecksAt(repo, first, ["test -L node_modules/.bin/pkg && test ! -L node_modules/abs-dep && test ! -L node_modules/rel-dep && echo x > node_modules/abs-dep/index.js && echo y > node_modules/rel-dep/index.js"]);
+    assert.equal(wrote[0]!.exitCode, 0, wrote[0]!.outputTail);
+    assert.equal(await readFile(join(local, "index.js"), "utf8"), "local\n");
+    // A check that moves HEAD, even to another commit with a clean status, fails the verify.
+    await assert.rejects(runChecksAt(repo, first, ["git checkout -q --detach main", "true"]), /check moved HEAD: git checkout -q --detach main/);
+    // A link that cannot be read fails closed, and so does one leading back into what is being copied.
+    await symlink(join(root, "missing"), join(repo, "node_modules", "gone"));
+    await assert.rejects(runChecksAt(repo, first, ["true"]), /node_modules link .*gone cannot be read/);
+    await rm(join(repo, "node_modules", "gone"));
+    // A relative link the copy keeps inside the checkout is no cycle; an absolute one back to the dependency itself is.
+    await symlink("..", join(local, "up"));
+    assert.equal((await runChecksAt(repo, first, ["test -L node_modules/abs-dep/up"]))[0]!.exitCode, 0);
+    await rm(join(local, "up"));
+    await symlink(local, join(local, "self"));
+    await assert.rejects(runChecksAt(repo, first, ["true"]), /leads back into .*, a cycle/);
+    await rm(join(local, "self"));
+    // An absolute link inside the dependency to one of its own files is no cycle: it is copied too, privately.
+    await symlink(join(local, "index.js"), join(local, "absolute-file"));
+    assert.equal((await runChecksAt(repo, first, ["test ! -L node_modules/abs-dep/absolute-file && echo z > node_modules/abs-dep/absolute-file"]))[0]!.exitCode, 0);
+    assert.equal(await readFile(join(local, "index.js"), "utf8"), "local\n");
+    await rm(join(local, "absolute-file"));
+    // A dependency linking back to the repository's node_modules is a cycle as well.
+    await symlink(join(repo, "node_modules"), join(local, "back"));
+    await assert.rejects(runChecksAt(repo, first, ["true"]), /leads back into .*node_modules, a cycle/);
+    await rm(join(local, "back"));
+    assert.deepEqual((await readdir(`${repo}.swarm-worktrees`)).filter((name) => name.startsWith("check-")), [], "no checkout is left behind");
+    // The verify post lists every check after the summary; the record keeps the summary alone.
+    const verified = await verifyCommit(runtime, { verifier: "coordinator", home: repo, args: { sha: first, verdict: "pass", summary: "both pass", checks: ["true", "test -f a.txt"] } });
+    assert.match(verified.message.text, /^both pass\nChecks the runtime ran:\n- `true`: exit 0, \d+ ms\n- `test -f a.txt`: exit 0, \d+ ms$/);
+    assert.equal((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.verifications!.at(-1)!.summary, "both pass");
+    // A summary that would leave no room for the checks is refused before anything runs.
+    await assert.rejects(verifyCommit(runtime, { verifier: "coordinator", home: repo, args: { sha: first, verdict: "fail", summary: "x".repeat(7990), checks: ["true"] } }), /summary and its checks exceed/);
+    // A text-only fail has no list, so a summary of the full post length is kept whole.
+    const textOnly = await verifyCommit(runtime, { verifier: "coordinator", home: repo, args: { sha: first, verdict: "fail", summary: "y".repeat(MAX_POST_LENGTH) } });
+    assert.equal(textOnly.message.text.length, MAX_POST_LENGTH);
+  } finally {
+    await closeDurableRuntime(ctx, "pi-swarm");
+    await rm(`${repo}.swarm-worktrees`, { recursive: true, force: true });
     await rm(root, { recursive: true, force: true });
   }
 });

@@ -8,12 +8,12 @@ import { guards, type ParkedCall } from "@minhtri2710/pi-durable-shared/guards-h
 import { stopStatus } from "@minhtri2710/pi-durable-shared/status";
 import { entryText } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
-import { boardBatch, boardView, displayStatus, evaluateStall, stallRules, unreadByCoordinator, verificationStatus, waitEdges, waitersOn, isStoppable, selectMessages, statusBar, widgetLines, sumUsage, usageText, type WidgetKind, type WorkerUsage } from "./swarm-utils.ts";
+import { overviewOf, boardBatch, boardView, displayStatus, evaluateStall, stallRules, unreadByCoordinator, waitEdges, waitersOn, isStoppable, selectMessages, statusBar, widgetLines, sumUsage, usageText, type WidgetKind, type WorkerUsage } from "./swarm-utils.ts";
 import { liveActivity, openSwarmPane, type PaneSource, type PaneView } from "./pane.ts";
 import { openTriagePane, type TriageMember, type TriageSource, type TriageView } from "./triage-pane.ts";
 import { type RuntimeRef, Swarm, type SwarmState, type Waiter, Waiters, type WorkerRecord, snapshot } from "./swarm-state.ts";
 import { applyWaiters, boardPost, ensureMonitor, markSeen, noteRead, noteStall, parkedReasonsMap, refFor, settleWorker, stallInput, submitToWorker, withParkedReason } from "./board.ts";
-import { refreshIntegration } from "./swarm-git.ts";
+import { verificationSummaries } from "./swarm-git.ts";
 import { stopWorker } from "./workers.ts";
 
 /** What the user sees of the swarm: worker usage, status bar and widget, the board pane and triage pane. */
@@ -66,6 +66,20 @@ function refreshUsage(ref: RuntimeRef) {
     if (again) refreshUsage(ref);
   });
 }
+/**
+ * Reads each integration's live head again, one read at a time, for the widget, which renders from `ref.verification`
+ * and never runs git itself: called on each board commit and with the widget's usage tick, not per frame.
+ */
+function refreshVerification(ref: RuntimeRef) {
+  const state = ref.state;
+  if (!state || ref.verificationLoad) { if (ref.verificationLoad) ref.verificationLoad = "again"; return; }
+  ref.verificationLoad = "loading";
+  void verificationSummaries(state).then((summaries) => { ref.verification = summaries; ref.widget?.sync(); }, () => {}).finally(() => {
+    const again = ref.verificationLoad === "again";
+    ref.verificationLoad = undefined;
+    if (again) refreshVerification(ref);
+  });
+}
 /** A worker's parked calls, oldest first: a worker running parallel tool calls can park several at once. */
 export const parkedOf = (worker: Pick<WorkerRecord, "conversationId" | "status">): ParkedCall[] => worker.status === "working" ? [...guards()?.pending("swarm") ?? []].filter((item) => item.conversationId === worker.conversationId).sort((a, b) => a.taskId - b.taskId) : [];
 /** A worker's status, with the command it waits on when pi-guards parked one, parked wait reason when parked on the board, and why its last run failed; a quota failure reads as paused. */
@@ -95,7 +109,7 @@ export function syncWidget(ref: RuntimeRef, ui: Ui) {
     // The turn time ticks only while a worker works, and its usage loads again every few seconds, as answers do not change the board.
     const tick = () => {
       const working = ref.state?.workers.some((worker) => worker.status === "working" && !ref.parkedWaiters?.has(worker.conversationId)) === true;
-      if (working && !timer) { timer = setInterval(() => { if (++seconds % USAGE_REFRESH_SECONDS === 0) refreshUsage(ref); tui.requestRender(); }, 1000); timer.unref?.(); }
+      if (working && !timer) { timer = setInterval(() => { if (++seconds % USAGE_REFRESH_SECONDS === 0) { refreshUsage(ref); refreshVerification(ref); } tui.requestRender(); }, 1000); timer.unref?.(); }
       else if (!working && timer) { clearInterval(timer); timer = undefined; }
     };
     const handle = { sync() { tick(); tui.requestRender(); } };
@@ -107,8 +121,7 @@ export function syncWidget(ref: RuntimeRef, ui: Ui) {
         if (!state) return [];
         const parked = new Set(state.workers.filter((worker) => parkedOf(worker).length).map((worker) => worker.id));
         const workers = withParkedReason(state.workers, ref.parkedWaiters);
-        const verification = state.integration || state.verifications?.length ? verificationStatus(state.integration, state.verifications) : undefined;
-        return widgetLines({ ...state, workers, usage: ref.usage, stall: ref.openStall?.subject, ...(verification ? { verification } : {}) }, parked, Date.now(), (kind, text) => paints[kind](replaceControlCharacters(text))).map((line) => truncateToWidth(line, width, "…"));
+        return widgetLines({ ...state, workers, usage: ref.usage, stall: ref.openStall?.subject, verification: ref.verification ?? [] }, parked, Date.now(), (kind, text) => paints[kind](replaceControlCharacters(text))).map((line) => truncateToWidth(line, width, "…"));
       },
       invalidate() {},
       dispose() { if (timer) clearInterval(timer); timer = undefined; if (ref.widget === handle) ref.widget = undefined; },
@@ -123,6 +136,7 @@ export function stopSwarmStatus(ref: RuntimeRef, ui: Ui | undefined) {
   ref.parkedWaiters = undefined;
   ref.usage = undefined;
   ref.stoppedUsage = undefined;
+  ref.verification = undefined;
   ref.openStall = undefined;
 }
 /** The status bar text, redrawn on every swarm or parked-call change; the checklist below the editor is the swarm's own widget. */
@@ -152,7 +166,7 @@ export function statusView(ref: RuntimeRef, ui: Ui) {
   render(state: Readonly<SwarmState>) {
     ref.state = state;
     syncWidget(ref, ui);
-    if (widgetVisible(ref)) refreshUsage(ref);
+    if (widgetVisible(ref)) { refreshUsage(ref); refreshVerification(ref); }
     const approvals = state.workers.reduce((count, worker) => count + parkedOf(worker).length, 0);
     return {
       status: statusBar(withParkedReason(state.workers, ref.parkedWaiters), approvals, ref.openStall?.subject),
@@ -178,17 +192,18 @@ export function paneSource(runtime: DurableRuntime, ctx: ExtensionContext): Pane
   const host = guards(), ref = refFor(ctx);
   return {
     async load(): Promise<PaneView> {
-      const state = await refreshIntegration(runtime, ctx.cwd);
+      const state = await snapshot(runtime);
+      // Read from git once per load: a load runs on each board commit and, while a worker works, every five seconds.
+      const verification = await verificationSummaries(state);
       const parkedDoc = await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT);
       const parkedMap = parkedReasonsMap(parkedDoc?.waiters);
       const usage = await usageOf(runtime, ctx.modelRegistry, state.workers, ref.stoppedUsage ??= new Map());
-      const verification = state.integration || state.verifications?.length ? verificationStatus(state.integration, state.verifications) : undefined;
       // What each working worker does now: its conversation's live tool round or generation, read only for those that work.
       const activity = new Map(await Promise.all(state.workers.filter((worker) => worker.status === "working" && !parkedMap.has(worker.conversationId)).map(async (worker) => [worker.id, liveActivity(await runtime.harness.snapshot(LiveDoc, worker.conversationId as ConversationId, BACKGROUND_CONTEXT).catch(() => undefined))] as const)));
       return {
         title: state.title,
-        overview: state.overview,
-        ...(verification ? { verification } : {}),
+        overview: overviewOf(state.overview, state.tasks),
+        verification,
         coordinatorModel: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
         coordinatorStatus: ref.busy ? "working" : "waiting",
         coordinatorLastReadSeq: state.coordinatorLastReadSeq,
