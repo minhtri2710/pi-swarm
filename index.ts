@@ -21,7 +21,7 @@ import { durableTraces } from "@minhtri2710/pi-durable-shared/session-store";
 import { BRIEF_DISCIPLINE, PEER_PREFIX, POST_KINDS, boardRow, expandBatch, modelFamily, providerOfSpec, verificationBadge, verificationStatus, normalizeOverview, overview, planCard, planLine, type PlanMember, selectMessages, type BoardMessage } from "./swarm-utils.ts";
 import { MAX_BRIEF, MAX_WORKERS, type RuntimeRef, SHA_RE, Swarm, Waiters, type WorkerRecord, mentionsOnly, postKindSchema, postSourceSchema, shaSchema, snapshot, stringEnum, verdictSchema, waitMs } from "./swarm-state.ts";
 import { openBoardPane, openTriage, parkedOf, statusView, stopSwarmStatus, syncWidget, transcriptEntries, transcriptLine, usageLines, usageOf, workerStatus } from "./swarm-view.ts";
-import { admitBrief, appendMessage, deliver, ensureMonitor, flushToCoordinator, formatRows, markSeen, nextBoardRows, noteRead, parkedReasonsMap, recipientsOf, reclaimWaiter, refFor, refs, settleWorker, submitToWorker, withParkedReason } from "./board.ts";
+import { admitBrief, appendMessage, capBoardOutput, capTranscriptOutput, deliver, ensureMonitor, flushToCoordinator, formatRows, markSeen, nextBoardRows, noteRead, parkedReasonsMap, recipientsOf, reclaimWaiter, refFor, refs, settleWorker, submitToWorker, withParkedReason } from "./board.ts";
 import { refreshIntegration } from "./swarm-git.ts";
 import { type AddParams, type BatchItem, checkBatch, integrateBranch, removeWorktree, startBatch, stopWorker, workerModel } from "./workers.ts";
 
@@ -129,12 +129,16 @@ export default function (pi: ExtensionAPI) {
             const entry = (await conversation.entries({ minEntryId: params.entryId as EntryId, maxEntryId: params.entryId as EntryId }, 1, undefined, BACKGROUND_CONTEXT)).items[0];
             if (!entry) throw new Error(`Worker ${worker.name} has no entry ${params.entryId}`);
             const shown = { id: entry.id as number, kind: entry.kind, text: entryText(entry, { full: true }) };
-            return { content: [{ type: "text", text: plain(transcriptLine(shown)) }], details: { worker: worker.id, entries: [shown] } };
+            return { content: [{ type: "text", text: capTranscriptOutput(plain(transcriptLine(shown)), "Entry exceeded output limit; inspect a smaller page with limit/beforeEntryId.") }], details: { worker: worker.id, entries: [shown] } };
           }
           // The newest page, shown oldest first; `beforeEntryId` reads the page before it.
           const page = await conversation.entries({ order: "descending", ...(params.beforeEntryId ? { maxEntryId: (params.beforeEntryId - 1) as EntryId } : {}) }, params.limit ?? 40, undefined, BACKGROUND_CONTEXT);
           const entries = transcriptEntries(page.items);
-          return { content: [{ type: "text", text: `${entries.map((entry) => plain(transcriptLine(entry))).join("\n") || "No transcript entries."}${page.next && page.items.length ? `\n(older entries: beforeEntryId=${page.items.at(-1)!.id})` : ""}` }], details: { worker: worker.id, entries } };
+          const raw = `${entries.map((entry) => plain(transcriptLine(entry))).join("\n") || "No transcript entries."}${page.next && page.items.length ? `\n(older entries: beforeEntryId=${page.items.at(-1)!.id})` : ""}`;
+          const pagingHint = page.next && page.items.length
+            ? `Page with a smaller limit or beforeEntryId=${page.items.at(-1)!.id}, or inspect one entry with entryId.`
+            : "Page with a smaller limit or beforeEntryId, or inspect one entry with entryId.";
+          return { content: [{ type: "text", text: capTranscriptOutput(raw, pagingHint) }], details: { worker: worker.id, entries } };
         }
       }
     },
@@ -312,7 +316,7 @@ export default function (pi: ExtensionAPI) {
           const ref = live(ctx);
           markSeen(ref, rows);
           await noteRead(runtime, rows);
-          return { content: [{ type: "text", text: rows.map((item) => plain(boardRow(item))).join("\n") || "No new board messages." }], details: { rows } };
+          return { content: [{ type: "text", text: rows.length ? capBoardOutput(plain(formatRows(rows)), rows) : "No new board messages." }], details: { rows } };
         }
         case "wait": {
           // Without `since`, a wait starts at the oldest worker post the coordinator has not seen (so one the wake filter passed over is returned), not at now: a post landing between
@@ -320,7 +324,7 @@ export default function (pi: ExtensionAPI) {
           const ref = live(ctx);
           const rows = await nextBoardRows(ref, runtime, params.since ?? state.coordinatorLastReadSeq, params.since === undefined, params.mentionsOnly === true, waitMs(params.timeoutMs), signal);
           await noteRead(runtime, rows);
-          return { content: [{ type: "text", text: plain(formatRows(rows)) || "Wait timed out or was cancelled." }], details: { rows } };
+          return { content: [{ type: "text", text: rows.length ? capBoardOutput(plain(formatRows(rows)), rows) : "Wait timed out or was cancelled." }], details: { rows } };
         }
         case "wake": {
           if (!params.wake) throw new Error("wake requires wake: mentions or all");

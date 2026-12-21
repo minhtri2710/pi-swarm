@@ -2409,3 +2409,60 @@ test("swarm-git honors AbortSignal and timeout bounds", async () => {
   controller.abort();
   await assert.rejects(runGitWith(process.cwd(), ["status"], { signal: controller.signal }), (error: any) => error?.name === "AbortError" || error?.code === "ABORT_ERR");
 });
+
+test("board and transcript tool outputs are truncated to 50KB/2000 lines with paging notices", async () => {
+  const { default: swarm } = await import("./index.ts");
+  const { Swarm } = await import("./swarm-state.ts");
+  const { capBoardOutput, capTranscriptOutput } = await import("./board.ts");
+  const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel();
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} } };
+  await tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  try {
+    // Seed enough large board posts to exceed 50KB and verify tail truncation on both coordinator and worker reads.
+    const big = "x".repeat(7_500);
+    await runtime.harness.commit(async (tx) => {
+      const doc = await tx.doc(Swarm);
+      for (let i = 1; i <= 10; i++) {
+        doc.sequence = i;
+        doc.messages.push({ seq: i, id: `m${i}`, workerId: "Scout", text: `post-${i} ${big}`, mentions: [], timestamp: new Date().toISOString() });
+      }
+    }, BACKGROUND_CONTEXT);
+    const coordRead = (await tools.swarm.execute("id", { action: "read", since: 0 }, undefined, undefined, ctx)).content[0].text;
+    assert.match(coordRead, /^\[Board output truncated: showing last /);
+    assert.match(coordRead, /Posts #1-#10; use since/);
+    assert.match(coordRead, /post-10 /);
+    assert.ok(Buffer.byteLength(coordRead, "utf8") < 52 * 1024);
+
+    // Worker read also truncates from tail.
+    runtime.models.setProvider(faux.provider);
+    const board = runtime.registry.snapshot().extension("swarm")!;
+    const worker = await runtime.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [board] } }, BACKGROUND_CONTEXT);
+    await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting", joined: 0 }); }, BACKGROUND_CONTEXT);
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("swarm", { action: "read", since: 0 }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("done"),
+    ]);
+    await (await worker.submit({ type: "input", content: "read board" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+    const msgs = (await worker.context(BACKGROUND_CONTEXT)).messages;
+    const toolRes = msgs.find((m: any) => m.role === "toolResult" && m.toolName === "swarm");
+    const workerText = typeof toolRes?.content === "string" ? toolRes.content : toolRes?.content?.map((c: any) => c.text ?? "").join("\n") ?? "";
+    assert.match(workerText, /^\[Board output truncated: showing last /);
+    assert.match(workerText, /post-10 /);
+    assert.ok(Buffer.byteLength(workerText, "utf8") < 52 * 1024);
+
+    // Direct helper checks for head truncation on transcripts and tail truncation on board.
+    const hugeTranscript = Array.from({ length: 2100 }, (_, i) => `line ${i + 1}`).join("\n");
+    const cappedTr = capTranscriptOutput(hugeTranscript, "Page with limit or beforeEntryId.");
+    assert.match(cappedTr, /^line 1\n/);
+    assert.match(cappedTr, /\[Transcript output truncated: showing 2000 of 2100 lines .* Page with limit or beforeEntryId\.\]$/);
+    const hugeBoard = Array.from({ length: 2100 }, (_, i) => `row ${i + 1}`).join("\n");
+    const cappedBoard = capBoardOutput(hugeBoard, [{ seq: 1, id: "1", workerId: "w", text: "a", mentions: [], timestamp: "" }, { seq: 2100, id: "2100", workerId: "w", text: "b", mentions: [], timestamp: "" }]);
+    assert.match(cappedBoard, /^\[Board output truncated: showing last 2000 of 2100 lines .* Posts #1-#2100;/);
+    assert.match(cappedBoard, /row 2100$/);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
