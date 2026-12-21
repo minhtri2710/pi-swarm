@@ -3093,6 +3093,15 @@ test("verify keeps HEAD at the commit, gives the checkout private copies of link
     await symlink(local, join(local, "self"));
     await assert.rejects(runChecksAt(repo, first, ["true"]), /leads back into .*, a cycle/);
     await rm(join(local, "self"));
+    // An absolute link inside the dependency to one of its own files is no cycle: it is copied too, privately.
+    await symlink(join(local, "index.js"), join(local, "absolute-file"));
+    assert.equal((await runChecksAt(repo, first, ["test ! -L node_modules/abs-dep/absolute-file && echo z > node_modules/abs-dep/absolute-file"]))[0]!.exitCode, 0);
+    assert.equal(await readFile(join(local, "index.js"), "utf8"), "local\n");
+    await rm(join(local, "absolute-file"));
+    // A dependency linking back to the repository's node_modules is a cycle as well.
+    await symlink(join(repo, "node_modules"), join(local, "back"));
+    await assert.rejects(runChecksAt(repo, first, ["true"]), /leads back into .*node_modules, a cycle/);
+    await rm(join(local, "back"));
     assert.deepEqual((await readdir(`${repo}.swarm-worktrees`)).filter((name) => name.startsWith("check-")), [], "no checkout is left behind");
     // The verify post lists every check after the summary; the record keeps the summary alone.
     const verified = await verifyCommit(runtime, { verifier: "coordinator", home: repo, args: { sha: first, verdict: "pass", summary: "both pass", checks: ["true", "test -f a.txt"] } });

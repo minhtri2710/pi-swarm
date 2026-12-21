@@ -169,9 +169,10 @@ export function runCheck(cwd: string, command: string, signal?: AbortSignal, tim
  * Makes the copied \`node_modules\` at \`copy\` private. A link that resolves inside \`root\` (the checkout the copy is in)
  * stays; one that leads out of it (an absolute link, or a relative one that escapes, as \`file:\` and workspace
  * dependencies are) is replaced by a copy of what it led to in \`source\`, the tree \`copy\` was copied from, which is
- * made private the same way. A link that cannot be read, or that leads back into a tree being copied, fails closed.
+ * made private the same way. A link that cannot be read, or that leads to a directory already on the stack of trees
+ * being copied (`source` first), fails closed.
  */
-async function privatizeLinks(copy: string, source: string, root: string, chain: ReadonlySet<string> = new Set()): Promise<void> {
+async function privatizeLinks(copy: string, source: string, root: string, chain: ReadonlySet<string> = new Set([source])): Promise<void> {
   for (const entry of await readdir(copy, { withFileTypes: true })) {
     const at = join(copy, entry.name), from = join(source, entry.name);
     if (entry.isDirectory()) { await privatizeLinks(at, from, root, chain); continue; }
@@ -179,7 +180,8 @@ async function privatizeLinks(copy: string, source: string, root: string, chain:
     const here = await realpath(at).catch(() => undefined);
     if (here !== undefined && within(root, here)) continue;
     const target = await realpath(from).catch((error: Error) => { throw new Error(`node_modules link ${at} cannot be read: ${error.message}`); });
-    if (chain.has(target) || [...chain].some((dir) => within(dir, target))) throw new Error(`node_modules link ${at} leads back into ${target}, a cycle`);
+    // Only a directory already being copied is a cycle; a file, or a directory beside the stack, is copied.
+    if (chain.has(target) && (await lstat(target)).isDirectory()) throw new Error(`node_modules link ${at} leads back into ${target}, a cycle`);
     await rm(at);
     await cp(target, at, { recursive: true, mode: constants.COPYFILE_FICLONE, verbatimSymlinks: true });
     if ((await lstat(at)).isDirectory()) await privatizeLinks(at, target, root, new Set([...chain, target]));
