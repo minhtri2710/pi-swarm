@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { mkdir, realpath } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
@@ -38,6 +38,8 @@ export async function findWorktreeForBranch(repoTop: string, branch: string, sig
   }
   return undefined;
 }
+/** Whether `path` is `root` or below it. */
+const isInside = (root: string, path: string) => { const rel = relative(root, path); return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)); };
 /**
  * Resolves the git repository directory for worktrees, `integrate`, and `verifySha`. When `repo` is provided, it must
  * resolve inside `cwd` and be a git repository; when omitted, `cwd` itself must be inside a git repository. Throws a
@@ -52,10 +54,7 @@ export async function resolveRepoDir(cwd: string, repo: string | undefined, purp
     let candidateReal: string;
     try { candidateReal = await realpath(candidate); }
     catch { throw new Error(`${purpose} repo ${JSON.stringify(trimmed)} does not exist under ${baseReal}`); }
-    const rel = relative(baseReal, candidateReal);
-    if (rel.startsWith("..") || isAbsolute(rel)) {
-      throw new Error(`${purpose} repo ${JSON.stringify(trimmed)} must be inside ${baseReal}`);
-    }
+    if (!isInside(baseReal, candidateReal)) throw new Error(`${purpose} repo ${JSON.stringify(trimmed)} must be inside ${baseReal}`);
     targetDir = candidateReal;
   }
   let repoTop: string;
@@ -65,6 +64,8 @@ export async function resolveRepoDir(cwd: string, repo: string | undefined, purp
     if (trimmed) throw new Error(`${purpose} needs a git repository: ${targetDir} (repo ${JSON.stringify(trimmed)}) is not inside a git repository`);
     throw new Error(`${purpose} needs a git repository: ${baseReal} is not a git repository (pass repo: "<subdir>" to pick a git repository under it)`);
   }
+  // An explicit repo must have its whole repository inside cwd: a directory of a parent repository would let git act outside it.
+  if (trimmed && !isInside(baseReal, await realpath(repoTop))) throw new Error(`${purpose} repo ${JSON.stringify(trimmed)} belongs to the git repository ${repoTop}, which is not inside ${baseReal}`);
   return { targetDir, repoTop };
 }
 /** Refreshes `doc.integration.headSha` from real git when `doc.integration` is present so direct commits flip verification status to `stale`. */

@@ -24,14 +24,19 @@ export async function integrateBranch(runtime: DurableRuntime, cwd: string, bran
   checkBranchName(branch);
   const gitAt = (dir: string, ...args: string[]) => runGitWith(dir, args, { signal });
   const { repoTop } = await resolveRepoDir(cwd, repo, "integrate", signal);
+  // Only an explicit repo is stored: replaying it later must pass the same check, and an implicit root is just what cwd resolves to.
+  const storedRepo = repo?.trim() ? { repo: repoTop } : {};
   await gitAt(repoTop, "rev-parse", "--verify", "-q", "HEAD").catch(() => { throw new Error("integrate needs a git repository with at least one commit"); });
-  const prev = (await snapshot(runtime)).integration;
+  const prevState = (await snapshot(runtime)).integration;
+  // The base belongs to one branch of one repository; another repository starts its own.
+  const prevTop = prevState ? prevState.repo ?? await resolveRepoDir(cwd, undefined, "integrate", signal).then((found) => found.repoTop, () => undefined) : undefined;
+  const prev = prevState?.branch === branch && prevTop === repoTop ? prevState : undefined;
   const list = (branches ?? []).map((item) => item.trim()).filter(Boolean);
   const exists = await branchExists(repoTop, branch, signal);
   if (!list.length) {
     const headSha = exists ? await gitAt(repoTop, "rev-parse", "--verify", `refs/heads/${branch}^{commit}`) : await gitAt(repoTop, "rev-parse", "HEAD");
-    const baseSha = prev?.branch === branch && prev.baseSha ? prev.baseSha : headSha;
-    const integration: IntegrationState = { branch, baseSha, headSha, updatedAt: new Date().toISOString(), repo: repoTop };
+    const baseSha = prev?.baseSha ?? headSha;
+    const integration: IntegrationState = { branch, baseSha, headSha, updatedAt: new Date().toISOString(), ...storedRepo };
     await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).integration = integration; }, BACKGROUND_CONTEXT);
     const posted = await appendMessage(runtime, "coordinator", `Integration branch ${branch} at ${headSha}`, undefined, { kind: "contract", sha: headSha });
     return { integration, message: posted.message };
@@ -58,7 +63,7 @@ export async function integrateBranch(runtime: DurableRuntime, cwd: string, bran
   const dirty = (await gitAt(wtPath, "status", "--porcelain")).split("\n").filter(Boolean).length;
   if (dirty) throw new Error(`Integration worktree ${wtPath} has ${dirty} uncommitted file${dirty === 1 ? "" : "s"}`);
   const startSha = await gitAt(wtPath, "rev-parse", "HEAD");
-  const baseSha = prev?.branch === branch && prev.baseSha ? prev.baseSha : startSha;
+  const baseSha = prev?.baseSha ?? startSha;
   for (const src of list) {
     try {
       await gitAt(wtPath, "merge", "--no-edit", src);
@@ -76,7 +81,7 @@ export async function integrateBranch(runtime: DurableRuntime, cwd: string, bran
     }
   }
   const headSha = await gitAt(wtPath, "rev-parse", "HEAD");
-  const integration: IntegrationState = { branch, baseSha, headSha, updatedAt: new Date().toISOString(), repo: repoTop };
+  const integration: IntegrationState = { branch, baseSha, headSha, updatedAt: new Date().toISOString(), ...storedRepo };
   await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).integration = integration; }, BACKGROUND_CONTEXT);
   const posted = await appendMessage(runtime, "coordinator", `Integration branch ${branch} at ${headSha} (merged: ${list.join(", ")})`, undefined, { kind: "contract", sha: headSha });
   return { integration, worktree: wtPath, message: posted.message };
@@ -120,7 +125,7 @@ async function addWorker(runtime: DurableRuntime, ctx: ExtensionContext, compact
   if (tree) {
     record.cwd = tree.cwd;
     if (tree.branch) record.branch = tree.branch;
-    const repoRoot = resolvedRepo?.repoTop ?? detached?.repoTop;
+    const repoRoot = params.repo?.trim() ? resolvedRepo?.repoTop ?? detached?.repoTop : undefined;
     if (repoRoot) record.repo = repoRoot;
   }
   if (detached) record.verifiedSha = detached.sha;
