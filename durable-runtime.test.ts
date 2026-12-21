@@ -2655,3 +2655,53 @@ test("the tool schemas let a post over 8000 characters reach appendMessage, whos
     await assert.rejects(tools.swarm.execute("id", { action: "verify", summary: long, sha: "abcdef1", verdict: "pass" }, undefined, undefined, ctx), /split/);
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });
+
+test("stall dormancy needs a head git confirms now: a missing or deleted integration ref still pings, and a blank explicit repo is refused", async () => {
+  const { mkdtemp, mkdir, realpath, rm, writeFile } = await import("node:fs/promises");
+  const { execFileSync } = await import("node:child_process");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { resolveRepoDir } = await import("./swarm-git.ts");
+  const { integrateBranch } = await import("./workers.ts");
+  const { stallInput } = await import("./board.ts");
+  const { Swarm } = await import("./swarm-state.ts");
+  const { evaluateStall } = await import("./swarm-utils.ts");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-swarm-head-")));
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...args], { cwd, encoding: "utf8" }).trim();
+  await mkdir(root, { recursive: true });
+  git(root, "init", "-b", "main");
+  await writeFile(join(root, "f.txt"), "f");
+  git(root, "add", ".");
+  git(root, "commit", "-m", "init");
+  const ctx = context(`memory-${crypto.randomUUID()}`);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  const ping = [{ seq: 1, id: "1", workerId: "coordinator", text: "@a check", mentions: ["a"], timestamp: "t" }];
+  const verdict = async () => {
+    const { input } = await stallInput({ cwd: root } as any, runtime);
+    return evaluateStall({ ...input, workers: [{ name: "a", status: "waiting", joined: 0 }], messages: ping, sequence: 1, coordinatorLastReadSeq: 1 });
+  };
+  const verify = (sha: string) => runtime.harness.commit(async (tx) => { const doc = await tx.doc(Swarm); doc.verifications = [...doc.verifications ?? [], { id: "v" + sha.slice(0, 4), sha, verifier: "v", verdict: "pass", summary: "ok", at: "t" }]; }, BACKGROUND_CONTEXT);
+  try {
+    // A branchless integrate records HEAD, but no integration ref exists: the verified pass is unconfirmed and the ping stays.
+    const branchless = await integrateBranch(runtime, root, undefined, []);
+    await verify(branchless.integration.headSha);
+    const open = await verdict();
+    assert.equal(typeof open, "object");
+    assert.match((open as { sig: string }).sig, /^mention:a:1/);
+    assert.equal((await stallInput({ cwd: root } as any, runtime)).state.integration?.headSha, branchless.integration.headSha);
+    // With the ref present and matching the verified head, the work is done.
+    git(root, "branch", "swarm/integration");
+    assert.equal(await verdict(), "dormant");
+    // Deleting the branch makes the head unreadable again: the ping returns and the stored integration stays.
+    git(root, "branch", "-D", "swarm/integration");
+    assert.match(((await verdict()) as { sig: string }).sig, /^mention:a:1/);
+    assert.ok((await stallInput({ cwd: root } as any, runtime)).state.integration);
+    // An explicitly blank repo is an error, not the implicit path.
+    for (const blank of ["", " ", "\t"]) await assert.rejects(resolveRepoDir(root, blank, "integrate"), /must not be blank/);
+    await assert.rejects(integrateBranch(runtime, root, undefined, [], undefined, " "), /must not be blank/);
+    assert.equal((await resolveRepoDir(root, undefined, "integrate")).repoTop, root);
+  } finally {
+    await closeDurableRuntime(ctx.sessionManager.getSessionId(), "pi-swarm").catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
