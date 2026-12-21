@@ -2466,3 +2466,23 @@ test("board and transcript tool outputs are truncated to 50KB/2000 lines with pa
     assert.match(cappedBoard, /row 2100$/);
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });
+
+test("leading-only routing wakes only addressees and ignores mid-sentence @names", async () => {
+  const { default: swarm } = await import("./index.ts");
+  const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => [model], getAvailable: async () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  faux.setResponses(Array.from({ length: 6 }, () => fauxAssistantMessage("done")));
+  await tools.swarm.execute("id", { action: "add", name: "verifier", brief: "verify", model: spec }, undefined, undefined, ctx);
+  await tools.swarm.execute("id", { action: "add", name: "copy-i18n", brief: "i18n", model: spec }, undefined, undefined, ctx);
+  try {
+    const routed = await tools.swarm.execute("id", { action: "post", text: "@verifier check branch (and if anything fails, post a fix request naming @copy-i18n)" }, undefined, undefined, ctx);
+    assert.match(routed.content[0].text, /notified verifier\./);
+    const unaddressed = await tools.swarm.execute("id", { action: "post", text: "note mentioning @verifier and @all in prose" }, undefined, undefined, ctx);
+    assert.match(unaddressed.content[0].text, /notified no workers\./);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});

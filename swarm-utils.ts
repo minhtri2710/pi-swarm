@@ -151,9 +151,19 @@ export const boardView = (worker: Reader | undefined, mentionsOnly = false, kind
   const base: BoardView = worker?.blind ? { directOf: worker.name, minSeq: worker.joined ?? 0, ownWorkerId: worker.id } : { mentionsOf: mentionsOnly && worker ? worker.name : undefined };
   return kinds?.length ? { ...base, kinds } : base;
 };
+/**
+ * Recipients addressed by a post: only the leading run of `@name` addressees at the start of the post (after optional
+ * whitespace, separated by whitespace or commas/semicolons/colons). `@all` and `@group` follow the same rule; `@name`
+ * later in the text, emails, parentheses, and backtick code spans are references, not recipients.
+ */
 export function mentionsIn(text: string): string[] {
-  // Only an @ that starts a word, so `foo@scout.com` names no one.
-  return [...new Set((text.match(/(?<!\w)@[a-z0-9_-]+/gi) ?? []).map((value) => value.slice(1).toLowerCase()))];
+  const recipients = new Set<string>();
+  const trimmed = text.trimStart();
+  const leading = /^@[a-z0-9_-]+(?:[\s,;:]+@[a-z0-9_-]+)*(?=$|[\s,;:!?]|\.(?=$|\s))/i.exec(trimmed)?.[0];
+  if (leading) {
+    for (const match of leading.matchAll(/@([a-z0-9_-]+)/gi)) recipients.add(match[1]!.toLowerCase());
+  }
+  return [...recipients];
 }
 /** Throws unless `name` can name a worker: `coordinator`, `monitor`, `user` and `all` are the board's own authors and broadcast. */
 export function checkWorkerName(name: string) {
@@ -366,7 +376,7 @@ export function workerInstructions(name: string, brief?: string, branch?: string
   const briefLine = brief?.trim() ? `Your brief: ${brief}` : "Your brief is delivered in the first board message addressed to you.";
   const shared = [
     "Use the swarm tool to post progress and report your final result on the shared board. Rules:",
-    "1. Claim your slice, do it, and post concise conclusions to @coordinator (use kind/sources on post for evidence, result, review, fix, blocker, or contract), each with a one-line reason.",
+    "1. Claim your slice, do it, and post concise conclusions to @coordinator (use kind/sources on post for evidence, result, review, fix, blocker, or contract), each with a one-line reason. Address recipients at the start of the post; @names later in the text are references, not recipients. A post with no leading recipient wakes nobody (non-blind members still see it on read).",
     "2. Never reply only to acknowledge a reply (thanks, got it, noted).",
     "3. Use @all only for a change that breaks the contract every worker relies on.",
     "4. When blocked or waiting on another worker, post once with @<owner> or @coordinator, then end your turn (you park in waiting at zero token cost until mentioned); inside the same turn, use action: \"park\" (indefinite signal wait, mentionsOnly: true by default) or wait with mentionsOnly: true instead of polling.",

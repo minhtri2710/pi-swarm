@@ -8,12 +8,51 @@ const rows = [
   { seq: 3, id: "c", workerId: "lead", text: "all", mentions: ["all"], timestamp: "now" },
 ];
 
-test("mentions normalize and deduplicate worker names", () => {
-  assert.deepEqual(mentionsIn("Ping @Coder and @all; again @coder"), ["coder", "all"]);
+test("mentions normalize and deduplicate leading addressees only", () => {
+  assert.deepEqual(mentionsIn("@Coder @all @coder status update"), ["coder", "all"]);
+  assert.deepEqual(mentionsIn("  @a @b text"), ["a", "b"]);
+  assert.deepEqual(mentionsIn("@a, @b: check this"), ["a", "b"]);
+  assert.deepEqual(mentionsIn("text @a"), []);
+  assert.deepEqual(mentionsIn("Ping @Coder and @all; again @coder"), []);
 });
 
-test("an @ inside a word, as in an email address, mentions no one", () => {
-  assert.deepEqual(mentionsIn("mail foo@scout.com, (@lead) and\n@all"), ["lead", "all"]);
+test("emails, parentheses, code spans, and mid-sentence @names mention no one", () => {
+  assert.deepEqual(mentionsIn("foo@scout.com hello"), []);
+  assert.deepEqual(mentionsIn("mail foo@scout.com, (@lead) and\n@all"), []);
+  assert.deepEqual(mentionsIn("(@lead) check"), []);
+  assert.deepEqual(mentionsIn("`@a` check"), []);
+  assert.deepEqual(mentionsIn("```\n@a\n```"), []);
+  assert.deepEqual(mentionsIn("@verifier check branch (and if anything fails, post a fix request naming @copy-i18n)"), ["verifier"]);
+});
+
+test("a post with no leading recipient wakes nobody, and only non-blind members see it on read", () => {
+  const note: BoardMessage = { seq: 1, id: "m1", workerId: "builder", text: "status update mentioning @verifier and @all later", mentions: mentionsIn("status update mentioning @verifier and @all later"), timestamp: "t" };
+  assert.deepEqual(note.mentions, []);
+  const worker = { id: "w1", name: "copy-i18n", joined: 0 };
+  const blind = { id: "v1", name: "verifier", blind: true, joined: 0 };
+  assert.equal(reaches(note, worker), false);
+  assert.equal(reaches(note, blind), false);
+  assert.equal(mentions(note, "coordinator"), false);
+  // On read without mentionsOnly, non-blind members and the coordinator see it; blind workers and mentionsOnly views do not.
+  assert.deepEqual(selectMessages([note], 0, undefined, boardView(worker, false)).map((row) => row.seq), [1]);
+  assert.deepEqual(selectMessages([note], 0, undefined, boardView(worker, true)).map((row) => row.seq), []);
+  assert.deepEqual(selectMessages([note], 0, undefined, boardView(blind, false)).map((row) => row.seq), []);
+  assert.deepEqual(selectMessages([note], 0, undefined, {}).map((row) => row.seq), [1]);
+  assert.deepEqual(selectMessages([note], 0, undefined, { mentionsOf: "coordinator" }).map((row) => row.seq), []);
+});
+
+test("bug report: a post to @verifier ending in 'naming @copy-i18n' does not reach copy-i18n or stall-ping it", () => {
+  const text = "@verifier verify branch fix/778 (and if anything fails, post a fix request naming @copy-i18n)";
+  const post: BoardMessage = { seq: 5, id: "5", workerId: "coordinator", text, mentions: mentionsIn(text), timestamp: "t" };
+  assert.deepEqual(post.mentions, ["verifier"]);
+  const copy = { id: "c1", name: "copy-i18n", status: "waiting" as const, joined: 0, lastPostSeq: 4 };
+  const verifier = { id: "v1", name: "verifier", status: "waiting" as const, joined: 0, lastPostSeq: 6 };
+  assert.equal(reaches(post, copy), false);
+  assert.equal(reaches(post, verifier), true);
+  assert.deepEqual(selectMessages([post], 0, undefined, boardView(copy, true)), []);
+  const reply: BoardMessage = { seq: 6, id: "6", workerId: "verifier", text: "@coordinator PASS", mentions: mentionsIn("@coordinator PASS"), timestamp: "t" };
+  const verdict = evaluateStall({ workers: [copy, verifier], messages: [post, reply], sequence: 6, coordinatorLastReadSeq: 6, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set() }) as Stall;
+  assert.doesNotMatch(verdict.sig, /^mention:copy-i18n/);
 });
 
 test("coordinator and all cannot name a worker, in any case", () => {
@@ -100,7 +139,7 @@ test("a fork's digest keeps the newest messages within the budget", () => {
   assert.equal(coordinatorDigest(entries, 16), "assistant: newes...");
 });
 
-const board = (...rows: [number, string, string][]) => rows.map(([seq, workerId, text]) => ({ seq, id: String(seq), workerId, text, mentions: [...text.matchAll(/@(\w+)/g)].map((match) => match[1].toLowerCase()), timestamp: "t" }));
+const board = (...rows: [number, string, string][]) => rows.map(([seq, workerId, text]) => ({ seq, id: String(seq), workerId, text, mentions: mentionsIn(text), timestamp: "t" }));
 const stall = (over: object) => evaluateStall({ workers: [{ name: "builder", status: "waiting", joined: 0 }, { name: "verifier", status: "waiting", joined: 0 }], messages: [], sequence: 0, coordinatorLastReadSeq: 0, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), ...over });
 
 test("a stall names unread posts, then an unanswered mention judged by the member's last post, then plain idleness", () => {

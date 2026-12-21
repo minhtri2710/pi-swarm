@@ -465,7 +465,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
 /** Prompt section: the codemode hint, rendered only while the worker's request offers that tool. */
 export const codemodeSection = codemodeSectionFor("swarm_codemode");
 export function createSwarmExtension(ref: RuntimeRef) {
-  const board = defineTool({ name: "swarm", description: "Post, read, or wait for messages on the durable peer board. Posts route by @name, @group (the base name of a batch <base>-1..k) and @all on one shared board, and wake the workers they name with a durable follow-up.", parameters: stateSchema, structuredOutputSchema: Type.Object({ result: Type.String() }), async execute(args, api, context) {
+  const board = defineTool({ name: "swarm", description: "Post, read, or wait for messages on the durable peer board. Address recipients (@name, @group for <base>-1..k, or @all) at the start of the post; @names later in the text are references, not recipients. A post with no leading recipient wakes nobody (non-blind members still see it on read). Addressed workers wake with a durable follow-up.", parameters: stateSchema, structuredOutputSchema: Type.Object({ result: Type.String() }), async execute(args, api, context) {
     const result = await durableTool(ref, api, args, context);
     if ("kind" in result) return result;
     return { output: [{ type: "text", text: result.output }], structuredOutput: { result: result.output } };
