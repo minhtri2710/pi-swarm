@@ -108,13 +108,21 @@ export function rosterOrder<T extends Pick<Member, "coordinator" | "state" | "na
 /** The newest post of `member`: for a worker, since it joined, as an earlier post under its name is a predecessor's. */
 const lastPostOf = (view: PaneView, member: Member) => view.messages.findLast((message) => message.seq > (member.worker?.joined ?? 0) && message.workerId.toLowerCase() === member.name.toLowerCase());
 export type Fg = (color: string, text: string) => string;
-type LiveSlot = { callId: string; name: string; status: string; parentCallId?: string };
-/** What a working worker is doing, from its conversation's live state: the running tool (and the nested call inside it), or the model answering. */
+type LiveSlot = { callId: string; name: string; status: string; taskId?: unknown; parentCallId?: string };
+/**
+ * A slot that has started and not ended: it has its tool task (a sequential round's later calls have none until
+ * their turn) and is neither `pending` nor `done`.
+ */
+const started = (slot: LiveSlot) => slot.taskId !== undefined && slot.status !== "pending" && slot.status !== "done";
+/**
+ * What a working worker is doing, from its conversation's live state: the started tool (and the started nested call
+ * inside it), or the model answering; calls still queued are not what it does now.
+ */
 export function liveActivity(live: { generation?: { retry?: unknown }; tools?: readonly LiveSlot[]; nestedTools?: readonly LiveSlot[] } | undefined): string | undefined {
   if (!live) return undefined;
-  const tool = live.tools?.findLast((slot) => slot.status !== "done");
+  const tool = live.tools?.findLast(started);
   if (tool) {
-    const nested = live.nestedTools?.findLast((slot) => slot.status !== "done" && slot.parentCallId === tool.callId);
+    const nested = live.nestedTools?.findLast((slot) => started(slot) && slot.parentCallId === tool.callId);
     return nested ? `${tool.name} › ${nested.name}` : tool.name;
   }
   if (live.generation) return live.generation.retry ? "retrying the model" : "answering";

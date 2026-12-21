@@ -112,9 +112,15 @@ test("liveActivity names the running tool and its nested call, else the model an
   assert.equal(liveActivity({ tools: [], nestedTools: [] }), undefined);
   assert.equal(liveActivity({ generation: {} }), "answering");
   assert.equal(liveActivity({ generation: { retry: { attempt: 1 } } }), "retrying the model");
-  const tools = [{ callId: "a", name: "read", status: "done" }, { callId: "b", name: "codemode", status: "running" }];
+  const tools = [{ callId: "a", name: "read", status: "done", taskId: "ta" }, { callId: "b", name: "codemode", status: "running", taskId: "tb" }];
   assert.equal(liveActivity({ generation: {}, tools }), "codemode");
-  assert.equal(liveActivity({ tools, nestedTools: [{ callId: "n", name: "bash", status: "running", parentCallId: "b" }] }), "codemode › bash");
+  assert.equal(liveActivity({ tools, nestedTools: [{ callId: "b/n", name: "bash", status: "running", taskId: "tn", parentCallId: "b" }] }), "codemode › bash");
+  // A sequential round queues its later calls as pending slots: the started one is current, a queued one never is.
+  const round = [{ callId: "r", name: "read", status: "running", taskId: "t1" }, { callId: "e", name: "edit", status: "pending" }];
+  assert.equal(liveActivity({ tools: round }), "read");
+  assert.equal(liveActivity({ tools: [{ callId: "r", name: "read", status: "pending", taskId: "t1" }, { callId: "e", name: "edit", status: "pending" }] }), undefined, "nothing started yet shows nothing");
+  assert.equal(liveActivity({ tools: round, nestedTools: [{ callId: "r/1", name: "grep", status: "pending", taskId: "t2", parentCallId: "r" }] }), "read", "a queued nested call is not current either");
+  assert.equal(liveActivity({ tools: [{ callId: "e", name: "edit", status: "running" }] }), undefined, "a slot without its tool task has not started");
 });
 
 test("a progress bar at 0/N is an empty track, not a block, and a full one is all done colour", () => {
