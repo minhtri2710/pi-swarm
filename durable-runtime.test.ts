@@ -3094,6 +3094,12 @@ test("verify keeps HEAD at the commit, gives the checkout private copies of link
     await assert.rejects(runChecksAt(repo, first, ["true"]), /leads back into .*, a cycle/);
     await rm(join(local, "self"));
     assert.deepEqual((await readdir(`${repo}.swarm-worktrees`)).filter((name) => name.startsWith("check-")), [], "no checkout is left behind");
+    // The verify post lists every check after the summary; the record keeps the summary alone.
+    const verified = await verifyCommit(runtime, { verifier: "coordinator", home: repo, args: { sha: first, verdict: "pass", summary: "both pass", checks: ["true", "test -f a.txt"] } });
+    assert.match(verified.message.text, /^both pass\nChecks the runtime ran:\n- `true`: exit 0, \d+ ms\n- `test -f a.txt`: exit 0, \d+ ms$/);
+    assert.equal((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.verifications!.at(-1)!.summary, "both pass");
+    // A summary that would leave no room for the checks is refused before anything runs.
+    await assert.rejects(verifyCommit(runtime, { verifier: "coordinator", home: repo, args: { sha: first, verdict: "fail", summary: "x".repeat(7990), checks: ["true"] } }), /summary and its checks exceed/);
   } finally {
     await closeDurableRuntime(ctx, "pi-swarm");
     await rm(`${repo}.swarm-worktrees`, { recursive: true, force: true });

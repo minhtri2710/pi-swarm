@@ -7,7 +7,7 @@ export type PostKind = (typeof POST_KINDS)[number];
 /** Structured citation attached to an evidence, result, or review post. */
 export type PostSource = { file?: string; line?: number; commit?: string; check?: string; exitCode?: number };
 /** Optional metadata accepted when appending a structured board post. */
-export type PostMeta = { kind?: PostKind; sources?: PostSource[]; sha?: string; verdict?: "pass" | "fail"; verification?: Pick<VerificationRecord, "repo" | "branch" | "checks"> };
+export type PostMeta = { kind?: PostKind; sources?: PostSource[]; sha?: string; verdict?: "pass" | "fail"; verification?: Pick<VerificationRecord, "repo" | "branch" | "checks" | "summary"> };
 /** An integration branch of one repository, keyed by `repo`, the repository's top-level path as git reports it. Its head is read from git whenever it is needed, never stored. */
 export type IntegrationState = { repo: string; branch: string; baseSha: string; updatedAt: string };
 /** A check the runtime ran itself in a clean checkout of the commit: the command, its exit code (null when a signal or the timeout ended it), how long it took, and the end of its output. */

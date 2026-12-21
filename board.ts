@@ -325,7 +325,7 @@ export async function appendMessage(runtime: DurableRuntime, workerId: string, t
         sha,
         verifier: workerId,
         verdict,
-        summary: text.trim().slice(0, 500),
+        summary: record.summary.slice(0, 500),
         ...(record.checks?.length ? { checks: record.checks.map((check) => ({ ...check })) } : {}),
         seq: message.seq,
         at: message.timestamp,
@@ -527,6 +527,9 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
 type VerifyArgs = { sha?: string; verdict?: "pass" | "fail"; summary?: string; text?: string; sources?: PostSource[]; repo?: string; checks?: string[] };
 /** The most check commands one verify runs. */
 const MAX_CHECKS = 8;
+/** A check's line in the verify post; `CHECK_LINE_ROOM` bounds what its exit code and duration add. */
+const ranLine = (command: string) => `- \`${command}\``;
+const CHECK_LINE_ROOM = 40;
 /**
  * Records a verdict on a commit, the one path both the coordinator and workers verify through. The repository is
  * `repo` (resolved inside `home`, the coordinator's cwd), else the one holding `cwd` when the verifier works in a
@@ -547,6 +550,9 @@ export async function verifyCommit(runtime: DurableRuntime, input: { verifier: s
   const commands = (args.checks ?? []).map((command) => command.trim());
   if (args.verdict === "pass" && !commands.length) throw new Error("A pass needs checks: the commands (test, typecheck, lint, build) the runtime runs in a clean checkout of the commit");
   if (commands.length > MAX_CHECKS) throw new Error(`verify runs at most ${MAX_CHECKS} checks (got ${commands.length})`);
+  // The post lists every check after the summary; refused before anything runs when that cannot fit.
+  const room = summary.length + commands.reduce((total, command) => total + ranLine(command).length + CHECK_LINE_ROOM, "\nChecks the runtime ran:".length);
+  if (room > MAX_POST_LENGTH) throw new Error(`A verification summary and its checks exceed ${MAX_POST_LENGTH} characters (about ${room}); shorten the summary or the commands`);
   const state = await snapshot(runtime);
   const repo = await verifyRepo(state, input, signal);
   const sha = await resolveCommit(repo, short, signal);
@@ -558,7 +564,8 @@ export async function verifyCommit(runtime: DurableRuntime, input: { verifier: s
   const integration = state.integrations?.find((item) => item.repo === repo);
   const [head] = integration ? await integrationHeads([integration], signal) : [];
   const branch = integration && head && await isAncestor(repo, sha, head, signal) ? integration.branch : undefined;
-  const posted = await appendMessage(runtime, input.verifier, summary, undefined, { kind: "review", sha, verdict: args.verdict, sources: args.sources, verification: { repo, ...(branch ? { branch } : {}), ...(checks.length ? { checks } : {}) } });
+  const text = checks.length ? `${summary}\nChecks the runtime ran:${checks.map((check) => `\n${ranLine(check.command)}: ${check.exitCode === null ? "killed" : `exit ${check.exitCode}`}, ${check.durationMs} ms`).join("")}` : summary;
+  const posted = await appendMessage(runtime, input.verifier, text, undefined, { kind: "review", sha, verdict: args.verdict, sources: args.sources, verification: { repo, summary, ...(branch ? { branch } : {}), ...(checks.length ? { checks } : {}) } });
   const status = integration ? verificationStatus(integration, head, (await snapshot(runtime)).verifications) : undefined;
   const ran = checks.map((check) => `${check.command} (exit ${check.exitCode ?? "killed"}, ${check.durationMs} ms)`).join("; ");
   return { ...posted, status, output: `Recorded verification ${posted.verification?.id ?? ""} (${args.verdict}${ran ? `; ran ${ran}` : ""}) of ${repoName(repo)}${branch ? ` ${branch}` : ""} at ${sha} as #${posted.message.seq}.${status ? ` ${verificationBadge(status)}` : ""}` };
