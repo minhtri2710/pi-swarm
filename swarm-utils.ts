@@ -232,13 +232,12 @@ export function loopOf(results: readonly ToolOutcome[]): Loop | undefined {
   return count >= LOOP_REPEATS ? { tool: last.name, count, from } : undefined;
 }
 
-type StallInput = { workers: readonly { id?: string; name: string; blind?: boolean; status: WorkerSubmission["status"]; lastError?: string; joined?: number; lastPostSeq?: number; loop?: Loop }[]; messages: readonly BoardMessage[]; sequence: number; coordinatorLastReadSeq: number; coordinatorSeen: readonly number[]; coordinatorBusy: boolean; waiting: ReadonlySet<string>; overview?: SwarmOverview; integration?: IntegrationState; verifications?: readonly VerificationRecord[] };
+type StallInput = { workers: readonly { id?: string; name: string; blind?: boolean; status: WorkerSubmission["status"]; lastError?: string; joined?: number; lastPostSeq?: number; loop?: Loop }[]; messages: readonly BoardMessage[]; sequence: number; coordinatorLastReadSeq: number; coordinatorSeen: readonly number[]; coordinatorBusy: boolean; waiting: ReadonlySet<string>; tasks?: readonly SwarmTask[]; integration?: IntegrationState; verifications?: readonly VerificationRecord[] };
 /** `subject`: the member that is stuck; `escalate`: the coordinator's note for when the member a ping names was reminded once and still has not answered. */
 export type Stall = { target: string; subject: string; sig: string; text: string; escalate?: string };
-/** True when the swarm's tracked work is finished: every overview group has `done === total` (with at least one task), or the current integration head has a passing verification. A pass with no recorded head proves nothing about current work. */
-const isWorkDone = (input: Pick<StallInput, "overview" | "integration" | "verifications">) => {
-  const groups = input.overview?.groups;
-  if (groups?.length && groups.some((group) => group.total > 0) && groups.every((group) => group.done === group.total)) return true;
+/** True when the swarm's tracked work is finished: it has a required task and none is open, or the current integration head has a passing verification. A pass with no recorded head proves nothing about current work. */
+const isWorkDone = (input: Pick<StallInput, "tasks" | "integration" | "verifications">) => {
+  if (input.tasks?.some((task) => task.required) && !openRequiredTasks(input).length) return true;
   if (input.integration?.headSha && input.verifications?.length && verificationStatus(input.integration, input.verifications).state === "verified") return true;
   return false;
 };
@@ -276,7 +275,7 @@ const MAX_STALL_SEQS = 20;
  * Whether the swarm is stuck: a worker repeats the same failing tool call (`loop`, even while it works), or nobody works
  * (a worker in a board wait is idle), and either the coordinator has unread posts, a member was named and never answered,
  * or everyone is just quiet. `dormant`: nothing left to watch (no live worker, or the coordinator posted [done]). Once
- * all overview groups are done (`done === total`) or the latest verification is `verified` for the current head,
+ * all required tasks are done or the latest verification is `verified` for the current head,
  * unanswered pings are not reported. A member's answer is judged by its last post, not by its wait.
  * shortcut: workers waiting on each other in a cycle are reported as the general idle case, not named.
  */
@@ -503,11 +502,18 @@ export function overview(workers: readonly OverviewWorker[], messages: readonly 
   return [`Overview · ${workers.length} workers · ${counts.map(([name, count]) => `${count} ${name === "approval" ? "awaiting approval" : name}`).join(" · ")}`, ...rows];
 }
 
-/** One line of the overview: `done` of `total` tasks in a group, and the workers on it. */
+/** One line of the overview: `done` of `total` tasks in a group, and the workers on them; counted from the tasks by `overviewOf`. */
 export type SwarmTaskGroup = { id: string; title: string; done: number; total: number; assignees?: string[] };
 /** The coordinator's plan as the board shows it: the goal, and the task groups with their progress. */
 export type SwarmOverview = { goal: string; subtitle?: string; groups: SwarmTaskGroup[] };
+/** What the coordinator stores of the overview: the goal and the groups' names; the counts come from the tasks. */
+export type OverviewSpec = { goal: string; subtitle?: string; groups: { id: string; title: string }[] };
+export const TASK_STATUSES = ["open", "in_progress", "review", "done", "blocked"] as const;
+export type TaskStatus = (typeof TASK_STATUSES)[number];
+/** One unit of work in a group of the overview, owned by the worker `owner` (by name). */
+export type SwarmTask = { id: string; title: string; group: string; owner: string; status: TaskStatus; required: boolean; dependsOn?: string[] };
 const MAX_GROUPS = 12;
+const MAX_TASKS = 200;
 const clean = (value: unknown, name: string) => {
   if (typeof value !== "string") throw new Error(`${name} must be text`);
   const text = replaceControlCharacters(value).trim();
@@ -515,25 +521,65 @@ const clean = (value: unknown, name: string) => {
   return text;
 };
 /** The overview a coordinator gave, validated and with control characters removed; throws on anything malformed. */
-export function normalizeOverview(input: { goal?: unknown; subtitle?: unknown; groups?: unknown }): SwarmOverview {
+export function normalizeOverview(input: { goal?: unknown; subtitle?: unknown; groups?: unknown }): OverviewSpec {
   const goal = clean(input.goal, "goal");
   const subtitle = input.subtitle === undefined || input.subtitle === null ? undefined : replaceControlCharacters(String(input.subtitle)).trim() || undefined;
   const raw = input.groups ?? [];
   if (!Array.isArray(raw) || raw.length > MAX_GROUPS) throw new Error(`groups holds 0 to ${MAX_GROUPS} entries`);
   const ids = new Set<string>();
-  const groups = raw.map((item: Record<string, unknown>, index): SwarmTaskGroup => {
+  const groups = raw.map((item: Record<string, unknown>, index) => {
     const id = clean(item?.id, `groups[${index}].id`), title = clean(item?.title, `groups[${index}].title`);
     if (ids.has(id)) throw new Error(`Duplicate group id ${id}`);
     ids.add(id);
-    const { done, total } = item;
-    if (!Number.isInteger(total) || (total as number) < 0) throw new Error(`groups[${index}].total must be an integer of 0 or more`);
-    if (!Number.isInteger(done) || (done as number) < 0 || (done as number) > (total as number)) throw new Error(`groups[${index}].done must be an integer from 0 to total`);
-    const assignees = item.assignees === undefined ? [] : item.assignees;
-    if (!Array.isArray(assignees)) throw new Error(`groups[${index}].assignees must be a list`);
-    const names = [...new Set(assignees.map((name) => replaceControlCharacters(String(name)).trim()).filter(Boolean))];
-    return { id, title, done: done as number, total: total as number, ...(names.length ? { assignees: names } : {}) };
+    return { id, title };
   });
   return { goal, ...(subtitle ? { subtitle } : {}), groups };
+}
+/** The overview with each group's `done`, `total` and `assignees` counted from the tasks in it. */
+export function overviewOf(spec: OverviewSpec | undefined, tasks: readonly SwarmTask[] | undefined): SwarmOverview | undefined {
+  if (!spec) return undefined;
+  return { ...spec, groups: spec.groups.map((group) => {
+    const own = (tasks ?? []).filter((task) => task.group === group.id), owners = [...new Set(own.map((task) => task.owner))];
+    return { ...group, done: own.filter((task) => task.status === "done").length, total: own.length, ...(owners.length ? { assignees: owners } : {}) };
+  }) };
+}
+/** The tasks that must be done before the work is: required and not `done`, in list order. */
+export const openRequiredTasks = (state: { tasks?: readonly SwarmTask[] }): SwarmTask[] => (state.tasks ?? []).filter((task) => task.required && task.status !== "done");
+/** A task as one line: its id, group, status and owner, its title, then `optional` and the tasks it comes after. */
+export const taskLine = (task: SwarmTask) => `${task.id} · ${task.group} · ${task.status} · @${task.owner} · ${task.title}${task.required ? "" : " · optional"}${task.dependsOn?.length ? ` · after ${task.dependsOn.join(", ")}` : ""}`;
+/**
+ * The task list after the coordinator's `items`: an item with a known id changes only the fields it gives; a new id needs
+ * a title, a group of the overview and an owner (a worker's name, stored as the worker spells it); `status` starts as
+ * `open` and `required` as true. Returns the whole list and the tasks the items touched; throws on anything malformed.
+ */
+export function applyTaskItems(current: readonly SwarmTask[], items: unknown, groups: ReadonlySet<string>, owners: readonly string[]): { tasks: SwarmTask[]; changed: SwarmTask[] } {
+  if (!Array.isArray(items) || !items.length) throw new Error("task requires items");
+  const tasks = current.map((task) => ({ ...task })), changed: SwarmTask[] = [], seen = new Set<string>();
+  items.forEach((item: Record<string, unknown>, index) => {
+    const at = `items[${index}]`, id = clean(item?.id, `${at}.id`);
+    if (seen.has(id)) throw new Error(`Duplicate task id ${id}`);
+    seen.add(id);
+    const known = tasks.find((task) => task.id === id), task: SwarmTask = known ?? { id, title: "", group: "", owner: "", status: "open", required: true };
+    if (!known) { for (const field of ["title", "group", "owner"]) if (item[field] === undefined) throw new Error(`${at}.${field} is required for a new task`); tasks.push(task); }
+    if (item.title !== undefined) task.title = clean(item.title, `${at}.title`);
+    if (item.group !== undefined) { task.group = clean(item.group, `${at}.group`); if (!groups.has(task.group)) throw new Error(`${at}.group ${task.group} is not a group of the overview`); }
+    if (item.owner !== undefined) {
+      const wanted = clean(item.owner, `${at}.owner`).toLowerCase(), owner = owners.find((name) => name.toLowerCase() === wanted);
+      if (!owner) throw new Error(`${at}.owner ${item.owner} is not a worker`);
+      task.owner = owner;
+    }
+    if (item.status !== undefined) { if (!TASK_STATUSES.includes(item.status as TaskStatus)) throw new Error(`${at}.status is one of ${TASK_STATUSES.join(", ")}`); task.status = item.status as TaskStatus; }
+    if (item.required !== undefined) { if (typeof item.required !== "boolean") throw new Error(`${at}.required must be true or false`); task.required = item.required; }
+    if (item.dependsOn !== undefined) {
+      if (!Array.isArray(item.dependsOn)) throw new Error(`${at}.dependsOn must be a list`);
+      const after = [...new Set(item.dependsOn.map((dependency) => clean(dependency, `${at}.dependsOn`)))];
+      if (after.length) task.dependsOn = after; else delete task.dependsOn;
+    }
+    changed.push(task);
+  });
+  if (tasks.length > MAX_TASKS) throw new Error(`The swarm holds at most ${MAX_TASKS} tasks`);
+  for (const task of tasks) for (const dependency of task.dependsOn ?? []) if (dependency === task.id || !tasks.some((other) => other.id === dependency)) throw new Error(`Task ${task.id} depends on ${dependency}, which is not another task`);
+  return { tasks, changed };
 }
 
 /** `just now`, `2m ago`, `1h ago`, `2d ago`; an unreadable time or one in the future reads `just now`. */

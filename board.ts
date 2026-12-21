@@ -7,7 +7,7 @@ import { processState } from "@minhtri2710/pi-durable-shared/process-state";
 import { fallbackModel, isTransientModelError, readLevels, reportModelFallback, TASK_LEVELS } from "@minhtri2710/pi-durable-shared/levels";
 import { codemodeSection as codemodeSectionFor } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { syncRuntimeModels, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
-import { boardBatch, boardLine, boardRow, boardView, reaches, describeFailure, displayStatus, evaluateStall, hasEvidenceSource, inferPostKind, loopOf, modelFamily, providerOfSpec, toolOutcomes, verificationBadge, verificationStatus, mentions, mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, type BoardMessage, type Loop, type PostMeta, type PostSource, type Stall, type VerificationRecord } from "./swarm-utils.ts";
+import { taskLine, boardBatch, boardLine, boardRow, boardView, reaches, describeFailure, displayStatus, evaluateStall, hasEvidenceSource, inferPostKind, loopOf, modelFamily, providerOfSpec, toolOutcomes, verificationBadge, verificationStatus, mentions, mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, type BoardMessage, type Loop, type PostMeta, type PostSource, type Stall, type VerificationRecord } from "./swarm-utils.ts";
 import { BoardPosted, MAX_MESSAGES, MAX_POST_LENGTH, type RuntimeRef, SHA_RE, Swarm, type SwarmState, type WaitCheckpoint, type Waiter, Waiters, type WorkerRecord, snapshot, stateSchema, waitMs } from "./swarm-state.ts";
 import { integrationHead, refreshIntegration } from "./swarm-git.ts";
 
@@ -139,7 +139,7 @@ export async function stallInput(ref: RuntimeRef, runtime: DurableRuntime) {
   const parkedMap = parkedReasonsMap(parked?.waiters);
   const waiting = new Set((parked?.waiters ?? []).filter((waiter) => !waiter.returned && waiter.name).map((waiter) => waiter.name!.toLowerCase()));
   const workers = state.workers.map((worker) => loops.has(worker.id) ? { ...worker, loop: loops.get(worker.id) } : worker);
-  return { state, parkedMap, input: { workers, messages: state.messages, sequence, coordinatorLastReadSeq: state.coordinatorLastReadSeq, coordinatorSeen: [...state.coordinatorSeen, ...ref.seen ?? []], coordinatorBusy: ref.busy === true, waiting, overview: state.overview, integration, verifications: state.verifications } };
+  return { state, parkedMap, input: { workers, messages: state.messages, sequence, coordinatorLastReadSeq: state.coordinatorLastReadSeq, coordinatorSeen: [...state.coordinatorSeen, ...ref.seen ?? []], coordinatorBusy: ref.busy === true, waiting, tasks: state.tasks, integration, verifications: state.verifications } };
 }
 /** Starts the monitor's timer if it is not running; a new post or worker calls it, so a dormant monitor wakes. */
 export function ensureMonitor(ref: RuntimeRef) {
@@ -387,6 +387,19 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
     await deliver(runtime, recipientsOf(workers, message, caller), message, woken, author);
     return { output: `Posted swarm message #${message.seq}.` };
   }
+  if (args.action === "task") {
+    if (!worker) throw new Error("Only swarm workers can update tasks");
+    // Checked and written in one commit: only the owner moves a task, and only its status.
+    const task = await runtime.harness.commit(async (tx) => {
+      const doc = await tx.doc(Swarm), own = doc.tasks?.find((item) => item.id === args.taskId);
+      if (!own) throw new Error(`No task ${args.taskId ?? ""}; yours: ${doc.tasks?.filter((item) => item.owner.toLowerCase() === worker.name.toLowerCase()).map((item) => item.id).join(", ") || "none"}`);
+      if (own.owner.toLowerCase() !== worker.name.toLowerCase()) throw new Error(`Task ${own.id} belongs to ${own.owner}; only its owner sets its status`);
+      if (!args.taskStatus) throw new Error("task requires taskStatus");
+      own.status = args.taskStatus;
+      return { ...own };
+    }, context);
+    return { output: `Task ${taskLine(task)}` };
+  }
   if (args.action === "verify") {
     if (!worker) throw new Error("Only swarm workers can verify");
     const sha = args.sha?.trim();
@@ -418,8 +431,9 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
     const peers = worker.blind
       ? []
       : withParkedReason(state.workers, parkedMap).filter((item) => item.id !== worker.id && item.status !== "stopped").map((item) => `${item.name} · ${displayStatus(item)} · last post #${item.lastPostSeq ?? "-"}`);
+    const mine = (state.tasks ?? []).filter((task) => task.owner.toLowerCase() === worker.name.toLowerCase());
     const peerLines = worker.blind ? ["Peers: hidden (blind verifier)"] : peers.length ? ["Peers:", ...peers.map((line) => `  ${line}`)] : ["No peers."];
-    return { output: [`You: ${worker.name} · ${worker.status} · read up to #${worker.lastReadSeq ?? 0} · last post #${worker.lastPostSeq ?? "-"} · board at #${state.sequence}`, `Coordinator: ${state.coordinatorWake === "all" ? "woken by every post" : "woken by @coordinator and @all"}`, ...peerLines].join("\n") };
+    return { output: [`You: ${worker.name} · ${worker.status} · read up to #${worker.lastReadSeq ?? 0} · last post #${worker.lastPostSeq ?? "-"} · board at #${state.sequence}`, `Coordinator: ${state.coordinatorWake === "all" ? "woken by every post" : "woken by @coordinator and @all"}`, ...(mine.length ? ["Your tasks:", ...mine.map((task) => `  ${taskLine(task)}`)] : []), ...peerLines].join("\n") };
   }
   // Without `since`, a read returns what this worker has not read since joining; since: 0 is the whole board (still floored at joined for blind workers).
   const since = args.since ?? worker?.lastReadSeq ?? worker?.joined ?? 0;

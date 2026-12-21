@@ -8,7 +8,7 @@ import { guards, type ParkedCall } from "@minhtri2710/pi-durable-shared/guards-h
 import { stopStatus } from "@minhtri2710/pi-durable-shared/status";
 import { entryText } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
-import { boardBatch, boardView, displayStatus, evaluateStall, stallRules, unreadByCoordinator, verificationStatus, waitEdges, waitersOn, isStoppable, selectMessages, statusBar, widgetLines, sumUsage, usageText, type WidgetKind, type WorkerUsage } from "./swarm-utils.ts";
+import { overviewOf, boardBatch, boardView, displayStatus, evaluateStall, stallRules, unreadByCoordinator, verificationStatus, waitEdges, waitersOn, isStoppable, selectMessages, statusBar, widgetLines, sumUsage, usageText, type WidgetKind, type WorkerUsage } from "./swarm-utils.ts";
 import { liveActivity, openSwarmPane, type PaneSource, type PaneView } from "./pane.ts";
 import { openTriagePane, type TriageMember, type TriageSource, type TriageView } from "./triage-pane.ts";
 import { type RuntimeRef, Swarm, type SwarmState, type Waiter, Waiters, type WorkerRecord, snapshot } from "./swarm-state.ts";
@@ -187,7 +187,7 @@ export function paneSource(runtime: DurableRuntime, ctx: ExtensionContext): Pane
       const activity = new Map(await Promise.all(state.workers.filter((worker) => worker.status === "working" && !parkedMap.has(worker.conversationId)).map(async (worker) => [worker.id, liveActivity(await runtime.harness.snapshot(LiveDoc, worker.conversationId as ConversationId, BACKGROUND_CONTEXT).catch(() => undefined))] as const)));
       return {
         title: state.title,
-        overview: state.overview,
+        overview: overviewOf(state.overview, state.tasks),
         ...(verification ? { verification } : {}),
         coordinatorModel: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
         coordinatorStatus: ref.busy ? "working" : "waiting",

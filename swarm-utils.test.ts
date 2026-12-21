@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { POST_KINDS, inferPostKind, hasEvidenceSource, verificationStatus, verificationBadge, boardRow, isPaused, displayStatus, statusBar, loopOf, stallRules, toolOutcomes, waitEdges, waitersOn, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, modelFamily, overview, planCard, reaches, boardView, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, BRIEF_DISCIPLINE, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, widgetLines, formatTokens, formatCost, contextPercent, contextLevel, usageText } from "./swarm-utils.ts";
+import { POST_KINDS, inferPostKind, hasEvidenceSource, verificationStatus, verificationBadge, boardRow, isPaused, displayStatus, statusBar, loopOf, stallRules, toolOutcomes, waitEdges, waitersOn, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, modelFamily, overview, planCard, reaches, boardView, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, BRIEF_DISCIPLINE, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type SwarmTask, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, overviewOf, openRequiredTasks, applyTaskItems, widgetLines, formatTokens, formatCost, contextPercent, contextLevel, usageText } from "./swarm-utils.ts";
 
 const rows = [
   { seq: 1, id: "a", workerId: "lead", text: "hello", mentions: ["worker"], timestamp: "now" },
@@ -140,6 +140,7 @@ test("a fork's digest keeps the newest messages within the budget", () => {
 });
 
 const board = (...rows: [number, string, string][]) => rows.map(([seq, workerId, text]) => ({ seq, id: String(seq), workerId, text, mentions: mentionsIn(text), timestamp: "t" }));
+const task = (id: string, over: Partial<SwarmTask> = {}): SwarmTask => ({ id, title: id, group: "g1", owner: "builder", status: "open", required: true, ...over });
 const stall = (over: object) => evaluateStall({ workers: [{ name: "builder", status: "waiting", joined: 0 }, { name: "verifier", status: "waiting", joined: 0 }], messages: [], sequence: 0, coordinatorLastReadSeq: 0, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), ...over });
 
 test("a stall names unread posts, then an unanswered mention judged by the member's last post, then plain idleness", () => {
@@ -179,13 +180,13 @@ test("evaluateStall and stallRules stop nagging once stopped, overview done, ver
   const stoppedVerifier = [{ name: "builder", status: "waiting" as const, joined: 0 }, { name: "verifier", status: "stopped" as const, joined: 0 }];
   assert.equal((stall({ workers: stoppedVerifier, messages: ping, sequence: 1, coordinatorLastReadSeq: 1 }) as Stall).sig, "idle:1");
   assert.equal(stallRules({ workers: stoppedVerifier, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set() }).get("verifier"), undefined);
-  // Overview groups all done (done === total, total > 0) suppresses unanswered pings and goes dormant once unread posts are read.
-  const doneOverview = { goal: "Ship", groups: [{ id: "g1", title: "Core", done: 2, total: 2 }, { id: "g2", title: "Tests", done: 1, total: 1 }] };
-  assert.equal(stall({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, overview: doneOverview }), "dormant");
-  assert.equal(stallRules({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), overview: doneOverview }).get("verifier"), undefined);
-  // Incomplete overview still reports the unanswered ping.
-  const partialOverview = { goal: "Ship", groups: [{ id: "g1", title: "Core", done: 1, total: 2 }] };
-  assert.equal((stall({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, overview: partialOverview }) as Stall).sig, "mention:verifier:1");
+  // All required tasks done suppresses unanswered pings and goes dormant once unread posts are read.
+  const doneTasks = [task("t1", { status: "done" }), task("t2", { status: "done" }), task("t3", { status: "open", required: false })];
+  assert.equal(stall({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, tasks: doneTasks }), "dormant");
+  assert.equal(stallRules({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), tasks: doneTasks }).get("verifier"), undefined);
+  // An open required task still reports the unanswered ping.
+  const partialTasks = [task("t1", { status: "done" }), task("t2", { status: "review" })];
+  assert.equal((stall({ workers: baseWorkers, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, tasks: partialTasks }) as Stall).sig, "mention:verifier:1");
   // Latest verification is "verified" for the current integration head -> dormant, no unanswered ping.
   const integration = { branch: "swarm/integration", baseSha: "1111111", headSha: "2222222", updatedAt: "t" };
   const verifiedPass = [{ id: "v1", sha: "2222222", verifier: "verifier", verdict: "pass" as const, summary: "npm test passed", at: "t" }];
@@ -315,24 +316,53 @@ test("a brief names the problem, what it owns and must not touch, and when it is
   for (const part of ["PROBLEM", "OWNS", "MUST NOT TOUCH", "DONE MEANS", "not a step-by-step recipe", "proposal the worker weighs"]) assert.ok(BRIEF_DISCIPLINE.includes(part), part);
 });
 
-test("an overview is trimmed, stripped of control characters and has its assignees deduplicated", () => {
-  const next = normalizeOverview({ goal: "  ship\u001b[2J it ", subtitle: "  ", groups: [{ id: "a", title: "Build\u0007", done: 1, total: 3, assignees: [" lead ", "lead", "", "coder"] }, { id: "b", title: "Docs", done: 0, total: 0 }] });
+test("an overview is trimmed and stripped of control characters", () => {
+  const next = normalizeOverview({ goal: "  ship\u001b[2J it ", subtitle: "  ", groups: [{ id: "a", title: "Build\u0007" }, { id: "b", title: "Docs" }] });
   assert.equal(next.goal.includes("\u001b"), false);
   assert.equal(next.subtitle, undefined);
   assert.equal(next.groups[0].title.includes("\u0007"), false);
-  assert.deepEqual(next.groups[0].assignees, ["lead", "coder"]);
-  assert.equal("assignees" in next.groups[1], false);
+  assert.deepEqual(next.groups[1], { id: "b", title: "Docs" });
 });
 
-test("an overview is refused for an empty goal, too many or duplicate groups, and counts out of range", () => {
-  const group = { id: "a", title: "T", done: 0, total: 1 };
+test("the overview's done, total and assignees are counted from the tasks of each group", () => {
+  const spec = normalizeOverview({ goal: "g", groups: [{ id: "g1", title: "Core" }, { id: "g2", title: "Docs" }] });
+  const tasks = [task("a", { status: "done" }), task("b", { status: "review", owner: "coder" }), task("c", { status: "done", owner: "builder" }), task("d", { group: "g2", status: "blocked" })];
+  assert.deepEqual(overviewOf(spec, tasks)!.groups, [{ id: "g1", title: "Core", done: 2, total: 3, assignees: ["builder", "coder"] }, { id: "g2", title: "Docs", done: 0, total: 1, assignees: ["builder"] }]);
+  const moved = overviewOf(spec, tasks.map((item) => item.id === "b" ? { ...item, status: "done" as const } : item))!;
+  assert.equal(moved.groups[0].done, 3, "a status change moves the count");
+  assert.deepEqual(overviewOf(spec, undefined)!.groups.map((group) => [group.done, group.total]), [[0, 0], [0, 0]]);
+  assert.equal(overviewOf(undefined, tasks), undefined);
+});
+
+test("openRequiredTasks lists required tasks that are not done, and ignores optional and done ones", () => {
+  const tasks = [task("a", { status: "done" }), task("b", { status: "blocked" }), task("c", { required: false }), task("d", { status: "in_progress" })];
+  assert.deepEqual(openRequiredTasks({ tasks }).map((item) => item.id), ["b", "d"]);
+  assert.deepEqual(openRequiredTasks({}), []);
+  assert.deepEqual(openRequiredTasks({ tasks: [task("a", { status: "done" }), task("c", { required: false })] }), []);
+});
+
+test("task items create a task with an owner, change only the fields given, and refuse anything malformed", () => {
+  const groups = new Set(["g1"]), owners = ["Builder", "Coder"];
+  const made = applyTaskItems([], [{ id: "t1", title: "Parse", group: "g1", owner: "builder" }, { id: "t2", title: "Docs", group: "g1", owner: "Coder", required: false, dependsOn: ["t1"] }], groups, owners);
+  assert.deepEqual(made.tasks[0], { id: "t1", title: "Parse", group: "g1", owner: "Builder", status: "open", required: true });
+  assert.deepEqual(made.tasks[1].dependsOn, ["t1"]);
+  const next = applyTaskItems(made.tasks, [{ id: "t1", status: "review", owner: "coder" }], groups, owners);
+  assert.deepEqual(next.changed, [{ id: "t1", title: "Parse", group: "g1", owner: "Coder", status: "review", required: true }]);
+  assert.equal(made.tasks[0].status, "open", "the list it was given is not changed");
+  assert.throws(() => applyTaskItems([], [{ id: "t", title: "x", group: "g1" }], groups, owners), /owner is required/);
+  assert.throws(() => applyTaskItems([], [{ id: "t", title: "x", group: "nope", owner: "coder" }], groups, owners), /not a group/);
+  assert.throws(() => applyTaskItems([], [{ id: "t", title: "x", group: "g1", owner: "ghost" }], groups, owners), /not a worker/);
+  assert.throws(() => applyTaskItems(made.tasks, [{ id: "t1", status: "finished" }], groups, owners), /status is one of/);
+  assert.throws(() => applyTaskItems(made.tasks, [{ id: "t1", dependsOn: ["ghost"] }], groups, owners), /depends on ghost/);
+  assert.throws(() => applyTaskItems(made.tasks, [{ id: "t1" }, { id: "t1" }], groups, owners), /Duplicate/);
+});
+
+test("an overview is refused for an empty goal, too many or duplicate groups, and an empty title", () => {
+  const group = { id: "a", title: "T" };
   assert.throws(() => normalizeOverview({ goal: "  " }), /goal/);
   assert.throws(() => normalizeOverview({ goal: "g", groups: Array.from({ length: 13 }, (_, index) => ({ ...group, id: String(index) })) }), /0 to 12/);
   assert.equal(normalizeOverview({ goal: "g", groups: Array.from({ length: 12 }, (_, index) => ({ ...group, id: String(index) })) }).groups.length, 12);
   assert.throws(() => normalizeOverview({ goal: "g", groups: [group, group] }), /Duplicate/);
-  assert.throws(() => normalizeOverview({ goal: "g", groups: [{ ...group, done: 2 }] }), /done/);
-  assert.throws(() => normalizeOverview({ goal: "g", groups: [{ ...group, done: -1 }] }), /done/);
-  assert.throws(() => normalizeOverview({ goal: "g", groups: [{ ...group, total: 1.5 }] }), /total/);
   assert.throws(() => normalizeOverview({ goal: "g", groups: [{ ...group, title: " " }] }), /title/);
 });
 
@@ -666,20 +696,21 @@ test("P1.3 parked workers display as waiting across displayStatus, statusBar, wi
   ]);
 });
 
-test("work counts as done only for a verified current head or a nonempty finished overview, and done is checked before any alert", () => {
+test("work counts as done only for a verified current head or a nonempty list of finished required tasks, and done is checked before any alert", () => {
   const ping = board([1, "coordinator", "@verifier please check"]);
   const verifiedPass = [{ id: "v1", sha: "2222222", verifier: "verifier", verdict: "pass" as const, summary: "ok", at: "t" }];
   // A pass with no integration head says nothing about current work: the ping stays.
   assert.equal((stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, verifications: verifiedPass }) as Stall).sig, "mention:verifier:1");
   assert.equal(stallRules({ workers: [{ name: "verifier", status: "waiting", joined: 0 }], messages: ping, sequence: 1, coordinatorLastReadSeq: 1, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), verifications: verifiedPass }).get("verifier")?.[0], "unanswered: #1");
-  // A valid 0/0 overview is not done.
-  assert.equal((stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, overview: { goal: "g", groups: [{ id: "a", title: "A", done: 0, total: 0 }] } }) as Stall).sig, "mention:verifier:1");
-  // A finished overview wins over unread worker posts and loops.
-  const done = { goal: "g", groups: [{ id: "a", title: "A", done: 1, total: 1 }] };
+  // No required task is not done: an empty list and a list of optional tasks prove nothing.
+  assert.equal((stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, tasks: [] }) as Stall).sig, "mention:verifier:1");
+  assert.equal((stall({ messages: ping, sequence: 1, coordinatorLastReadSeq: 1, tasks: [task("t1", { status: "open", required: false })] }) as Stall).sig, "mention:verifier:1");
+  // Finished required tasks win over unread worker posts and loops.
+  const done = [task("t1", { status: "done" })];
   const unread = board([1, "builder", "finished"], [2, "coordinator", "@verifier please check"]);
-  assert.equal(stall({ messages: unread, sequence: 2, overview: done }), "dormant");
+  assert.equal(stall({ messages: unread, sequence: 2, tasks: done }), "dormant");
   const looping = [{ name: "builder", status: "working" as const, joined: 0, loop: { tool: "bash", count: 3, from: 1 } }];
   assert.notEqual(stall({ workers: looping, messages: ping, sequence: 1, coordinatorLastReadSeq: 1 }), "dormant");
-  assert.equal(stall({ workers: looping, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, overview: done }), "dormant");
-  assert.equal(stallRules({ workers: looping, messages: unread, sequence: 2, coordinatorLastReadSeq: 0, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), overview: done }).size, 0);
+  assert.equal(stall({ workers: looping, messages: ping, sequence: 1, coordinatorLastReadSeq: 1, tasks: done }), "dormant");
+  assert.equal(stallRules({ workers: looping, messages: unread, sequence: 2, coordinatorLastReadSeq: 0, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set(), tasks: done }).size, 0);
 });

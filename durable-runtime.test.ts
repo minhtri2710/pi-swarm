@@ -1157,18 +1157,83 @@ test("overview replaces the swarm's overview, is stored in the board doc, and a 
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const ctx = { ...context(`memory-${crypto.randomUUID()}`), hasUI: false, ui: { setStatus: () => {} }, modelRegistry: { getAll: () => [], getProvider: () => undefined } };
   try {
-    const first = await tools.swarm.execute("id", { action: "overview", goal: "ship\u001b[2J it", subtitle: "phase 1", groups: [{ id: "build", title: "Build", done: 1, total: 4, assignees: ["lead", "lead"] }] }, undefined, undefined, ctx);
+    const first = await tools.swarm.execute("id", { action: "overview", goal: "ship\u001b[2J it", subtitle: "phase 1", groups: [{ id: "build", title: "Build" }] }, undefined, undefined, ctx);
     assert.doesNotMatch(first.content[0].text, /\u001b/);
-    assert.match(first.content[0].text, /1 of 4 tasks done/);
+    assert.match(first.content[0].text, /0 of 0 tasks done/);
     const runtime = await getDurableRuntime(ctx, "pi-swarm");
     const stored = (await snapshot(runtime)).overview!;
     assert.doesNotMatch(stored.goal, /\u001b/);
-    assert.deepEqual({ ...stored, goal: "" }, { goal: "", subtitle: "phase 1", groups: [{ id: "build", title: "Build", done: 1, total: 4, assignees: ["lead"] }] });
-    await assert.rejects(tools.swarm.execute("id", { action: "overview", goal: "x", groups: [{ id: "a", title: "A", done: 5, total: 2 }] }, undefined, undefined, ctx), /done/);
+    assert.deepEqual({ ...stored, goal: "" }, { goal: "", subtitle: "phase 1", groups: [{ id: "build", title: "Build" }] });
+    await assert.rejects(tools.swarm.execute("id", { action: "overview", goal: "x", groups: [{ id: "a", title: " " }] }, undefined, undefined, ctx), /title/);
     assert.equal((await snapshot(runtime)).overview?.goal, stored.goal);
     await tools.swarm.execute("id", { action: "overview", goal: "next", groups: [] }, undefined, undefined, ctx);
     assert.deepEqual((await snapshot(runtime)).overview, { goal: "next", groups: [] });
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
+test("the task action creates tasks for workers, tells each owner, and drives the overview's counts and the finish gate", async () => {
+  const { default: swarm } = await import("./index.ts"); const { snapshot, Swarm } = await import("./swarm-state.ts"); const { openRequiredTasks, overviewOf } = await import("./swarm-utils.ts");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), hasUI: false, ui: { setStatus: () => {} }, modelRegistry: { getAll: () => [], getProvider: () => undefined } };
+  const run = (params: object) => tools.swarm.execute("id", params, undefined, undefined, ctx);
+  try {
+    await assert.rejects(run({ action: "task", items: [{ id: "t1", title: "x", group: "build", owner: "lead" }] }), /overview/);
+    await run({ action: "overview", goal: "ship", groups: [{ id: "build", title: "Build" }, { id: "docs", title: "Docs" }] });
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Lead", model: "m", thinking: "off", brief: "b", conversationId: 0, submissionId: 0, status: "waiting" }); }, BACKGROUND_CONTEXT);
+    await assert.rejects(run({ action: "task", items: [{ id: "t1", title: "x", group: "build", owner: "ghost" }] }), /not a worker/);
+    await run({ action: "task", items: [{ id: "t1", title: "Parse", group: "build", owner: "lead" }, { id: "t2", title: "Guide", group: "docs", owner: "lead", required: false }] });
+    const state = await snapshot(runtime);
+    assert.deepEqual(state.tasks!.map((item) => [item.id, item.owner, item.status, item.required]), [["t1", "Lead", "open", true], ["t2", "Lead", "open", false]]);
+    assert.match(state.messages.at(-1)!.text, /^@Lead tasks:\nt1 · build · open · @Lead · Parse/);
+    assert.deepEqual(overviewOf(state.overview, state.tasks)!.groups.map((group) => [group.id, group.done, group.total]), [["build", 0, 1], ["docs", 0, 1]]);
+    assert.deepEqual(openRequiredTasks(state).map((item) => item.id), ["t1"]);
+    await run({ action: "task", items: [{ id: "t1", status: "done" }] });
+    const done = await snapshot(runtime);
+    assert.deepEqual(overviewOf(done.overview, done.tasks)!.groups.map((group) => group.done), [1, 0]);
+    assert.deepEqual(openRequiredTasks(done), []);
+    // The overview cannot drop a group that holds tasks.
+    await assert.rejects(run({ action: "overview", goal: "ship", groups: [{ id: "build", title: "Build" }] }), /docs/);
+    assert.equal((await snapshot(runtime)).overview?.groups.length, 2);
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
+test("a worker sets the status of its own tasks only, and sees them in its status", async () => {
+  const { Harness, createRegistry, MemoryStorage } = await import("@earendil-works/pi-durable");
+  const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const { createSwarmExtension } = await import("./board.ts"); const { Swarm, snapshot } = await import("./swarm-state.ts");
+  const faux = fauxProvider(), models = createModels();
+  models.setProvider(faux.provider);
+  const ref: any = {}, board = createSwarmExtension(ref), registry = createRegistry();
+  registry.install(board);
+  const harness = await Harness.open(new MemoryStorage(), { models: () => models, registry }, BACKGROUND_CONTEXT);
+  ref.value = { harness, registry, models, settling: new Set() };
+  harness.resume();
+  const model = faux.getModel();
+  const spawn = () => harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [board] } }, BACKGROUND_CONTEXT);
+  const [scout, coder] = [await spawn(), await spawn()];
+  await harness.commit(async (tx) => {
+    const doc = await tx.doc(Swarm);
+    doc.workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: scout.id, submissionId: 0, status: "waiting" }, { id: "w2", name: "Coder", model: "m", thinking: "off", brief: "b", conversationId: coder.id, submissionId: 0, status: "waiting" });
+    doc.tasks = [{ id: "t1", title: "Map", group: "g", owner: "Scout", status: "open", required: true }, { id: "t2", title: "Build", group: "g", owner: "Coder", status: "open", required: true }];
+  }, BACKGROUND_CONTEXT);
+  const turn = async (conversation: typeof scout, calls: object[]) => {
+    faux.setResponses([...calls.map((call) => fauxAssistantMessage(fauxToolCall("swarm", call as any), { stopReason: "toolUse" })), fauxAssistantMessage("ok")]);
+    await (await conversation.submit({ type: "input", content: "go" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+    return JSON.stringify((await conversation.context(BACKGROUND_CONTEXT)).messages);
+  };
+  const seen = await turn(scout, [{ action: "task", taskId: "t2", taskStatus: "done" }, { action: "task", taskId: "nope", taskStatus: "done" }]);
+  assert.match(seen, /Task t2 belongs to Coder/);
+  assert.match(seen, /No task nope; yours: t1/);
+  assert.deepEqual((await snapshot(ref.value)).tasks!.map((item) => item.status), ["open", "open"]);
+  const own = await turn(scout, [{ action: "task", taskId: "t1", taskStatus: "review" }, { action: "status" }]);
+  assert.match(own, /t1 · g · review · @Scout · Map/);
+  assert.match(own, /Your tasks:/);
+  assert.doesNotMatch(own, /Your tasks:[^"]*t2 ·/);
+  assert.deepEqual((await snapshot(ref.value)).tasks!.map((item) => item.status), ["review", "open"]);
+  await harness.close(BACKGROUND_CONTEXT);
 });
 
 test("a post that finds a parked wait already ended keeps the entry that holds earlier posts, so its cancel still hands them over", async () => {
@@ -1639,7 +1704,7 @@ test("a blind worker sees only its brief and posts naming it: not @all, not its 
     await post("@all builders: done");
     assert.ok((await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT))!.waiters.some((waiter) => waiter.conversationId === worker.id && !waiter.returned), "@all does not end a blind wait");
     await post("@check-1 also run npm test");
-    await until(async () => /"done"/.test(await seen()));
+    await until(async () => /"text":"done"/.test(await seen()));
     const text = await seen();
     assert.match(text, /#3 coordinator: @check-1 verify abc123/);
     assert.match(text, /also run npm test/);
