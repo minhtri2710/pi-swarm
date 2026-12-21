@@ -3080,6 +3080,8 @@ test("verify keeps HEAD at the commit, gives the checkout private copies of link
     const wrote = await runChecksAt(repo, first, ["test -L node_modules/.bin/pkg && test ! -L node_modules/abs-dep && test ! -L node_modules/rel-dep && echo x > node_modules/abs-dep/index.js && echo y > node_modules/rel-dep/index.js"]);
     assert.equal(wrote[0]!.exitCode, 0, wrote[0]!.outputTail);
     assert.equal(await readFile(join(local, "index.js"), "utf8"), "local\n");
+    // A check that moves HEAD, even to another commit with a clean status, fails the verify.
+    await assert.rejects(runChecksAt(repo, first, ["git checkout -q --detach main", "true"]), /check moved HEAD: git checkout -q --detach main/);
     // A link that cannot be read fails closed, and so does one leading back into what is being copied.
     await symlink(join(root, "missing"), join(repo, "node_modules", "gone"));
     await assert.rejects(runChecksAt(repo, first, ["true"]), /node_modules link .*gone cannot be read/);
