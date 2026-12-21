@@ -3058,7 +3058,7 @@ test("verify keeps HEAD at the commit, gives the checkout private copies of link
   const { join } = await import("node:path");
   const { runChecksAt } = await import("./swarm-git.ts");
   const { verifyCommit } = await import("./board.ts");
-  const { Swarm } = await import("./swarm-state.ts");
+  const { Swarm, MAX_POST_LENGTH } = await import("./swarm-state.ts");
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-swarm-links-")));
   const repo = join(root, "app"), local = join(root, "local-dep");
   const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...args], { cwd: repo, encoding: "utf8" }).trim();
@@ -3109,6 +3109,9 @@ test("verify keeps HEAD at the commit, gives the checkout private copies of link
     assert.equal((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.verifications!.at(-1)!.summary, "both pass");
     // A summary that would leave no room for the checks is refused before anything runs.
     await assert.rejects(verifyCommit(runtime, { verifier: "coordinator", home: repo, args: { sha: first, verdict: "fail", summary: "x".repeat(7990), checks: ["true"] } }), /summary and its checks exceed/);
+    // A text-only fail has no list, so a summary of the full post length is kept whole.
+    const textOnly = await verifyCommit(runtime, { verifier: "coordinator", home: repo, args: { sha: first, verdict: "fail", summary: "y".repeat(MAX_POST_LENGTH) } });
+    assert.equal(textOnly.message.text.length, MAX_POST_LENGTH);
   } finally {
     await closeDurableRuntime(ctx, "pi-swarm");
     await rm(`${repo}.swarm-worktrees`, { recursive: true, force: true });

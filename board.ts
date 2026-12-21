@@ -551,7 +551,7 @@ export async function verifyCommit(runtime: DurableRuntime, input: { verifier: s
   if (args.verdict === "pass" && !commands.length) throw new Error("A pass needs checks: the commands (test, typecheck, lint, build) the runtime runs in a clean checkout of the commit");
   if (commands.length > MAX_CHECKS) throw new Error(`verify runs at most ${MAX_CHECKS} checks (got ${commands.length})`);
   // The post lists every check after the summary; refused before anything runs when that cannot fit.
-  const room = summary.length + commands.reduce((total, command) => total + ranLine(command).length + CHECK_LINE_ROOM, "\nChecks the runtime ran:".length);
+  const room = !commands.length ? summary.length : summary.length + commands.reduce((total, command) => total + ranLine(command).length + CHECK_LINE_ROOM, "\nChecks the runtime ran:".length);
   if (room > MAX_POST_LENGTH) throw new Error(`A verification summary and its checks exceed ${MAX_POST_LENGTH} characters (about ${room}); shorten the summary or the commands`);
   const state = await snapshot(runtime);
   const repo = await verifyRepo(state, input, signal);
