@@ -545,7 +545,7 @@ export function modelFamily(spec: string): string {
   return provider || id;
 }
 /** Provider prefix of a `provider/id` model spec. */
-const providerOfSpec = (spec: string) => {
+export const providerOfSpec = (spec: string) => {
   const slash = spec.indexOf("/");
   return slash > 0 ? spec.slice(0, slash) : spec;
 };

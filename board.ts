@@ -7,7 +7,7 @@ import { processState } from "@minhtri2710/pi-durable-shared/process-state";
 import { fallbackModel, isTransientModelError, readLevels, reportModelFallback, TASK_LEVELS } from "@minhtri2710/pi-durable-shared/levels";
 import { codemodeSection as codemodeSectionFor } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { syncRuntimeModels, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
-import { boardBatch, boardLine, boardRow, boardView, reaches, describeFailure, displayStatus, evaluateStall, hasEvidenceSource, inferPostKind, loopOf, modelFamily, toolOutcomes, verificationBadge, verificationStatus, mentions, mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, type BoardMessage, type Loop, type PostMeta, type PostSource, type Stall, type VerificationRecord } from "./swarm-utils.ts";
+import { boardBatch, boardLine, boardRow, boardView, reaches, describeFailure, displayStatus, evaluateStall, hasEvidenceSource, inferPostKind, loopOf, modelFamily, providerOfSpec, toolOutcomes, verificationBadge, verificationStatus, mentions, mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, type BoardMessage, type Loop, type PostMeta, type PostSource, type Stall, type VerificationRecord } from "./swarm-utils.ts";
 import { BoardPosted, MAX_MESSAGES, type RuntimeRef, SHA_RE, Swarm, type SwarmState, type WaitCheckpoint, type Waiter, Waiters, type WorkerRecord, snapshot, stateSchema, waitMs } from "./swarm-state.ts";
 import { refreshIntegration } from "./swarm-git.ts";
 
@@ -561,5 +561,4 @@ export async function settleWorker(runtime: DurableRuntime, worker: WorkerRecord
     runtime.settling.delete(submissionId);
   }
 }
-/** Provider prefix of a `provider/id` model spec. */
-export const providerOfSpec = (spec: string) => { const idx = spec.indexOf("/"); return idx > 0 ? spec.slice(0, idx) : spec; };
+
