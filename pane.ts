@@ -2,7 +2,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getTerminalColorMode, Input, matchesKey, replaceControlCharacters, truncateToWidth, visibleWidth, wrapTextWithAnsi, type KeybindingsManager } from "@earendil-works/pi-tui";
 import { DIAGRAM_FALLBACK, drawGraph } from "./graph.ts";
 import { formatElapsed } from "@minhtri2710/pi-durable-shared/status";
-import { MEMBER_BEE_WIDTH, renderHeaderBee, renderMemberBee, type MemberBeeState } from "./sprites.ts";
+import { MEMBER_BEE_WIDTH, renderMemberBee, type MemberBeeState } from "./sprites.ts";
 import { contextLevel, contextPercent, formatClock, formatCost, formatRelativeAge, formatTokens, reaches, sumUsage, usageText, type SwarmOverview, type WorkerUsage } from "./swarm-utils.ts";
 
 
@@ -63,7 +63,7 @@ export function mentionGraph(messages: readonly Pick<PaneMessage, "workerId" | "
   return [...counts.values()].sort((a, b) => b.count - a.count || a.from.localeCompare(b.from) || a.to.localeCompare(b.to));
 }
 export const COORDINATOR = "coordinator";
-const CARD_WIDTH = 32, CARD_GAP = 1, BAR_WIDTH = 10, REPLAY_STEP_MS = 500;
+const CARD_WIDTH = 39, CARD_GAP = 1, BAR_WIDTH = 10, REPLAY_STEP_MS = 500;
 /** Lines the message needs past its text before the posts list takes the rest of the free height. */
 const MESSAGE_SLACK = 2;
 /** Lines the posts and the message need to be of any use; the overview and the roster give way before them. */
@@ -399,7 +399,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
     /** Lines a card takes: a fifth for the usage while the details show and a worker has one. */
     const cardLines = () => showDetails && view.workers.some((worker) => worker.usage) ? 5 : 4;
     /**
-     * A card is the bee's two rows beside the name and status, then under the name the member's own model and what it
+     * A card is the bee's four rows beside the name, the status, the member's own model and what it
      * last did (its error, why it is parked, or when it posted), then its usage while the details show.
      */
     const cardOf = (member: Member, active: boolean): string[] => {
@@ -420,8 +420,8 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
       return [
         `${sprite[0]} ${active && chosen ? fg("accent", name) : chosen ? fg("text", name) : fg("muted", name)}`,
         `${sprite[1]} ${fg(color, `${mark} ${label}`)}${elapsed ? fg("dim", elapsed) : ""}`,
-        `${indent} ${fg("dim", clip(member.model ? flat(shortModel(member.model)) : "", textWidth))}`,
-        `${indent} ${detail}`,
+        `${sprite[2]} ${fg("dim", clip(member.model ? flat(shortModel(member.model)) : "", textWidth))}`,
+        `${sprite[3]} ${detail}`,
         ...(cardLines() === 5 ? [member.worker?.usage ? `${indent} ${usageLine(member.worker.usage, textWidth, fg)}` : ""] : []),
       ];
     };
@@ -559,7 +559,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         const waiting = view.workers.reduce((count, worker) => count + worker.parked.length, 0);
 
         const list = posts(), at = postIndex(list), post = list[at];
-        const bee = renderHeaderBee(mode, all.every((member) => member.state === "waiting" || member.state === "stopped"));
+        const bee = renderMemberBee({ state: all.every((member) => member.state === "waiting" || member.state === "stopped") ? "waiting" : "working", isCoordinator: true }, mode);
         const heading = fg("accent", `Swarm board${view.title ? ` "${flat(view.title)}"` : ""}`) + fg("dim", ` · ${view.messages.length} posts · follow: ${follow ? "on" : "off"}`);
         // The title beside the bee's body, below its crown; then the verification and any approvals waiting.
         // One integration per repository, side by side on the verification row.

@@ -214,7 +214,7 @@ test("the board spans the width with rules and no side borders, shows the overvi
     assert.match(screen, /○ Verify\s+━{2}─{8} 1\/5\s+Coder failed/);
     assert.match(screen, /Roster · 3 members\s*$/m);
     assert.match(screen, /♛ coordinator[^\n]*Scout[^\n]*Coder/);
-    assert.match(screen, /^\s+opus\s+off\s+off\s*$/m, "each card shows its member's model without the provider");
+    assert.match(screen.replace(/[▀▄█]/g, " "), /^\s+opus\s+off\s+off\s*$/m, "each card shows its member's model without the provider");
     assert.match(hintOf(pane.render(120)), /z zoom · i details/);
     pane.handleInput("i");
     pane.handleInput("i");

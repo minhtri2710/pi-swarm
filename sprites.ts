@@ -28,63 +28,77 @@ export function render(pixels: readonly string[], palette: Palette, mode: Termin
   return rows;
 }
 
-const HEADER_BEE = [
-  "........C.C.C",
-  "........CCJCC",
-  "..WWW...YYYY.",
-  ".WWWWW.YYEYYY",
-  "..WW.YYYYYYYY",
-  ".TYKYKYKYYYY.",
-  "..SKSKSKSSS..",
-  "...K...K.....",
+/**
+ * The keys of a bee's pixels: O outline; H L Y S its body from the lit top left to the shaded belly; k K a stripe in light
+ * and in shade; V W w a wing's glint, pane and edge; E the eye's lid line, e its glint, F the rest of an open eye; P the
+ * blush; C c J the crown, its band and its jewel; A the antennae.
+ */
+const QUEEN = [
+  ".....ww...ww............",
+  "....wVVw.wVVw.C..C..C...",
+  "....wVWWwwVWWwCC.C.CC...",
+  "....wVWWWwVWWwCCCJCCC...",
+  "....wWWWWwVWWwccccccc...",
+  ".....wwWWwWWwOOHHHLOO...",
+  "....OOwwwwwwOHHHLLLLLO..",
+  "...OkkHLLkkOHHLLLLLLYYO.",
+  "..OHLkkLLkkOLLLLLYYeFYO.",
+  "OOOLLKKLYKKOLLLYYYYEEYO.",
+  "OOLLLKKYYKKOLYYYYYYFFYO.",
+  "..OYYKKYYKKOYYYYYYYYPPO.",
+  "..OYYKKYYKKSOYYYYSSSSSO.",
+  "...OKKYSSKKSOYYSSSSSSO..",
+  "....OOSSKKSSOOOSSSSOO...",
+  "......OOOOOO...OOOO.....",
 ];
-const GOLD = rgb(255, 200, 40), CROWN = rgb(255, 225, 90), JEWEL = rgb(220, 40, 60), WING = rgb(205, 235, 250), DARK = rgb(45, 32, 20), EYE = rgb(255, 255, 255);
-const GRAY = rgb(120, 120, 120), DIM_GRAY = rgb(70, 70, 70), LIGHT_GRAY = rgb(160, 160, 160);
+const WORKER = [
+  "..ww.ww..A..A.",
+  ".wVWwVWw..A.A.",
+  ".wWWwWWwOOOOO.",
+  "..wwOwwOHHLLYO",
+  ".OLkLkLOLLYeFO",
+  "OOLKYKYOLYYEEO",
+  ".OYKSKSOYYYPSO",
+  "..OOOOO.OOOOO.",
+];
+const COORDINATOR = ["..ww.ww.C.C.C.", ".wVWwVWwCCJCC.", ...WORKER.slice(2)];
+
+const DARK = rgb(44, 28, 26), GRAY = rgb(120, 120, 126);
+const CROWN = { C: rgb(255, 226, 110), c: rgb(206, 140, 36), J: rgb(224, 50, 84) };
+const WINGS = { V: rgb(240, 250, 255), W: rgb(186, 212, 240), w: rgb(120, 146, 190) };
+/** A bee's colours from its outline, its four body tones (lit to shaded) and its stripe in light; the eye open or closed. */
+const bee = (outline: Color, [H, L, Y, S]: readonly [Color, Color, Color, Color], k: Color, asleep: boolean): Palette =>
+  ({ ...WINGS, ...CROWN, O: outline, A: outline, H, L, Y, S, k, K: DARK, P: rgb(250, 140, 120), E: DARK, e: asleep ? Y : rgb(255, 255, 255), F: asleep ? Y : DARK });
+const GOLD = [rgb(255, 244, 190), rgb(255, 220, 96), rgb(246, 184, 46), rgb(196, 112, 30)] as const;
 const ZZZ = rgb(150, 160, 190);
-const shade = (color: Color) => color.kind === "rgb" ? rgb(Math.round(color.r * 0.6), Math.round(color.g * 0.6), Math.round(color.b * 0.6)) : color;
 
 /** Columns and rows of `renderHeaderBee`. */
-export const HEADER_BEE_WIDTH = HEADER_BEE[0]!.length, HEADER_BEE_HEIGHT = HEADER_BEE.length / 2;
-/**
- * The header bee, a queen: gold with dark stripes, a shaded belly, light wings and a crown with a red jewel.
- * Asleep, its eye closes and a `Z` sits in the top left corner, which the crown and wings leave empty.
- */
+export const HEADER_BEE_WIDTH = QUEEN[0]!.length, HEADER_BEE_HEIGHT = QUEEN.length / 2;
+/** The header bee, a queen with a jewelled crown. Asleep, her eye is closed and a `z` and a `Z` rise to the top right corner. */
 export function renderHeaderBee(mode: TerminalColorMode, sleeping = false): string[] {
-  const palette: Palette = { Y: GOLD, S: shade(GOLD), K: DARK, T: DARK, W: WING, C: CROWN, J: JEWEL, E: sleeping ? DARK : EYE };
-  return render(HEADER_BEE, palette, mode, sleeping ? [{ row: 0, col: 0, char: "Z", color: ZZZ }] : []);
+  return render(QUEEN, bee(rgb(92, 44, 28), GOLD, rgb(88, 46, 40), sleeping), mode, sleeping ? [{ row: 0, col: HEADER_BEE_WIDTH - 1, char: "Z", color: ZZZ }, { row: 1, col: HEADER_BEE_WIDTH - 2, char: "z", color: ZZZ }] : []);
 }
 
 /** What a member is doing, as its sprite shows it. */
 export type MemberBeeState = "working" | "waiting" | "approval" | "paused" | "failed" | "stopped";
-/** Column 0 of the top row stays empty for the `z` of a member that waits; the coordinator wears a crown over its head. */
-const MEMBER_BEE = [
-  "..WW.W.",
-  ".YKYKYE",
-  "TYKYKYY",
-  "..SKSK.",
-];
-const COORDINATOR_BEE = ["..WWCJC", ...MEMBER_BEE.slice(1)];
 /** Columns and rows of `renderMemberBee`. */
-export const MEMBER_BEE_WIDTH = MEMBER_BEE[0]!.length, MEMBER_BEE_HEIGHT = MEMBER_BEE.length / 2;
-
-const stripeOf = (state: MemberBeeState) => {
-  if (state === "approval") return rgb(255, 150, 0);
-  if (state === "paused") return rgb(110, 130, 220);
-  return state === "failed" ? rgb(225, 45, 45) : DARK;
+export const MEMBER_BEE_WIDTH = WORKER[0]!.length, MEMBER_BEE_HEIGHT = WORKER.length / 2;
+const MEMBER_BEES: Record<MemberBeeState, Palette> = {
+  working: bee(rgb(92, 44, 28), GOLD, rgb(88, 46, 40), false),
+  waiting: bee(rgb(82, 44, 24), [rgb(215, 180, 135), rgb(178, 136, 92), rgb(140, 98, 44), rgb(96, 62, 24)], rgb(78, 48, 38), true),
+  approval: bee(rgb(110, 40, 10), [rgb(255, 222, 170), rgb(255, 168, 70), rgb(255, 128, 20), rgb(190, 74, 10)], rgb(90, 50, 34), false),
+  paused: bee(rgb(34, 40, 110), [rgb(206, 226, 255), rgb(134, 170, 255), rgb(88, 118, 236), rgb(52, 66, 168)], rgb(56, 56, 96), true),
+  failed: bee(rgb(96, 12, 28), [rgb(255, 200, 190), rgb(255, 112, 104), rgb(226, 50, 56), rgb(150, 24, 44)], rgb(90, 36, 40), false),
+  stopped: { ...bee(rgb(62, 62, 68), [rgb(168, 168, 174), rgb(142, 142, 148), GRAY, rgb(88, 88, 94)], rgb(74, 74, 80), true), V: rgb(150, 150, 156), W: GRAY, w: rgb(84, 84, 90), P: GRAY, C: rgb(168, 168, 174), c: GRAY, J: rgb(88, 88, 94) },
 };
-/** A waiting member's bee is a paler gold, so a busy one stands out without a colour per name. */
-const bodyOf = (state: MemberBeeState) => state === "waiting" ? shade(GOLD) : GOLD;
+/** What rises from a bee's top right corner: it dozes, or asks for its person. */
+const CORNER: Partial<Record<MemberBeeState, Pick<Overlay, "char" | "color">>> = { waiting: { char: "z", color: ZZZ }, approval: { char: "!", color: rgb(255, 210, 60) } };
 /**
- * A member's bee, `MEMBER_BEE_WIDTH` columns by 2 rows, coloured by its state alone: gold while busy, a paler gold
- * with a `z` in the top left corner while it waits, amber stripes for an approval request, blue for a quota pause,
- * red only for a failure, gray once stopped. The coordinator wears a crown.
+ * A member's bee, coloured by its state alone: gold while it works, a dull brown dozing with a `z` while it waits, orange
+ * with a `!` for an approval, blue and asleep for a quota pause, red for a failure, gray once stopped. The coordinator
+ * wears a crown in place of antennae.
  */
 export function renderMemberBee(member: { state: MemberBeeState; isCoordinator: boolean }, mode: TerminalColorMode): string[] {
-  const { state } = member;
-  const body = bodyOf(state);
-  const stripe = stripeOf(state);
-  const palette: Palette = state === "stopped"
-    ? { Y: GRAY, S: DIM_GRAY, K: DIM_GRAY, T: DIM_GRAY, W: LIGHT_GRAY, E: LIGHT_GRAY, C: LIGHT_GRAY, J: DIM_GRAY }
-    : { Y: body, S: shade(body), K: stripe, T: stripe, W: WING, E: EYE, C: CROWN, J: JEWEL };
-  return render(member.isCoordinator ? COORDINATOR_BEE : MEMBER_BEE, palette, mode, state === "waiting" ? [{ row: 0, col: 0, char: "z", color: ZZZ }] : []);
+  const corner = CORNER[member.state];
+  return render(member.isCoordinator ? COORDINATOR : WORKER, MEMBER_BEES[member.state], mode, corner ? [{ row: 0, col: MEMBER_BEE_WIDTH - 1, ...corner }] : []);
 }
