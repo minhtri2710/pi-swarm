@@ -1616,6 +1616,92 @@ test("a worker whose run fails on its model with a transient error goes on in th
   } finally { stopFallbacks(); unregister(); await on.session_shutdown({ reason: "quit" }, ctx); }
 });
 
+/** A swarm whose workers answer from a script on two models of one level; the coordinator's follow-ups land in `sent`. */
+async function failingSwarm(replies: (string | "ok")[]) {
+  const { registerLevelsProvider } = await import("@minhtri2710/pi-durable-shared/levels");
+  const { fauxProvider, fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  const { snapshot } = await import("./swarm-state.ts");
+  const s = await swarmOn();
+  const faux = fauxProvider({ models: [{ id: "m1" }, { id: "m2" }] }), provider = faux.getModel().provider, used: string[] = [];
+  Object.assign(s.ctx.modelRegistry, { getAll: () => faux.models, find: (_provider: string, id: string) => faux.getModel(id), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple });
+  const unregister = registerLevelsProvider(() => ({ medium: [{ model: `${provider}/m1` }, { model: `${provider}/m2` }] }));
+  // Each reply is held until the test lets it go, so a failure lands before or during a wait as the test says.
+  const gates: (() => void)[] = [];
+  faux.setResponses(replies.map((reply) => { const gate = new Promise<void>((resolve) => gates.push(resolve)); return async (_context: unknown, _options: unknown, _state: unknown, model: { id: string }) => { await gate; used.push(model.id); return reply === "ok" ? fauxAssistantMessage("done") : fauxAssistantMessage("", { stopReason: "error", errorMessage: reply }); }; }) as never);
+  await s.swarmCall({ action: "add", name: "Judge", brief: "check it", model: `${provider}/m1` });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm");
+  const status = async (wanted: string) => {
+    const deadline = Date.now() + 5000;
+    for (;;) { const worker = (await snapshot(runtime)).workers[0]!; if (worker.status === wanted || Date.now() > deadline) { assert.equal(worker.status, wanted); return worker; } await new Promise((resolve) => setTimeout(resolve, 10)); }
+  };
+  const wait = async (params: object = {}) => { const started = Date.now(), result = await s.swarmCall({ action: "wait", timeoutMs: 100, ...params }); return { text: result.content[0].text as string, ms: Date.now() - started }; };
+  return { ...s, runtime, used, status, wait, release: (count = 1) => { for (const open of gates.splice(0, count)) open(); }, shutdown: async () => { unregister(); await s.shutdown(); } };
+}
+const QUOTA_ERROR = "insufficient_quota: You exceeded your current quota";
+
+test("a coordinator's wait ends at once, naming the worker and why, when it pauses with no model left; a model switch is no failure", async (t) => {
+  const s = await failingSwarm([QUOTA_ERROR, QUOTA_ERROR]);
+  t.after(() => s.shutdown());
+  s.on.agent_start({}, s.ctx);
+  // The coordinator waits from its own newest post, as models do, and only for posts naming it.
+  const waited = s.wait({ since: 1, mentionsOnly: true, timeoutMs: 60_000 });
+  s.release();
+  for (let i = 0; i < 500 && !s.used.includes("m1"); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(await Promise.race([waited, new Promise((resolve) => setTimeout(() => resolve("still waiting"), 300))]), "still waiting", "the switch to m2 reports nothing");
+  s.release();
+  const { text, ms } = await waited;
+  assert.ok(ms < 20_000, `returned after ${ms} ms`);
+  assert.match(text, /^#2 monitor \[blocker\]: @coordinator \[paused\] Judge is paused [^\n]*insufficient_quota[^\n]*models tried: \S+\/m1, \S+\/m2, none of their levels left/);
+  assert.equal(text.split("\n").length, 1);
+  assert.deepEqual(s.used, ["m1", "m2"]);
+  // Told once: neither the next wait nor a follow-up repeats it.
+  assert.match((await s.wait()).text, /timed out/);
+  await s.on.agent_settled({}, s.ctx);
+  assert.deepEqual(s.sent, []);
+});
+
+test("a failure from before the wait is returned by it once, even with a later since, and each new failure is told again", async (t) => {
+  const refusal = "400 invalid_request_error: blocked by the provider's content safety policy";
+  const s = await failingSwarm([refusal, refusal]);
+  t.after(() => s.shutdown());
+  s.on.agent_start({}, s.ctx);
+  s.release();
+  const failed = await s.status("failed");
+  // A refusal is not a reason to try another model: the worker keeps its own and the coordinator decides.
+  assert.deepEqual([s.used, failed.model.split("/")[1]], [["m1"], "m1"]);
+  await s.swarmCall({ action: "post", text: "note to self" });
+  const { text, ms } = await s.wait({ since: 3, timeoutMs: 60_000 });
+  assert.ok(ms < 20_000, `returned after ${ms} ms`);
+  assert.match(text, /^#2 monitor \[blocker\]: @coordinator \[failed\] Judge failed [^\n]*content safety policy/);
+  assert.match((await s.wait({ since: 3 })).text, /timed out/);
+  await s.swarmCall({ action: "post", text: "@Judge again" });
+  const second = s.wait({ since: 4, timeoutMs: 60_000 });
+  s.release();
+  assert.match((await second).text, /^#5 monitor [^\n]*Judge failed/);
+  await s.on.agent_settled({}, s.ctx);
+  assert.deepEqual(s.sent, []);
+});
+
+test("a coordinator that does not wait is woken once by a worker's failure, and never by one it stopped", async (t) => {
+  const s = await failingSwarm(["400 bad request", "400 bad request"]);
+  t.after(() => s.shutdown());
+  s.release();
+  await s.status("failed");
+  for (let i = 0; i < 500 && !s.sent.length; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(s.sent.length, 1);
+  assert.match(s.sent[0]!, /from monitor:\n@coordinator \[failed\] Judge failed [^\n]*400 bad request/);
+  assert.match((await s.wait()).text, /timed out/);
+  await s.on.agent_settled({}, s.ctx);
+  assert.equal(s.sent.length, 1);
+  await s.swarmCall({ action: "post", text: "@Judge again" });
+  await s.status("working");
+  await s.swarmCall({ action: "stop", name: "Judge" });
+  s.release();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(s.sent.length, 1);
+  assert.equal((await s.status("stopped")).lastError, undefined);
+});
+
 test("a worker repeating a failing tool call is reported as looping, opens the stall, and the triage lists it and nudges it", async () => {
   const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts"); const { refFor, stallTick } = await import("./board.ts"); const { triageSource, paneSource } = await import("./swarm-view.ts");
   const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
