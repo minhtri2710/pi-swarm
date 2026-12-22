@@ -235,7 +235,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
     let transcript: string[] | undefined, transcriptOf: string | undefined, confirming: string | undefined;
     // The parked call whose whole command is shown for a y/n, its worker, its own scroll, and whether its last line has been on screen.
     let approving: number | undefined, approvingKey: string | undefined, seenEnd = false, commandScroll = 0;
-    let postsRoom = 1, messageRoom = 1, commandRoom = 1, cardsPerRow = 1, rowGap = 0;
+    let postsRoom = 1, messageRoom = 1, commandRoom = 1, cardsPerRow = 1;
     // The post search, the roster's own search, whether the mention graph replaces the body below the header, and
     // whether the details (the monitor, usage and spend) show.
     let query = "", memberQuery = "", graphOn = false, showDetails = false;
@@ -408,8 +408,11 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
       ] : [])];
       return beside(renderMemberBee({ state: sleeping ? "waiting" : "working", isCoordinator: true }, mode), MEMBER_BEE_WIDTH, lines);
     };
-    /** `lines` to the right of a sprite `width` columns wide. */
-    const beside = (sprite: string[], width: number, lines: string[]) => Array.from({ length: Math.max(sprite.length, lines.length) }, (_, index) => `${sprite[index] ?? " ".repeat(width)}${" ".repeat(HEADER_GAP)}${lines[index] ?? ""}`);
+    /** `lines` to the right of a sprite `width` columns wide, the shorter of the two centred on the other. */
+    const beside = (sprite: string[], width: number, lines: string[]) => {
+      const height = Math.max(sprite.length, lines.length), over = Math.floor((height - sprite.length) / 2), above = Math.floor((height - lines.length) / 2);
+      return Array.from({ length: height }, (_, index) => `${sprite[index - over] ?? " ".repeat(width)}${" ".repeat(HEADER_GAP)}${lines[index - above] ?? ""}`);
+    };
 
     /** Lines a card takes: a fifth for the usage while the details show and a worker has one. */
     const cardLines = () => showDetails && view.workers.some((worker) => worker.usage) ? 5 : 4;
@@ -448,8 +451,8 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
     };
     /** The stall monitor's line under the roster title, while the details show: when it last checked; it runs rules, never a model. */
     const monitorRow = () => showDetails && view.monitor ? [fg("dim", `  ◇ monitor · ${view.monitor.lastCheck ? `last check ${formatRelativeAge(view.monitor.lastCheck)}` : "no check yet"}${view.monitor.asleep ? " · asleep until a post" : ""} · rule-based · 0 model calls`)] : [];
-    /** Lines `count` roster rows take. */
-    const rosterHeight = (count: number, inner: number) => { const rows = Math.min(count, rosterRows(inner).length); return Math.max(1, rows * cardLines() + (rows - 1) * rowGap); };
+    /** Lines `count` roster rows take, a blank one between them so no bee touches the next. */
+    const rosterHeight = (count: number, inner: number) => { const rows = Math.min(count, rosterRows(inner).length); return Math.max(1, rows * (cardLines() + 1) - 1); };
     /** Lines the roster takes with `count` rows of cards: its title, the monitor row, the cards and the rule below. */
     const rosterSize = (count: number, inner: number) => 1 + monitorRow().length + rosterHeight(count, inner) + 1;
     const rosterBlock = (count: number, inner: number): string[] => {
@@ -464,7 +467,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
       const out = [section(`Roster · ${all.length} members${waiting ? `, ${waiting} waiting` : ""}${spent}${memberQuery ? ` · matching "${flat(memberQuery)}"` : ""}`, focus === "roster"), ...monitorRow()];
       if (!rows.length) out.push(fg("dim", "  No members match."));
       for (const [index, row] of rows.slice(rosterScroll, rosterScroll + visible).entries()) {
-        if (index && rowGap) out.push("");
+        if (index) out.push("");
         // The cards share the whole width; the columns that do not divide go to the first ones.
         const free = inner - (cardsPerRow - 1) * CARD_GAP, widths = row.map((_, column) => Math.floor(free / cardsPerRow) + (column < free % cardsPerRow ? 1 : 0));
         const cards = row.map((member, column) => cardOf(member, focus === "roster", widths[column]!));
@@ -599,10 +602,11 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         bottom.push(...wrapTextWithAnsi(hint, inner).map(row), rule());
 
         // The full header shows an overview with the board's sections only, and gives way to the small one before a card row or the posts do.
-        rowGap = 0;
         const sections = !asking && !graphOn && !zoom, wantedRows = Math.min(rosterRows(inner).length, 3);
         const full = sections && view.overview && inner >= HEADER_BEE_WIDTH + HEADER_GAP + HEADER_TEXT_MIN ? fullHeader(view.overview, heading, status, sleeping, inner) : undefined;
-        const header = full && height - full.length - 2 - bottom.length - FLEX_MIN >= rosterSize(wantedRows, inner) ? full : smallHeader(heading, status, sleeping, sections);
+        // What the full header leaves the posts and the message; with twice what they need, a blank line sets it off from both rules.
+        const left = full ? height - full.length - 2 - bottom.length - rosterSize(wantedRows, inner) : 0;
+        const header = full && left >= FLEX_MIN ? left >= 2 * FLEX_MIN + 2 ? ["", ...full, ""] : full : smallHeader(heading, status, sleeping, sections);
         const top = [rule(), ...header.map(row), rule()];
         const room = Math.max(4, height - top.length - bottom.length);
         let middle: string[];
@@ -618,8 +622,6 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
           // The roster takes what the posts and the message can spare.
           let cards = wantedRows;
           while (cards > 1 && rosterSize(cards, inner) > room - FLEX_MIN) cards--;
-          // Rows of cards stand apart only when the posts and the message have twice what they need.
-          rowGap = rosterSize(cards, inner) + cards - 1 <= room - 2 * FLEX_MIN ? 1 : 0;
           const upper = [...rosterBlock(cards, inner), DIVIDER];
           const rest = Math.max(4, room - upper.length);
           // The message takes the lines its text needs (all of them once expanded), the posts the rest, so no half stays empty.
