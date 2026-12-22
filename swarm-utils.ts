@@ -288,8 +288,14 @@ export function stallRules(input: StallInput): Map<string, string[]> {
   }
   return rules;
 }
-/** The most post numbers one [stall] note names: the whole list could pass the board's 8000-character limit and the note would never post. */
+/** The most post numbers or task ids one [stall] note names: the whole list could pass the board's 8000-character limit and the note would never post. */
 const MAX_STALL_SEQS = 20;
+/** What an idle swarm still waits for: the tasks only the coordinator can move on, then the other open ones. */
+const openTasksNote = (input: Pick<StallInput, "tasks">): string => {
+  const open = openRequiredTasks(input), review = open.filter((task) => task.status === "review"), rest = open.filter((task) => task.status !== "review");
+  const list = (tasks: readonly SwarmTask[]) => `${tasks.slice(0, MAX_STALL_SEQS).map((task) => task.id).join(", ")}${tasks.length > MAX_STALL_SEQS ? ` and ${tasks.length - MAX_STALL_SEQS} more` : ""}`;
+  return `${review.length ? ` In review, waiting for you: ${list(review)}; set each to done or tell its owner what is missing.` : ""}${rest.length ? ` Still open: ${list(rest)}.` : ""}`;
+};
 /**
  * Whether the swarm is stuck: a worker repeats the same failing tool call (`loop`, even while it works), or nobody works
  * (a worker in a board wait is idle), and either the coordinator has unread posts, a member was named and never answered,
@@ -324,7 +330,7 @@ export function evaluateStall(input: StallInput): Stall | "dormant" | undefined 
     const { worker, ping } = pings[0];
     return { target: worker.name, subject: worker.name, sig: `mention:${worker.name.toLowerCase()}:${ping.seq}`, text: `@${worker.name} [stall] #${ping.seq} names you and has no answer.`, escalate: `@coordinator [stall] ${worker.name} was reminded of #${ping.seq} and still has not answered; steer it (swarm post) or stop it.` };
   }
-  return { target: "coordinator", subject: "coordinator", sig: `idle:${input.sequence}`, text: `@coordinator [stall] no one is working at #${input.sequence}: ${live.map((worker) => `${worker.name} ${displayStatus(worker)}${input.waiting.has(worker.name.toLowerCase()) ? " (waiting)" : ""}`).join(", ")}.` };
+  return { target: "coordinator", subject: "coordinator", sig: `idle:${input.sequence}`, text: `@coordinator [stall] no one is working at #${input.sequence}: ${live.map((worker) => `${worker.name} ${displayStatus(worker)}${input.waiting.has(worker.name.toLowerCase()) ? " (waiting)" : ""}`).join(", ")}.${openTasksNote(input)}` };
 }
 
 export const STALL_REPEAT_TICKS = 3, STALL_MAX_ALERTS = 3, STALL_DORMANT_TICKS = 5;
@@ -520,8 +526,8 @@ export function overview(workers: readonly OverviewWorker[], messages: readonly 
   return [`Overview · ${workers.length} workers · ${counts.map(([name, count]) => `${count} ${name === "approval" ? "awaiting approval" : name}`).join(" · ")}`, ...rows];
 }
 
-/** One line of the overview: `done` of `total` tasks in a group, and the workers on them; counted from the tasks by `overviewOf`. */
-export type SwarmTaskGroup = { id: string; title: string; done: number; total: number; assignees?: string[] };
+/** One line of the overview: `done` of `total` tasks in a group, how many wait for the coordinator's review, and the workers on them; counted from the tasks by `overviewOf`. */
+export type SwarmTaskGroup = { id: string; title: string; done: number; total: number; review?: number; assignees?: string[] };
 /** The coordinator's plan as the board shows it: the goal, and the task groups with their progress. */
 export type SwarmOverview = { goal: string; subtitle?: string; groups: SwarmTaskGroup[] };
 /** What the coordinator stores of the overview: the goal and the groups' names; the counts come from the tasks. */
@@ -553,12 +559,13 @@ export function normalizeOverview(input: { goal?: unknown; subtitle?: unknown; g
   });
   return { goal, ...(subtitle ? { subtitle } : {}), groups };
 }
-/** The overview with each group's `done`, `total` and `assignees` counted from the tasks in it. */
+/** The overview with each group's `done`, `total`, `review` and `assignees` counted from the tasks in it. */
 export function overviewOf(spec: OverviewSpec | undefined, tasks: readonly SwarmTask[] | undefined): SwarmOverview | undefined {
   if (!spec) return undefined;
   return { ...spec, groups: spec.groups.map((group) => {
     const own = (tasks ?? []).filter((task) => task.group === group.id), owners = [...new Set(own.map((task) => task.owner))];
-    return { ...group, done: own.filter((task) => task.status === "done").length, total: own.length, ...(owners.length ? { assignees: owners } : {}) };
+    const review = own.filter((task) => task.status === "review").length;
+    return { ...group, done: own.filter((task) => task.status === "done").length, total: own.length, ...(review ? { review } : {}), ...(owners.length ? { assignees: owners } : {}) };
   }) };
 }
 /** The tasks that must be done before the work is: required and not `done`, in list order. */

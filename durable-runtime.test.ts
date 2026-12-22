@@ -1190,14 +1190,17 @@ test("the task action creates tasks for workers, tells each owner, and drives th
     assert.match(state.messages.at(-1)!.text, /^@Lead tasks:\nt1 · build · open · @Lead · Parse/);
     assert.deepEqual(overviewOf(state.overview, state.tasks)!.groups.map((group) => [group.id, group.done, group.total]), [["build", 0, 1], ["docs", 0, 1]]);
     assert.deepEqual(openRequiredTasks(state).map((item) => item.id), ["t1"]);
-    await run({ action: "task", items: [{ id: "t1", status: "done" }] });
+    const accepted = await run({ action: "task", items: [{ id: "t1", status: "done" }] });
     const done = await snapshot(runtime);
+    assert.equal(done.messages.length, state.messages.length, "a task set to done posts nothing, so it wakes no one");
+    assert.match(accepted.content[0].text, /Notified no workers; 0 required tasks open/);
     assert.deepEqual(overviewOf(done.overview, done.tasks)!.groups.map((group) => group.done), [1, 0]);
     assert.deepEqual(openRequiredTasks(done), []);
     // A task that comes after others is told and returned with them, both when made and when only its status changes.
     const made = await run({ action: "task", items: [{ id: "t3", title: "Ship", group: "build", owner: "lead", dependsOn: ["t1", "t2"] }] });
     assert.match(made.content[0].text, /t3 · build · open · @Lead · Ship · after t1, t2\./);
     const moved = await run({ action: "task", items: [{ id: "t3", status: "in_progress" }] });
+    assert.match((await snapshot(runtime)).messages.at(-1)!.text, /t3 · build · in_progress/, "every other change is posted");
     assert.match(moved.content[0].text, /t3 · build · in_progress · @Lead · Ship · after t1, t2\./);
     assert.deepEqual(moved.details.tasks[0].dependsOn, ["t1", "t2"]);
     // The overview cannot drop a group that holds tasks.

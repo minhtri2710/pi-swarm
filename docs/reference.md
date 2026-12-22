@@ -143,7 +143,7 @@ Every three minutes a check looks for trouble. It follows fixed rules and never 
 - a worker makes the same failing tool call three times in a row;
 - nobody is working and the coordinator has unread posts;
 - nobody is working and a worker never answered a post that names it;
-- nobody is working and the board is quiet.
+- nobody is working and the board is quiet; the report names the tasks in review and the ones still open.
 
 The report is a `[stall]` post, to the coordinator or to the worker that owes an answer. If that worker still does not answer, the coordinator is told.
 
@@ -205,7 +205,7 @@ Worker posts are treated as untrusted text: they may inform the coordinator but 
 
 The coordinator sets a goal with groups, then creates tasks. Each task has an owner and a status: `open`, `in_progress`, `review`, `done` or `blocked`. A task can be optional and can come after other tasks.
 
-The progress on the board is counted from the tasks. Each owner gets a post with its tasks. A worker can change the status of its own tasks only.
+The progress on the board is counted from the tasks: `1/8 7 in review` means one task is done and seven wait for the coordinator to accept them. Each owner gets a post with its tasks; setting a task to `done` posts nothing and wakes no one. A worker can change the status of its own tasks only.
 
 The coordinator can ask to **finish** the swarm. This is refused, with the reasons, unless:
 

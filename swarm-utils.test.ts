@@ -315,6 +315,16 @@ test("a brief names the problem, what it owns and must not touch, and when it is
   for (const part of ["PROBLEM", "OWNS", "MUST NOT TOUCH", "DONE MEANS", "not a step-by-step recipe", "proposal the worker weighs"]) assert.ok(BRIEF_DISCIPLINE.includes(part), part);
 });
 
+test("an idle stall names the required tasks waiting for the coordinator's review and the other open ones, at most 20 of each", () => {
+  const text = (tasks: SwarmTask[]) => (stall({ tasks }) as Stall).text;
+  assert.match(text([task("a", { status: "done" }), task("b", { status: "review" }), task("c", { status: "blocked" }), task("d", { status: "review", required: false })]),
+    /verifier waiting\. In review, waiting for you: b; set each to done or tell its owner what is missing\. Still open: c\.$/);
+  const many = text(Array.from({ length: 200 }, (_, index) => task(`${index}`.padEnd(48, "x"), { status: index % 2 ? "review" : "open" })));
+  assert.equal(many.match(/ and 80 more/g)?.length, 2);
+  assert.ok(many.length < 8000);
+  assert.match(text([]), /verifier waiting\.$/);
+});
+
 test("an overview is trimmed and stripped of control characters", () => {
   const next = normalizeOverview({ goal: "  ship\u001b[2J it ", subtitle: "  ", groups: [{ id: "a", title: "Build\u0007" }, { id: "b", title: "Docs" }] });
   assert.equal(next.goal.includes("\u001b"), false);
@@ -326,9 +336,10 @@ test("an overview is trimmed and stripped of control characters", () => {
 test("the overview's done, total and assignees are counted from the tasks of each group", () => {
   const spec = normalizeOverview({ goal: "g", groups: [{ id: "g1", title: "Core" }, { id: "g2", title: "Docs" }] });
   const tasks = [task("a", { status: "done" }), task("b", { status: "review", owner: "coder" }), task("c", { status: "done", owner: "builder" }), task("d", { group: "g2", status: "blocked" })];
-  assert.deepEqual(overviewOf(spec, tasks)!.groups, [{ id: "g1", title: "Core", done: 2, total: 3, assignees: ["builder", "coder"] }, { id: "g2", title: "Docs", done: 0, total: 1, assignees: ["builder"] }]);
+  assert.deepEqual(overviewOf(spec, tasks)!.groups, [{ id: "g1", title: "Core", done: 2, total: 3, review: 1, assignees: ["builder", "coder"] }, { id: "g2", title: "Docs", done: 0, total: 1, assignees: ["builder"] }]);
   const moved = overviewOf(spec, tasks.map((item) => item.id === "b" ? { ...item, status: "done" as const } : item))!;
   assert.equal(moved.groups[0].done, 3, "a status change moves the count");
+  assert.equal(moved.groups[0].review, undefined);
   assert.deepEqual(overviewOf(spec, undefined)!.groups.map((group) => [group.done, group.total]), [[0, 0], [0, 0]]);
   assert.equal(overviewOf(undefined, tasks), undefined);
 });

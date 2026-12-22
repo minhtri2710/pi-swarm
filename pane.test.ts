@@ -312,6 +312,19 @@ test("the board spans the width with rules and no side borders, shows the overvi
   });
 });
 
+test("the overview tells tasks in review from tasks not started, in the full and the small header", async () => {
+  const view = board();
+  view.overview!.groups[1]!.review = 3;
+  await harness(view).run(async (pane, tui) => {
+    const full = plain(pane.render(120));
+    assert.match(full, /Overview · 4 of 8 tasks done, 3 in review/);
+    assert.match(full, /✓ Build\s+━+ 3\/3\s+Scout/);
+    assert.match(full, /○ Verify\s+━+─+ 1\/5 3 in review\s+Coder failed/);
+    tui.terminal.rows = 20;
+    assert.match(plain(pane.render(120)), /✓ Build 3\/3 · ○ Verify 1\/5 3 in review/);
+  });
+});
+
 test("a card's usage line shows the context bar, the cost and the tokens, and drops the last columns on a narrow card", () => {
   const usage = { input: 12_000, output: 3_400, cost: 0.12, context: 140_000, contextWindow: 200_000 };
   assert.equal(usageLine(usage, 24), "██░70% $0.12 ↑12k↓3.4k");

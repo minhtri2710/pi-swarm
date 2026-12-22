@@ -367,12 +367,15 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource, s
 
     const section = (title: string, active: boolean) => fg(active ? "accent" : "muted", `${active ? "▸" : " "} ${title}`);
 
-    /** The overview's count: `Overview · 4 of 8 tasks done`. */
-    const overviewCount = (overview: SwarmOverview) => `Overview · ${overview.groups.reduce((sum, group) => sum + group.done, 0)} of ${overview.groups.reduce((sum, group) => sum + group.total, 0)} tasks done`;
-    /** A group's mark and `done/total`, green once it is complete. */
+    /** The overview's count: `Overview · 4 of 8 tasks done, 2 in review`. */
+    const overviewCount = (overview: SwarmOverview) => {
+      const sum = (key: "done" | "total" | "review") => overview.groups.reduce((total, group) => total + (group[key] ?? 0), 0), review = sum("review");
+      return `Overview · ${sum("done")} of ${sum("total")} tasks done${review ? `, ${review} in review` : ""}`;
+    };
+    /** A group's mark and `done/total`, green once it is complete, then the tasks that wait for the coordinator's review. */
     const groupMarks = (group: SwarmOverview["groups"][number]) => {
       const complete = group.total > 0 && group.done === group.total, color = complete ? "success" : "muted";
-      return { complete, mark: fg(color, complete ? "✓" : "○"), count: fg(color, `${group.done}/${group.total}`) };
+      return { complete, mark: fg(color, complete ? "✓" : "○"), count: fg(color, `${group.done}/${group.total}`) + (group.review ? fg("warning", ` ${group.review} in review`) : "") };
     };
     /** Each group with its progress track and its workers' states, in as many columns as keep `room` lines and stay readable. */
     const groupLines = (overview: SwarmOverview, width: number, room: number): string[] => {
