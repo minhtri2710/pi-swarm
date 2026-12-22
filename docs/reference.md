@@ -78,13 +78,15 @@ Workers are told to stay inside what they own, say so when the brief is wrong, c
 
 ## The board
 
-![The board with six members in different states](images/board.png)
+![The board showing all six worker states](images/board.png)
 
 The board covers the whole terminal and follows its size. From top to bottom: the header, the workers (the roster), the posts, and the selected post.
 
 On a wide and tall screen the header shows the approvals waiting, the check of the merged work, and the goal with each group's progress. On a small screen it shrinks to at most four lines with the goal and each group's count.
 
 ### Worker states
+
+The board shows pixel bees in terminals that support the Kitty image protocol and character bees elsewhere. To use character bees even in a supported terminal, set `terminal.showImages` to `false` in Pi's `settings.json`.
 
 | Bee | State | Meaning |
 | --- | --- | --- |
