@@ -2,7 +2,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getTerminalColorMode, Input, matchesKey, replaceControlCharacters, truncateToWidth, visibleWidth, wrapTextWithAnsi, type KeybindingsManager } from "@earendil-works/pi-tui";
 import { DIAGRAM_FALLBACK, drawGraph } from "./graph.ts";
 import { formatElapsed } from "@minhtri2710/pi-durable-shared/status";
-import { MEMBER_BEE_WIDTH, renderMemberBee, type MemberBeeState } from "./sprites.ts";
+import { HEADER_BEE_HEIGHT, HEADER_BEE_WIDTH, MEMBER_BEE_WIDTH, renderHeaderBee, renderMemberBee, type MemberBeeState } from "./sprites.ts";
 import { contextLevel, contextPercent, formatClock, formatCost, formatRelativeAge, formatTokens, reaches, sumUsage, usageText, type SwarmOverview, type WorkerUsage } from "./swarm-utils.ts";
 
 
@@ -63,10 +63,13 @@ export function mentionGraph(messages: readonly Pick<PaneMessage, "workerId" | "
   return [...counts.values()].sort((a, b) => b.count - a.count || a.from.localeCompare(b.from) || a.to.localeCompare(b.to));
 }
 export const COORDINATOR = "coordinator";
-const CARD_WIDTH = 39, CARD_GAP = 1, BAR_WIDTH = 10, REPLAY_STEP_MS = 500;
+/** The least a card takes, its bee and a short model name; the cards of a row share the width left over. */
+const CARD_MIN = 32, CARD_GAP = 1, BAR_WIDTH = 10, REPLAY_STEP_MS = 500;
+/** Columns between the header's bee and its text, the least that text needs beside the queen, and a group column's gap and least width. */
+const HEADER_GAP = 2, HEADER_TEXT_MIN = 60, GROUP_GAP = 3, GROUP_MIN = 56;
 /** Lines the message needs past its text before the posts list takes the rest of the free height. */
 const MESSAGE_SLACK = 2;
-/** Lines the posts and the message need to be of any use; the overview and the roster give way before them. */
+/** Lines the posts and the message need to be of any use; the full header and the roster give way before them. */
 const FLEX_MIN = 8;
 /** Stands for a divider rule in a list of body lines. */
 const DIVIDER = "\u0000divider";
@@ -208,7 +211,7 @@ export function usageLine(usage: WorkerUsage, width: number, fg: Fg = (_color, t
 /** The user's configured keys for `id`, as a hint, from the keybindings Pi injects into the pane. */
 export const keys = (keybindings: KeybindingsManager, id: Parameters<KeybindingsManager["getKeys"]>[0]) => keybindings.getKeys(id).join("/");
 /**
- * The swarm board: an overlay with the header, the overview of task groups, the roster of members, the posts and the
+ * The swarm board: an overlay with the header (the overview of task groups in it), the roster of members, the posts and the
  * selected post or transcript, and the approval and stop controls over the selected (or first parked) worker.
  * Tab moves between the roster, posts and message; a/d allow or deny a parked call (a shows the whole command and
  * allows it only once its end was on screen), x then y stops the worker. A "new" rule marks the first post the selected
@@ -232,9 +235,9 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
     let transcript: string[] | undefined, transcriptOf: string | undefined, confirming: string | undefined;
     // The parked call whose whole command is shown for a y/n, its worker, its own scroll, and whether its last line has been on screen.
     let approving: number | undefined, approvingKey: string | undefined, seenEnd = false, commandScroll = 0;
-    let postsRoom = 1, messageRoom = 1, commandRoom = 1, cardsPerRow = 1;
+    let postsRoom = 1, messageRoom = 1, commandRoom = 1, cardsPerRow = 1, rowGap = 0;
     // The post search, the roster's own search, whether the mention graph replaces the body below the header, and
-    // whether the details (the monitor, usage and spend) show; the overview always shows when there is room.
+    // whether the details (the monitor, usage and spend) show.
     let query = "", memberQuery = "", graphOn = false, showDetails = false;
     // The line keys go to while one is open: the post written after @ (posted as `user` on enter), or the post or
     // roster search, which filters on every change. Focus goes to it, so its Input marks the cursor for IME.
@@ -360,53 +363,65 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
 
     const section = (title: string, active: boolean) => fg(active ? "accent" : "muted", `${active ? "▸" : " "} ${title}`);
 
-    const overviewBlock = (groupCap: number, inner: number): string[] => {
-      const overview = view.overview;
-      if (!overview) return [];
-      const done = overview.groups.reduce((sum, group) => sum + group.done, 0), total = overview.groups.reduce((sum, group) => sum + group.total, 0);
-      const out = [fg("muted", `  Overview · ${done} of ${total} tasks done`), "  " + flat(overview.goal)];
-      if (overview.subtitle) out.push("  " + fg("dim", flat(overview.subtitle)));
-      const titleWidth = Math.max(8, Math.min(28, Math.floor(inner / 3)));
-      for (const group of overview.groups.slice(0, groupCap)) {
-        const complete = group.total > 0 && group.done === group.total;
-        const bar = progressBar(group.done, group.total, BAR_WIDTH, complete ? "success" : "accent", fg);
+    /** The overview's count: `Overview · 4 of 8 tasks done`. */
+    const overviewCount = (overview: SwarmOverview) => `Overview · ${overview.groups.reduce((sum, group) => sum + group.done, 0)} of ${overview.groups.reduce((sum, group) => sum + group.total, 0)} tasks done`;
+    /** A group's mark and `done/total`, green once it is complete. */
+    const groupMarks = (group: SwarmOverview["groups"][number]) => {
+      const complete = group.total > 0 && group.done === group.total, color = complete ? "success" : "muted";
+      return { complete, mark: fg(color, complete ? "✓" : "○"), count: fg(color, `${group.done}/${group.total}`) };
+    };
+    /** Each group with its progress track and its workers' states, in as many columns as keep `room` lines and stay readable. */
+    const groupLines = (overview: SwarmOverview, width: number, room: number): string[] => {
+      const { groups } = overview;
+      const columns = Math.max(1, Math.min(Math.floor((width + GROUP_GAP) / (GROUP_MIN + GROUP_GAP)), Math.ceil(groups.length / Math.max(1, room))));
+      const each = Math.floor((width + GROUP_GAP) / columns) - GROUP_GAP, rows = Math.ceil(groups.length / columns);
+      const titleWidth = Math.min(Math.floor(each / 3), Math.max(0, ...groups.map((group) => visibleWidth(flat(group.title))))), bar = Math.max(BAR_WIDTH, Math.min(24, Math.floor(each / 9)));
+      const cells = groups.map((group) => {
+        const { complete, mark, count } = groupMarks(group);
         const who = (group.assignees ?? []).map((name) => {
           const worker = view.workers.find((item) => item.name.toLowerCase() === name.toLowerCase());
           if (!worker) return fg("dim", flat(name));
           const state = workerState(worker), [, label, color] = STATE_LABEL[state];
           return `${fg("muted", flat(name))} ${fg(color, label)}`;
         }).join(fg("dim", ", "));
-        const title = clip(flat(group.title), titleWidth);
-        out.push(`  ${fg(complete ? "success" : "muted", complete ? "✓" : "○")} ${title}${" ".repeat(Math.max(0, titleWidth - visibleWidth(title)))} ${bar} ${fg(complete ? "success" : "muted", `${group.done}/${group.total}`)}${who ? `  ${who}` : ""}`);
-      }
-      if (overview.groups.length > groupCap) out.push(fg("dim", `    +${overview.groups.length - groupCap} more groups`));
-      return out;
-    };
-    /** The overview in two lines, for when the roster needs the room: the count and goal, then every group inline. */
-    const overviewLine = (inner: number): string[] => {
-      const overview = view.overview;
-      if (!overview) return [];
-      const done = overview.groups.reduce((sum, group) => sum + group.done, 0), total = overview.groups.reduce((sum, group) => sum + group.total, 0);
-      const groups = overview.groups.map((group) => {
-        const complete = group.total > 0 && group.done === group.total;
-        return `${fg(complete ? "success" : "muted", complete ? "✓" : "○")} ${flat(group.title)} ${fg(complete ? "success" : "muted", `${group.done}/${group.total}`)}`;
+        return clip(`${mark} ${clip(flat(group.title), titleWidth)} ${progressBar(group.done, group.total, bar, complete ? "success" : "accent", fg)} ${count}${who ? `  ${who}` : ""}`, each);
       });
-      return [clip(`  ${fg("muted", `Overview · ${done} of ${total} tasks done ·`)} ${flat(overview.goal)}`, inner), clip(`  ${groups.join(fg("dim", " · "))}`, inner)];
+      // Down the columns, so the groups keep their order in each.
+      return Array.from({ length: rows }, (_, row) => Array.from({ length: columns }, (_, column) => cells[column * rows + row] ?? "").join(" ".repeat(GROUP_GAP)));
     };
-    /** Lines `overviewBlock` gives for `groupCap` groups. */
-    const overviewSize = (groupCap: number) => view.overview ? 2 + (view.overview.subtitle ? 1 : 0) + Math.min(groupCap, view.overview.groups.length) + (view.overview.groups.length > groupCap ? 1 : 0) : 0;
+    /** The full header, beside the queen: the title, the verification and approvals, then the whole overview. */
+    const fullHeader = (overview: SwarmOverview, heading: string, status: string[], sleeping: boolean, inner: number): string[] => {
+      const width = inner - HEADER_BEE_WIDTH - HEADER_GAP, lines = [heading, ...status], goal = wrap(flat(overview.goal), width);
+      const about = [fg("muted", overviewCount(overview)), ...(goal.length > 2 ? [goal[0]!, truncateToWidth(`${goal[1]} ${goal[2]}`, width, "…")] : goal), ...(overview.subtitle ? [fg("dim", flat(overview.subtitle))] : [])];
+      const groups = groupLines(overview, width, HEADER_BEE_HEIGHT - lines.length - about.length);
+      // Lines to spare set the title and the groups apart.
+      const spare = HEADER_BEE_HEIGHT - lines.length - about.length - groups.length;
+      lines.push(...(spare > 0 ? [""] : []), ...about, ...(spare > 1 && groups.length ? [""] : []), ...groups);
+      return beside(renderHeaderBee(mode, sleeping), HEADER_BEE_WIDTH, lines);
+    };
+    /** The header in a small bee's four rows, for a narrow or short pane: the overview folds to its goal and its groups inline. */
+    const smallHeader = (heading: string, status: string[], sleeping: boolean, withOverview: boolean): string[] => {
+      const overview = withOverview ? view.overview : undefined;
+      const lines = [heading, ...(status.length ? [status.join(fg("dim", "  │  "))] : []), ...(overview ? [
+        `${fg("muted", `${overviewCount(overview)} ·`)} ${flat(overview.goal)}`,
+        overview.groups.map((group) => { const { mark, count } = groupMarks(group); return `${mark} ${flat(group.title)} ${count}`; }).join(fg("dim", " · ")),
+      ] : [])];
+      return beside(renderMemberBee({ state: sleeping ? "waiting" : "working", isCoordinator: true }, mode), MEMBER_BEE_WIDTH, lines);
+    };
+    /** `lines` to the right of a sprite `width` columns wide. */
+    const beside = (sprite: string[], width: number, lines: string[]) => Array.from({ length: Math.max(sprite.length, lines.length) }, (_, index) => `${sprite[index] ?? " ".repeat(width)}${" ".repeat(HEADER_GAP)}${lines[index] ?? ""}`);
 
     /** Lines a card takes: a fifth for the usage while the details show and a worker has one. */
     const cardLines = () => showDetails && view.workers.some((worker) => worker.usage) ? 5 : 4;
     /**
-     * A card is the bee's four rows beside the name, the status, the member's own model and what it
-     * last did (its error, why it is parked, or when it posted), then its usage while the details show.
+     * A card is the bee's four rows beside the name, the status, the member's own model and what it last did (its error,
+     * why it is parked, or when it posted), then its usage while the details show.
      */
-    const cardOf = (member: Member, active: boolean): string[] => {
+    const cardOf = (member: Member, active: boolean, width: number): string[] => {
       const sprite = renderMemberBee({ state: member.state, isCoordinator: member.coordinator }, mode);
       const [mark, label, color] = STATE_LABEL[member.state];
       const chosen = member.key === selectedKey;
-      const textWidth = CARD_WIDTH - MEMBER_BEE_WIDTH - 1, indent = " ".repeat(MEMBER_BEE_WIDTH);
+      const textWidth = Math.max(0, width - MEMBER_BEE_WIDTH - 1), indent = " ".repeat(MEMBER_BEE_WIDTH);
       const name = clip(`${chosen ? "▸" : " "}${member.coordinator ? "♛ " : ""}${flat(member.name)}`, textWidth);
       const started = member.state === "working" && member.worker?.startedAt ? Date.parse(member.worker.startedAt) : NaN;
       const elapsed = Number.isNaN(started) ? "" : ` · ${formatElapsed(Date.now() - started)}`;
@@ -425,16 +440,18 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         ...(cardLines() === 5 ? [member.worker?.usage ? `${indent} ${usageLine(member.worker.usage, textWidth, fg)}` : ""] : []),
       ];
     };
-    /** The roster as rows of cards in one grid. */
+    /** The roster as rows of cards in one grid: the fewest rows the width allows, the cards spread evenly over them. */
     const rosterRows = (inner: number) => {
-      cardsPerRow = Math.max(1, Math.floor((inner + CARD_GAP) / (CARD_WIDTH + CARD_GAP)));
-      const shown = shownMembers();
+      const shown = shownMembers(), most = Math.max(1, Math.floor((inner + CARD_GAP) / (CARD_MIN + CARD_GAP)));
+      cardsPerRow = Math.max(1, Math.ceil(shown.length / Math.max(1, Math.ceil(shown.length / most))));
       return Array.from({ length: Math.ceil(shown.length / cardsPerRow) }, (_, row) => shown.slice(row * cardsPerRow, (row + 1) * cardsPerRow));
     };
     /** The stall monitor's line under the roster title, while the details show: when it last checked; it runs rules, never a model. */
     const monitorRow = () => showDetails && view.monitor ? [fg("dim", `  ◇ monitor · ${view.monitor.lastCheck ? `last check ${formatRelativeAge(view.monitor.lastCheck)}` : "no check yet"}${view.monitor.asleep ? " · asleep until a post" : ""} · rule-based · 0 model calls`)] : [];
     /** Lines `count` roster rows take. */
-    const rosterHeight = (count: number, inner: number) => Math.max(1, Math.min(count, rosterRows(inner).length) * cardLines());
+    const rosterHeight = (count: number, inner: number) => { const rows = Math.min(count, rosterRows(inner).length); return Math.max(1, rows * cardLines() + (rows - 1) * rowGap); };
+    /** Lines the roster takes with `count` rows of cards: its title, the monitor row, the cards and the rule below. */
+    const rosterSize = (count: number, inner: number) => 1 + monitorRow().length + rosterHeight(count, inner) + 1;
     const rosterBlock = (count: number, inner: number): string[] => {
       const all = members(), rows = rosterRows(inner);
       const selectedRow = Math.max(0, rows.findIndex((row) => row.some((member) => member.key === selectedKey)));
@@ -446,9 +463,12 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
       const spent = showDetails && view.workers.some((worker) => worker.usage) ? ` · ${usageText(sumUsage(view.workers.map((worker) => worker.usage)))}` : "";
       const out = [section(`Roster · ${all.length} members${waiting ? `, ${waiting} waiting` : ""}${spent}${memberQuery ? ` · matching "${flat(memberQuery)}"` : ""}`, focus === "roster"), ...monitorRow()];
       if (!rows.length) out.push(fg("dim", "  No members match."));
-      for (const row of rows.slice(rosterScroll, rosterScroll + visible)) {
-        const cards = row.map((member) => cardOf(member, focus === "roster"));
-        for (let line = 0; line < cardLines(); line++) out.push(cards.map((card) => clip(card[line]!, CARD_WIDTH)).join(" ".repeat(CARD_GAP)));
+      for (const [index, row] of rows.slice(rosterScroll, rosterScroll + visible).entries()) {
+        if (index && rowGap) out.push("");
+        // The cards share the whole width; the columns that do not divide go to the first ones.
+        const free = inner - (cardsPerRow - 1) * CARD_GAP, widths = row.map((_, column) => Math.floor(free / cardsPerRow) + (column < free % cardsPerRow ? 1 : 0));
+        const cards = row.map((member, column) => cardOf(member, focus === "roster", widths[column]!));
+        for (let line = 0; line < cardLines(); line++) out.push(cards.map((card, column) => clip(card[line]!, widths[column]!)).join(" ".repeat(CARD_GAP)));
       }
       return out;
     };
@@ -559,12 +579,10 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         const waiting = view.workers.reduce((count, worker) => count + worker.parked.length, 0);
 
         const list = posts(), at = postIndex(list), post = list[at];
-        const bee = renderMemberBee({ state: all.every((member) => member.state === "waiting" || member.state === "stopped") ? "waiting" : "working", isCoordinator: true }, mode);
+        const sleeping = all.every((member) => member.state === "waiting" || member.state === "stopped");
         const heading = fg("accent", `Swarm board${view.title ? ` "${flat(view.title)}"` : ""}`) + fg("dim", ` · ${view.messages.length} posts · follow: ${follow ? "on" : "off"}`);
-        // The title beside the bee's body, below its crown; then the verification and any approvals waiting.
-        // One integration per repository, side by side on the verification row.
-        const text = ["", heading, (view.verification ?? []).map((item) => verificationLine(item, fg)).join(fg("dim", "  │  ")), waiting ? fg("warning", `${waiting} awaiting approval`) : ""];
-        const top = [rule(), ...bee.map((line, index) => row(`${line}  ${text[index] ?? ""}`)), rule()];
+        // Any approvals waiting, then one integration per repository, side by side on one line.
+        const status = [waiting ? fg("warning", `${waiting} awaiting approval`) : "", (view.verification ?? []).map((item) => verificationLine(item, fg)).join(fg("dim", "  │  "))].filter(Boolean);
 
         const keyHints = ["tab switch pane", focus === "roster" ? "enter filter posts" : hidden ? "enter show message" : "enter hide message", "space expand", "p filter", "/ search", "f follow", "z zoom", "i details", transcriptOn ? "t message" : "t transcript", graphOn ? "←/→ replay · space play · l live · g board" : "g graph", next && source.decide ? "a/d allow/deny" : "", "@ post", current.worker?.active || current.coordinator ? "n nudge · c compact" : "", current.worker?.active ? "x stop" : "", `${keys(keybindings, "tui.select.cancel")} ${zoom ? "back" : "close"}`].filter(Boolean).join(" · ");
         let hint = fg("dim", keyHints);
@@ -580,6 +598,12 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         if (editing) bottom.push(...editing.input.render(inner).map(row));
         bottom.push(...wrapTextWithAnsi(hint, inner).map(row), rule());
 
+        // The full header shows an overview with the board's sections only, and gives way to the small one before a card row or the posts do.
+        rowGap = 0;
+        const sections = !asking && !graphOn && !zoom, wantedRows = Math.min(rosterRows(inner).length, 3);
+        const full = sections && view.overview && inner >= HEADER_BEE_WIDTH + HEADER_GAP + HEADER_TEXT_MIN ? fullHeader(view.overview, heading, status, sleeping, inner) : undefined;
+        const header = full && height - full.length - 2 - bottom.length - FLEX_MIN >= rosterSize(wantedRows, inner) ? full : smallHeader(heading, status, sleeping, sections);
+        const top = [rule(), ...header.map(row), rule()];
         const room = Math.max(4, height - top.length - bottom.length);
         let middle: string[];
         if (asking) middle = commandBlock(room, inner, target);
@@ -591,14 +615,12 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
           middle = focus === "roster" ? pad(rosterBlock(count, inner), room)
             : focus === "posts" || hidden ? postsBlock(room) : messageBlock(room, inner);
         } else {
-          // The overview and the roster take what the posts and the message can spare; the overview goes whole before the last card row.
-          const budget = room - FLEX_MIN;
-          // Before a card row goes, the overview folds to two lines; it goes whole only when one card row is all that is left.
-          let groups = view.overview?.groups.length ?? 0, cards = Math.min(rosterRows(inner).length, 3), overview: "full" | "line" | "none" = view.overview ? "full" : "none";
-          const overviewLines = () => overview === "full" ? overviewSize(groups) + 1 : overview === "line" ? 3 : 0;
-          const used = () => overviewLines() + 1 + monitorRow().length + rosterHeight(cards, inner) + 1;
-          while (used() > budget) { if (overview === "full" && groups > 2) groups--; else if (overview === "full") overview = "line"; else if (cards > 1) cards--; else if (overview === "line") overview = "none"; else break; }
-          const upper = [...(overview === "full" ? [...overviewBlock(groups, inner), DIVIDER] : overview === "line" ? [...overviewLine(inner), DIVIDER] : []), ...rosterBlock(cards, inner), DIVIDER];
+          // The roster takes what the posts and the message can spare.
+          let cards = wantedRows;
+          while (cards > 1 && rosterSize(cards, inner) > room - FLEX_MIN) cards--;
+          // Rows of cards stand apart only when the posts and the message have twice what they need.
+          rowGap = rosterSize(cards, inner) + cards - 1 <= room - 2 * FLEX_MIN ? 1 : 0;
+          const upper = [...rosterBlock(cards, inner), DIVIDER];
           const rest = Math.max(4, room - upper.length);
           // The message takes the lines its text needs (all of them once expanded), the posts the rest, so no half stays empty.
           const wanted = 1 + messageContent(inner, rest).content.length + MESSAGE_SLACK, postsWanted = 1 + posts().length + (unreadAt(posts()) >= 0 ? 1 : 0);
