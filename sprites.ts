@@ -30,7 +30,7 @@ export function render(pixels: readonly string[], palette: Palette, mode: Termin
 
 /**
  * The keys of a bee's pixels: O outline; H L Y S its body from the lit top left to the shaded belly; k K a stripe in light
- * and in shade; V W w a wing's glint, pane and edge; E the eye's lid line, e its glint, F the rest of an open eye; P the
+ * and in shade; V W w a wing's glint, pane and edge; E the eye's lid line, e its glint, F the rest of an open eye, l of a closed one; P the
  * blush; C c J the crown, its band and its jewel; A the antennae.
  */
 const QUEEN = [
@@ -51,24 +51,25 @@ const QUEEN = [
   "....OOSSKKSSOOOSSSSOO...",
   "......OOOOOO...OOOO.....",
 ];
+/** One round body like the queen's, a large tilted wing before a small one. Its stripes are never as dark as a terminal, or they read as gaps. */
 const WORKER = [
-  "..ww.ww..A..A.",
-  ".wVWwVWw..A.A.",
-  ".wWWwWWwOOOOO.",
-  "..wwOwwOHHLLYO",
-  ".OLkLkLOLLYeFO",
-  "OOLKYKYOLYYEEO",
-  ".OYKSKSOYYYPSO",
-  "..OOOOO.OOOOO.",
+  ".www......A.A.",
+  "wVVWw.ww.A.A..",
+  "wVWWWwVwOOOO..",
+  ".wwwOOwHHHLLO.",
+  ".OHkLLkHLLLeLO",
+  "OOLkLLkLLYlEYO",
+  ".OYkYYkYYYYPPO",
+  "..OOSSkSSSOO..",
 ];
-const COORDINATOR = ["..ww.ww.C.C.C.", ".wVWwVWwCCJCC.", ...WORKER.slice(2)];
+const COORDINATOR = [".www....C.C.C.", "wVVWw.wwCCJCC.", ...WORKER.slice(2)];
 
 const DARK = rgb(44, 28, 26), GRAY = rgb(120, 120, 126);
 const CROWN = { C: rgb(255, 226, 110), c: rgb(206, 140, 36), J: rgb(224, 50, 84) };
 const WINGS = { V: rgb(240, 250, 255), W: rgb(186, 212, 240), w: rgb(120, 146, 190) };
 /** A bee's colours from its outline, its four body tones (lit to shaded) and its stripe in light; the eye open or closed. */
 const bee = (outline: Color, [H, L, Y, S]: readonly [Color, Color, Color, Color], k: Color, asleep: boolean): Palette =>
-  ({ ...WINGS, ...CROWN, O: outline, A: outline, H, L, Y, S, k, K: DARK, P: rgb(250, 140, 120), E: DARK, e: asleep ? Y : rgb(255, 255, 255), F: asleep ? Y : DARK });
+  ({ ...WINGS, ...CROWN, O: outline, A: outline, H, L, Y, S, k, K: DARK, P: rgb(250, 140, 120), E: DARK, e: asleep ? Y : rgb(255, 255, 255), F: asleep ? Y : DARK, l: asleep ? DARK : Y });
 const GOLD = [rgb(255, 244, 190), rgb(255, 220, 96), rgb(246, 184, 46), rgb(196, 112, 30)] as const;
 const ZZZ = rgb(150, 160, 190);
 
@@ -84,12 +85,12 @@ export type MemberBeeState = "working" | "waiting" | "approval" | "paused" | "fa
 /** Columns and rows of `renderMemberBee`. */
 export const MEMBER_BEE_WIDTH = WORKER[0]!.length, MEMBER_BEE_HEIGHT = WORKER.length / 2;
 const MEMBER_BEES: Record<MemberBeeState, Palette> = {
-  working: bee(rgb(92, 44, 28), GOLD, rgb(88, 46, 40), false),
-  waiting: bee(rgb(82, 44, 24), [rgb(215, 180, 135), rgb(178, 136, 92), rgb(140, 98, 44), rgb(96, 62, 24)], rgb(78, 48, 38), true),
-  approval: bee(rgb(110, 40, 10), [rgb(255, 222, 170), rgb(255, 168, 70), rgb(255, 128, 20), rgb(190, 74, 10)], rgb(90, 50, 34), false),
-  paused: bee(rgb(34, 40, 110), [rgb(206, 226, 255), rgb(134, 170, 255), rgb(88, 118, 236), rgb(52, 66, 168)], rgb(56, 56, 96), true),
-  failed: bee(rgb(96, 12, 28), [rgb(255, 200, 190), rgb(255, 112, 104), rgb(226, 50, 56), rgb(150, 24, 44)], rgb(90, 36, 40), false),
-  stopped: { ...bee(rgb(62, 62, 68), [rgb(168, 168, 174), rgb(142, 142, 148), GRAY, rgb(88, 88, 94)], rgb(74, 74, 80), true), V: rgb(150, 150, 156), W: GRAY, w: rgb(84, 84, 90), P: GRAY, C: rgb(168, 168, 174), c: GRAY, J: rgb(88, 88, 94) },
+  working: bee(rgb(150, 82, 36), GOLD, rgb(88, 44, 30), false),
+  waiting: bee(rgb(104, 60, 52), [rgb(215, 180, 135), rgb(178, 136, 92), rgb(140, 98, 44), rgb(118, 84, 30)], rgb(74, 46, 34), true),
+  approval: bee(rgb(166, 66, 14), [rgb(255, 222, 170), rgb(255, 168, 70), rgb(255, 128, 20), rgb(190, 74, 10)], rgb(100, 40, 20), false),
+  paused: bee(rgb(52, 62, 160), [rgb(206, 226, 255), rgb(134, 170, 255), rgb(88, 118, 236), rgb(62, 78, 190)], rgb(38, 42, 110), true),
+  failed: bee(rgb(150, 24, 44), [rgb(255, 200, 190), rgb(255, 112, 104), rgb(226, 50, 56), rgb(172, 28, 32)], rgb(96, 14, 30), false),
+  stopped: { ...bee(rgb(84, 84, 90), [rgb(168, 168, 174), rgb(142, 142, 148), GRAY, rgb(96, 96, 102)], rgb(66, 66, 72), true), V: rgb(150, 150, 156), W: GRAY, w: rgb(84, 84, 90), P: GRAY, C: rgb(168, 168, 174), c: GRAY, J: rgb(88, 88, 94) },
 };
 /** What rises from a bee's top right corner: it dozes, or asks for its person. */
 const CORNER: Partial<Record<MemberBeeState, Pick<Overlay, "char" | "color">>> = { waiting: { char: "z", color: ZZZ }, approval: { char: "!", color: rgb(255, 210, 60) } };
