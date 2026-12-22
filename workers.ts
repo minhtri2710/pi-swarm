@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type CompactionSettings, type ConversationId, type Tx, type ToolRegistration } from "@earendil-works/pi-durable";
@@ -10,7 +11,6 @@ import { resolveModel } from "@minhtri2710/pi-durable-shared/model";
 import { resolveLevel, type TaskLevel } from "@minhtri2710/pi-durable-shared/levels";
 import { createWorktree } from "@minhtri2710/pi-durable-shared/worktree";
 import { projectRulesBlock, workerAgentOptions } from "@minhtri2710/pi-durable-shared/worker-prompts";
-import { MODEL_THINKING_LEVELS } from "@earendil-works/pi-ai/providers/model-schema";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { checkWorkerName, coordinatorDigest, groupOf, pickIntegration, workerInstructions, type IntegrationState } from "./swarm-utils.ts";
 import { branchExists, checkBranchName, createDetachedWorktree, findWorktreeForBranch, integrationHeads, resolveRepoDir, runGit, runGitWith } from "./swarm-git.ts";
@@ -91,7 +91,7 @@ function checkGroupClash(name: string, active: readonly string[]) {
   const clash = active.find((other) => groupOf(other) === lower || (base !== undefined && other.toLowerCase() === base));
   if (clash) throw new Error(`Worker name ${name} collides with worker ${clash}: @group names must stay unambiguous`);
 }
-export type AddParams = { model?: string; level?: TaskLevel; thinking?: (typeof MODEL_THINKING_LEVELS)[number]; worktree?: boolean; repo?: string; verifySha?: string; verifyIntegration?: boolean; blind?: boolean; fork?: string; tools?: ToolRegistration[] };
+export type AddParams = { model?: string; level?: TaskLevel; thinking?: ModelThinkingLevel; worktree?: boolean; repo?: string; verifySha?: string; verifyIntegration?: boolean; blind?: boolean; fork?: string; tools?: ToolRegistration[] };
 /** The latest messages of the coordinator's session, as bounded untrusted text for a worker forked from it. */
 const coordinatorContext = (ctx: ExtensionContext) => coordinatorDigest(ctx.sessionManager.getBranch() as never);
 /**

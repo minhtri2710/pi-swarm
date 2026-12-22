@@ -10,11 +10,10 @@ import { selectWorkerTools, WORKER_TOOLS_DESCRIPTION } from "@minhtri2710/pi-dur
 import { codemodeOf, workerCodemode } from "@minhtri2710/pi-durable-shared/worker-codemode";
 import { guards } from "@minhtri2710/pi-durable-shared/guards-host";
 import { resolveModel } from "@minhtri2710/pi-durable-shared/model";
-import { readLevels, reservePick, resolveLevel, TASK_LEVELS, type TaskLevel } from "@minhtri2710/pi-durable-shared/levels";
+import { MODEL_THINKING_LEVELS, readLevels, reservePick, resolveLevel, TASK_LEVELS, type TaskLevel } from "@minhtri2710/pi-durable-shared/levels";
 import { plain, trackStatus } from "@minhtri2710/pi-durable-shared/status";
 import { entryText } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { DELEGATION_ROUTING } from "@minhtri2710/pi-durable-shared/delegation-routing";
-import { MODEL_THINKING_LEVELS } from "@earendil-works/pi-ai/providers/model-schema";
 import { parseJsonStringArguments } from "@minhtri2710/pi-durable-shared/tool-arguments";
 import { flushDurableUsage, getDurableRuntime, hasDurableRuntime, isOpen, workerCodingTools } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { durableTraces } from "@minhtri2710/pi-durable-shared/session-store";

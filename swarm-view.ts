@@ -1,8 +1,7 @@
-import { type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { calculateContextTokens, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { AssistantEntry, type ConversationId, type ConversationWatch, type EntryRecord, LiveDoc, UsageDoc } from "@earendil-works/pi-durable";
-import { calculateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { replaceControlCharacters, truncateToWidth } from "@earendil-works/pi-tui";
 import { guards, type ParkedCall } from "@minhtri2710/pi-durable-shared/guards-host";
 import { stopStatus } from "@minhtri2710/pi-durable-shared/status";
