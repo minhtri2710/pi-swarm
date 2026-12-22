@@ -9,7 +9,7 @@ import { fallbackModel, isTransientModelError, readLevels, reportModelFallback, 
 import { codemodeSection as codemodeSectionFor } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { syncRuntimeModels, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { taskLine, boardBatch, boardLine, boardRow, boardView, reaches, describeFailure, displayStatus, evaluateStall, hasEvidenceSource, inferPostKind, loopOf, modelFamily, providerOfSpec, repoName, toolOutcomes, unfinishedWork, verificationBadge, verificationStatus, type VerificationSummary, mentions, mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, type BoardMessage, type Loop, type PostMeta, type PostSource, type Stall, type VerificationRecord } from "./swarm-utils.ts";
-import { BoardPosted, MAX_MESSAGES, MAX_POST_LENGTH, type RuntimeRef, SHA_RE, Swarm, type SwarmState, type WaitCheckpoint, type Waiter, Waiters, type WorkerRecord, snapshot, stateSchema, waitMs } from "./swarm-state.ts";
+import { BoardPosted, MAX_MESSAGES, MAX_POST_LENGTH, type RuntimeRef, SHA_RE, Swarm, type SwarmState, type WaitCheckpoint, type Waiter, Waiters, type WorkerRecord, detached, snapshot, stateSchema, waitMs } from "./swarm-state.ts";
 import { integrationHeads, isAncestor, mainRepoOf, resolveCommit, resolveRepoDir, runChecksAt, verificationSummaries } from "./swarm-git.ts";
 
 /** The peer board: posts and their delivery to workers and the coordinator, waits, the stall monitor, worker settling. */
@@ -271,7 +271,7 @@ export async function appendMessage(runtime: DurableRuntime, workerId: string, t
   await runtime.harness.commit(async (tx) => {
     const state = await tx.doc(Swarm), parked = await tx.doc(Waiters);
     const earlier = requestId ? state.messages.find((item) => item.requestId === requestId) : undefined;
-    if (earlier) { message = { ...earlier, mentions: [...earlier.mentions], ...(earlier.sources ? { sources: earlier.sources.map((source) => ({ ...source })) } : {}) }; return; }
+    if (earlier) { message = detached(earlier); return; }
     inCommit?.check?.(state, parked);
     const text = typeof textOf === "string" ? textOf : textOf(state);
     if (typeof textOf !== "string") precheck(text);
@@ -313,7 +313,7 @@ export async function appendMessage(runtime: DurableRuntime, workerId: string, t
       if (live(index)) return [{ ...waiter, held: [...waiter.held ?? [], message.seq] }];
       return waiter.held?.length ? [{ ...waiter }] : [];
     });
-    nextWaiters = parked.waiters.map((waiter) => ({ ...waiter }));
+    nextWaiters = detached(parked.waiters);
     due.forEach((waiter, index) => { if (waiter.name && live(index)) woken.add(waiter.name.toLowerCase()); });
     state.sequence = message.seq;
     state.messages.push(message);
@@ -337,7 +337,7 @@ export async function appendMessage(runtime: DurableRuntime, workerId: string, t
     if (author) { author.lastPostSeq = message.seq; }
     inCommit?.apply?.(state, message);
     if (state.messages.length > MAX_MESSAGES) state.messages.splice(0, state.messages.length - MAX_MESSAGES);
-    workers = state.workers.map((item) => ({ ...item }));
+    workers = detached(state.workers);
   }, BACKGROUND_CONTEXT);
   if (nextWaiters) applyWaiters([...refs.values()].find((item) => item.value === runtime), nextWaiters);
   return { message, woken, workers, verification };
@@ -389,7 +389,7 @@ async function dropWaiter(ref: RuntimeRef, api: ToolExecutionApi, context: Conte
   const { held, next } = await api.commit(async (tx) => {
     const parked = await tx.doc(Waiters), own = parked.waiters.find((waiter) => waiter.taskId === api.taskId);
     parked.waiters = parked.waiters.filter((waiter) => waiter !== own);
-    return { held: [...own?.held ?? []], next: parked.waiters.map((waiter) => ({ ...waiter })) };
+    return { held: [...own?.held ?? []], next: detached(parked.waiters) };
   }, context);
   applyWaiters(ref, next);
   const runtime = ref.value;
@@ -406,7 +406,7 @@ export async function reclaimWaiter(runtime: DurableRuntime, taskId: number) {
     const parked = await tx.doc(Waiters), own = parked.waiters.find((waiter) => waiter.taskId === taskId && !waiter.returned);
     if (!own) return { stranded: undefined, next: undefined };
     parked.waiters = parked.waiters.filter((waiter) => waiter !== own);
-    return { stranded: { name: own.name, conversationId: own.conversationId, held: [...own.held ?? []] }, next: parked.waiters.map((waiter) => ({ ...waiter })) };
+    return { stranded: { name: own.name, conversationId: own.conversationId, held: [...own.held ?? []] }, next: detached(parked.waiters) };
   }, BACKGROUND_CONTEXT);
   if (next) applyWaiters([...refs.values()].find((item) => item.value === runtime), next);
   if (stranded?.name && stranded.held.length) await deliverHeld(runtime, stranded.held, (worker) => worker.conversationId === stranded.conversationId);
@@ -448,7 +448,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
       if (!own) throw new Error(`No task ${args.taskId ?? ""} of yours; yours: ${mine.map((item) => item.id).join(", ") || "none"}`);
       if (!args.taskStatus) throw new Error("task requires taskStatus");
       own.status = args.taskStatus;
-      return { ...own };
+      return detached(own);
     }, context);
     return { output: `Task ${taskLine(task)}` };
   }
@@ -496,7 +496,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
       const rows = selectMessages((await tx.doc(Swarm)).messages, cursor, worker?.name, view);
       const current = worker && (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id), newest = Math.max(0, ...rows.map((row) => row.seq));
       if (current && newest > (current.lastReadSeq ?? 0)) current.lastReadSeq = newest;
-      return { messages: rows.map((message) => ({ ...message, mentions: [...message.mentions] })), nextWaiters: parked.waiters.map((waiter) => ({ ...waiter })) };
+      return { messages: detached(rows), nextWaiters: detached(parked.waiters) };
     }, context);
     applyWaiters(ref, nextWaiters);
     return { output: messages.length ? capBoardOutput(formatRows(messages), messages) : (isPark ? "Wait ended." : "Wait timed out.") };
@@ -506,17 +506,16 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
   // Check and register in one commit, so a post either lands before the check or finds the waiter.
   const { ready, nextWaiters } = await api.commit(async (tx) => {
     const doc = await tx.doc(Swarm), messages = selectMessages(doc.messages, cursor, worker?.name, view);
-    // Draft values do not outlive the commit.
     if (messages.length) {
       const current = worker && doc.workers.find((item) => item.id === worker.id), newest = Math.max(...messages.map((row) => row.seq));
       if (current && newest > (current.lastReadSeq ?? 0)) current.lastReadSeq = newest;
-      return { ready: messages.map((message) => ({ ...message, mentions: [...message.mentions] })), nextWaiters: undefined };
+      return { ready: detached(messages), nextWaiters: undefined };
     }
     const parked = await tx.doc(Waiters);
     // This worker's earlier wait, which returned, is done with: one entry per worker.
     parked.waiters = parked.waiters.filter((waiter) => !(waiter.returned && waiter.conversationId === worker?.conversationId));
     if (!parked.waiters.some((waiter) => waiter.taskId === api.taskId)) parked.waiters.push({ taskId: api.taskId, cursor, ...(worker ? { name: worker.name, conversationId: worker.conversationId } : {}), ...(effectiveMentionsOnly && worker ? { mentionsOnly: true as const } : {}), ...(isPark ? { indefinite: true as const } : {}), ...(reason ? { reason } : {}) });
-    return { ready: [] as BoardMessage[], nextWaiters: parked.waiters.map((waiter) => ({ ...waiter })) };
+    return { ready: [] as BoardMessage[], nextWaiters: detached(parked.waiters) };
   }, context);
   if (ready.length) return { output: capBoardOutput(formatRows(ready), ready) };
   if (nextWaiters) applyWaiters(ref, nextWaiters);

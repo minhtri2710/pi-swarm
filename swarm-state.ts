@@ -2,7 +2,7 @@ import { Type, type TUnsafe } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { JsonValue } from "@earendil-works/chord/json";
+import { copyJson, type JsonValue } from "@earendil-works/chord/json";
 import { defineDoc, defineSignal, type Extension } from "@earendil-works/pi-durable";
 import { type Tracked } from "@minhtri2710/pi-durable-shared/status";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
@@ -61,4 +61,9 @@ export const stateSchema = Type.Object({ mentionsOnly, action: stringEnum(["post
  * process, known before `noteRead` commits them as `coordinatorSeen`; `busy`: between its run's start and Pi settling; `flushing`: the follow-up hand-over running now.
  */
 export type RuntimeRef = { value?: DurableRuntime; cwd?: string; modelRegistry?: ExtensionContext["modelRegistry"]; notifyCoordinator?: (messages: BoardMessage[]) => void; flushUsage?: () => Promise<void>; board?: Extension; waits?: Set<{ cursor: number; unseen: boolean; mentionsOnly: boolean; take: (rows: BoardMessage[]) => void }>; seen?: Set<number>; usage?: Readonly<Record<string, WorkerUsage>>; stoppedUsage?: Map<string, WorkerUsage>; usageLoad?: "loading" | "again"; busy?: boolean; flushing?: Promise<void>; monitor?: ReturnType<typeof setInterval>; stall?: StallHistory; openStall?: TriageView["stall"]; lastCheck?: string; redrawStatus?: () => void; tracked?: Tracked; state?: Readonly<SwarmState>; parkedWaiters?: ReadonlyMap<number, string>; verification?: readonly VerificationSummary[]; verificationLoad?: "loading" | "again"; dismissedSeq?: number; planPending?: boolean; widget?: { sync(): void } };
+/**
+ * A copy of document values that outlives its commit. A value read in a commit is a view that throws once the commit has
+ * settled, and so does every list inside it: a spread copies the top level only. Every record a commit returns goes through this.
+ */
+export const detached = <T>(value: T): T => copyJson(value) as T;
 export async function snapshot(runtime: DurableRuntime) { return await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT) ?? initialSwarm(); }

@@ -1194,6 +1194,12 @@ test("the task action creates tasks for workers, tells each owner, and drives th
     const done = await snapshot(runtime);
     assert.deepEqual(overviewOf(done.overview, done.tasks)!.groups.map((group) => group.done), [1, 0]);
     assert.deepEqual(openRequiredTasks(done), []);
+    // A task that comes after others is told and returned with them, both when made and when only its status changes.
+    const made = await run({ action: "task", items: [{ id: "t3", title: "Ship", group: "build", owner: "lead", dependsOn: ["t1", "t2"] }] });
+    assert.match(made.content[0].text, /t3 · build · open · @Lead · Ship · after t1, t2\./);
+    const moved = await run({ action: "task", items: [{ id: "t3", status: "in_progress" }] });
+    assert.match(moved.content[0].text, /t3 · build · in_progress · @Lead · Ship · after t1, t2\./);
+    assert.deepEqual(moved.details.tasks[0].dependsOn, ["t1", "t2"]);
     // The overview cannot drop a group that holds tasks.
     await assert.rejects(run({ action: "overview", goal: "ship", groups: [{ id: "build", title: "Build" }] }), /docs/);
     assert.equal((await snapshot(runtime)).overview?.groups.length, 2);
@@ -1217,7 +1223,7 @@ test("a worker sets the status of its own tasks only, and sees them in its statu
   await harness.commit(async (tx) => {
     const doc = await tx.doc(Swarm);
     doc.workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: scout.id, submissionId: 0, status: "waiting" }, { id: "w2", name: "Coder", model: "m", thinking: "off", brief: "b", conversationId: coder.id, submissionId: 0, status: "waiting" });
-    doc.tasks = [{ id: "t1", title: "Map", group: "g", owner: "Scout", status: "open", required: true }, { id: "t2", title: "Build", group: "g", owner: "Coder", status: "open", required: true }];
+    doc.tasks = [{ id: "t1", title: "Map", group: "g", owner: "Scout", status: "open", required: true, dependsOn: ["t2"] }, { id: "t2", title: "Build", group: "g", owner: "Coder", status: "open", required: true }];
   }, BACKGROUND_CONTEXT);
   const turn = async (conversation: typeof scout, calls: object[]) => {
     faux.setResponses([...calls.map((call) => fauxAssistantMessage(fauxToolCall("swarm", call as any), { stopReason: "toolUse" })), fauxAssistantMessage("ok")]);
@@ -1231,7 +1237,7 @@ test("a worker sets the status of its own tasks only, and sees them in its statu
   assert.doesNotMatch(seen, /Coder/);
   assert.deepEqual((await snapshot(ref.value)).tasks!.map((item) => item.status), ["open", "open"]);
   const own = await turn(scout, [{ action: "task", taskId: "t1", taskStatus: "review" }, { action: "status" }]);
-  assert.match(own, /t1 · g · review · @Scout · Map/);
+  assert.match(own, /Task t1 · g · review · @Scout · Map · after t2/);
   assert.match(own, /Your tasks:/);
   assert.doesNotMatch(own, /Your tasks:[^"]*t2 ·/);
   assert.deepEqual((await snapshot(ref.value)).tasks!.map((item) => item.status), ["review", "open"]);

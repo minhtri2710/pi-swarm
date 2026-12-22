@@ -14,7 +14,7 @@ import { MODEL_THINKING_LEVELS } from "@earendil-works/pi-ai/providers/model-sch
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { checkWorkerName, coordinatorDigest, groupOf, pickIntegration, workerInstructions, type IntegrationState } from "./swarm-utils.ts";
 import { branchExists, checkBranchName, createDetachedWorktree, findWorktreeForBranch, integrationHeads, resolveRepoDir, runGit, runGitWith } from "./swarm-git.ts";
-import { MAX_WORKERS, SHA_RE, Swarm, type Waiter, Waiters, type WorkerRecord, snapshot } from "./swarm-state.ts";
+import { MAX_WORKERS, SHA_RE, Swarm, type Waiter, Waiters, type WorkerRecord, detached, snapshot } from "./swarm-state.ts";
 import { admitBrief, appendMessage, applyWaiters, ensureMonitor, refFor, refs, settleWorker } from "./board.ts";
 
 /** Starting, stopping and cleaning up swarm workers, and integrating their branches. */
@@ -281,7 +281,7 @@ export async function stopWorker(runtime: DurableRuntime, worker: WorkerRecord) 
     const target = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id), parked = await tx.doc(Waiters);
     if (target) target.status = "stopped";
     parked.waiters = parked.waiters.filter((waiter) => !(waiter.returned && waiter.conversationId === worker.conversationId)).map((waiter) => ({ ...waiter }));
-    nextWaiters = parked.waiters.map((waiter) => ({ ...waiter }));
+    nextWaiters = detached(parked.waiters);
   }, BACKGROUND_CONTEXT);
   applyWaiters([...refs.values()].find((item) => item.value === runtime), nextWaiters);
   const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
