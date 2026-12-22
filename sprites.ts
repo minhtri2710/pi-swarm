@@ -29,55 +29,48 @@ export function render(pixels: readonly string[], palette: Palette, mode: Termin
 }
 
 /**
- * The keys of a bee's pixels: O outline; H L Y S its body from the lit top left to the shaded belly; k K a stripe in light
- * and in shade; V W w a wing's glint, pane and edge; E the eye's lid line, e its glint, F the rest of an open eye, l of a closed one; P the
- * blush; C c J the crown, its band and its jewel; A the antennae.
+ * The keys of a bee's pixels: O outline and antennae; H L Y S its body from the lit top left to the shaded belly; k K a stripe in
+ * light and in shade; V W w a wing's glint, pane and edge; P the blush; C c J the crown, its band and its jewel. The queen's eye is
+ * e its glint, F the rest of an open eye and E its lower half, the lid line once closed; a member's is one row, g its glint and E.
  */
 const QUEEN = [
-  ".....ww...ww............",
-  "....wVVw.wVVw.C..C..C...",
-  "....wVWWwwVWWwCC.C.CC...",
-  "....wVWWWwVWWwCCCJCCC...",
-  "....wWWWWwVWWwccccccc...",
-  ".....wwWWwWWwOOHHHLOO...",
-  "....OOwwwwwwOHHHLLLLLO..",
-  "...OkkHLLkkOHHLLLLLLYYO.",
-  "..OHLkkLLkkOLLLLLYYeFYO.",
-  "OOOLLKKLYKKOLLLYYYYEEYO.",
-  "OOLLLKKYYKKOLYYYYYYFFYO.",
-  "..OYYKKYYKKOYYYYYYYYPPO.",
-  "..OYYKKYYKKSOYYYYSSSSSO.",
-  "...OKKYSSKKSOYYSSSSSSO..",
-  "....OOSSKKSSOOOSSSSOO...",
-  "......OOOOOO...OOOO.....",
+  ".www.ww...C.C.C.",
+  "wVVWwVWw..CCJCC.",
+  "wVWWwWWw.OcccccO",
+  ".wWWwWwOOHHLLLYO",
+  "..wwwwwOHHLLLeFO",
+  ".OHkLkOHLLLLYEEO",
+  "OOLKYKOLLYYYYPPO",
+  ".OYKYKYOYYYYYYSO",
+  "..OSKSKSOYYSSSO.",
+  "...OOOOO.OOOOO..",
 ];
-/** One round body like the queen's, a large tilted wing before a small one. Its stripes are never as dark as a terminal, or they read as gaps. */
+/** One round body like the queen's under one tilted wing. Its stripes are never as dark as a terminal, or they read as gaps. */
 const WORKER = [
-  ".www......A.A.",
-  "wVVWw.ww.A.A..",
-  "wVWWWwVwOOOO..",
-  ".wwwOOwHHHLLO.",
-  ".OHkLLkHLLLeLO",
-  "OOLkLLkLLYlEYO",
-  ".OYkYYkYYYYPPO",
-  "..OOSSkSSSOO..",
+  ".www..O.O.",
+  "wVVWwO.O..",
+  ".wVWwOHLLO",
+  "OLkLkLLgEO",
+  "OYkYkYYYPO",
+  ".OSkSkSSO.",
 ];
-const COORDINATOR = [".www....C.C.C.", "wVVWw.wwCCJCC.", ...WORKER.slice(2)];
+/** The crown leaves the top right corner free for what a state shows there. */
+const COORDINATOR = [".ww.C.C.C.", "wVVwccJcc.", ".wVWOHLLLO", ...WORKER.slice(3)];
 
-const DARK = rgb(44, 28, 26), GRAY = rgb(120, 120, 126);
+const DARK = rgb(44, 28, 26), GRAY = rgb(120, 120, 126), GLINT = rgb(255, 255, 255);
 const CROWN = { C: rgb(255, 226, 110), c: rgb(206, 140, 36), J: rgb(224, 50, 84) };
 const WINGS = { V: rgb(240, 250, 255), W: rgb(186, 212, 240), w: rgb(120, 146, 190) };
 /** A bee's colours from its outline, its four body tones (lit to shaded) and its stripe in light; the eye open or closed. */
 const bee = (outline: Color, [H, L, Y, S]: readonly [Color, Color, Color, Color], k: Color, asleep: boolean): Palette =>
-  ({ ...WINGS, ...CROWN, O: outline, A: outline, H, L, Y, S, k, K: DARK, P: rgb(250, 140, 120), E: DARK, e: asleep ? Y : rgb(255, 255, 255), F: asleep ? Y : DARK, l: asleep ? DARK : Y });
+  ({ ...WINGS, ...CROWN, O: outline, H, L, Y, S, k, K: DARK, P: rgb(250, 140, 120), E: DARK, e: asleep ? Y : GLINT, F: asleep ? Y : DARK, g: asleep ? DARK : GLINT });
 const GOLD = [rgb(255, 244, 190), rgb(255, 220, 96), rgb(246, 184, 46), rgb(196, 112, 30)] as const;
 const ZZZ = rgb(150, 160, 190);
 
 /** Columns and rows of `renderHeaderBee`. */
 export const HEADER_BEE_WIDTH = QUEEN[0]!.length, HEADER_BEE_HEIGHT = QUEEN.length / 2;
-/** The header bee, a queen with a jewelled crown. Asleep, her eye is closed and a `z` and a `Z` rise to the top right corner. */
+/** The header bee, a queen with a jewelled crown. Asleep, her eye is closed and a `Z` rises from the top right corner. */
 export function renderHeaderBee(mode: TerminalColorMode, sleeping = false): string[] {
-  return render(QUEEN, bee(rgb(92, 44, 28), GOLD, rgb(88, 46, 40), sleeping), mode, sleeping ? [{ row: 0, col: HEADER_BEE_WIDTH - 1, char: "Z", color: ZZZ }, { row: 1, col: HEADER_BEE_WIDTH - 2, char: "z", color: ZZZ }] : []);
+  return render(QUEEN, bee(rgb(92, 44, 28), GOLD, rgb(88, 46, 40), sleeping), mode, sleeping ? [{ row: 0, col: HEADER_BEE_WIDTH - 1, char: "Z", color: ZZZ }] : []);
 }
 
 /** What a member is doing, as its sprite shows it. */
@@ -90,7 +83,7 @@ const MEMBER_BEES: Record<MemberBeeState, Palette> = {
   approval: bee(rgb(166, 66, 14), [rgb(255, 222, 170), rgb(255, 168, 70), rgb(255, 128, 20), rgb(190, 74, 10)], rgb(100, 40, 20), false),
   paused: bee(rgb(52, 62, 160), [rgb(206, 226, 255), rgb(134, 170, 255), rgb(88, 118, 236), rgb(62, 78, 190)], rgb(38, 42, 110), true),
   failed: bee(rgb(150, 24, 44), [rgb(255, 200, 190), rgb(255, 112, 104), rgb(226, 50, 56), rgb(172, 28, 32)], rgb(96, 14, 30), false),
-  stopped: { ...bee(rgb(84, 84, 90), [rgb(168, 168, 174), rgb(142, 142, 148), GRAY, rgb(96, 96, 102)], rgb(66, 66, 72), true), V: rgb(150, 150, 156), W: GRAY, w: rgb(84, 84, 90), P: GRAY, C: rgb(168, 168, 174), c: GRAY, J: rgb(88, 88, 94) },
+  stopped: { ...bee(rgb(84, 84, 90), [rgb(168, 168, 174), rgb(142, 142, 148), GRAY, rgb(96, 96, 102)], rgb(66, 66, 72), true), V: rgb(196, 196, 202), W: rgb(164, 164, 170), w: rgb(104, 104, 110), P: GRAY, C: rgb(168, 168, 174), c: GRAY, J: rgb(88, 88, 94) },
 };
 /** What rises from a bee's top right corner: it dozes, or asks for its person. */
 const CORNER: Partial<Record<MemberBeeState, Pick<Overlay, "char" | "color">>> = { waiting: { char: "z", color: ZZZ }, approval: { char: "!", color: rgb(255, 210, 60) } };

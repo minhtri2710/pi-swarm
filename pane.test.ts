@@ -210,8 +210,8 @@ test("the board spans the width with rules and no side borders, shows the overvi
     assert.match(screen, /Overview · 4 of 8 tasks done/);
     assert.match(screen, /Ship the board/);
     assert.match(screen, /phase one/);
-    assert.match(screen, /✓ Build\s+━{10} 3\/3\s+Scout working/);
-    assert.match(screen, /○ Verify\s+━{2}─{8} 1\/5\s+Coder failed/);
+    assert.match(screen, /✓ Build\s+━{11} 3\/3\s+Scout working/);
+    assert.match(screen, /○ Verify\s+━{2}─{9} 1\/5\s+Coder failed/);
     assert.match(screen, /Roster · 3 members\s*$/m);
     assert.match(screen, /♛ coordinator[^\n]*Scout[^\n]*Coder/);
     assert.match(screen.replace(/[▀▄█]/g, " "), /^\s+opus\s+off\s+off\s*$/m, "each card shows its member's model without the provider");
@@ -297,7 +297,7 @@ test("a quota-paused worker's card says paused with its reason", async () => {
     const screen = plain(pane.render(120));
     assert.match(screen, /‖ paused/);
     assert.match(screen, /quota or rate limit: 429/);
-    assert.match(plain(pane.render(120)), /Build\s+━{10} 3\/3\s+Scout paused/);
+    assert.match(plain(pane.render(120)), /Build\s+━{11} 3\/3\s+Scout paused/);
   });
 });
 
@@ -481,7 +481,7 @@ test("a short pane folds the overview to two lines of the small header, and keep
       const screen = plain(pane.render(100)), lines = screen.split("\n");
       assert.match(lines[1]!, /Overview · 4 of 8 tasks done · Ship the board/, `${rows} rows`);
       assert.match(lines[2]!, /✓ Build 3\/3 · ○ Verify 1\/5/);
-      assert.equal(lines[4], "─".repeat(100), "the small header is a card bee's four rows");
+      assert.equal(lines[3], "─".repeat(100), "the small header is as short as its three lines");
       assert.doesNotMatch(screen, /phase one|━/);
       assert.match(screen, /Roster · 3 members/);
       assert.match(screen, /Posts · 3 total/);
@@ -519,9 +519,8 @@ test("a wide and tall pane fills the header beside the queen with the whole over
     for (const width of [180, 240]) {
       const text = plain(pane.render(width)).split("\n"), roster = text.findIndex((line) => line.includes("Roster ·"));
       const header = text.slice(0, roster - 1);
-      assert.equal(header.length, 8);
       const said = header.map((line) => line.replace(/[▀▄█]/g, " ").trim()).filter(Boolean);
-      assert.equal(said.length, 7, "one line at most is left as a gap");
+      assert.deepEqual([header.length, said.length], [6, 6], "the header is as tall as its text, with no gap");
       for (const part of [/Swarm board "Ship it"/, /9d41e07 · pass/, /4 of 8 tasks done/, /Ship the board/, /phase one/, /✓ Build\s+━+ 3\/3\s+Scout working/, /○ Verify\s+━+─+ 1\/5\s+Coder failed/]) assert.equal(said.filter((line) => part.test(line)).length, 1, String(part));
       const cards = text[roster + 1]!;
       assert.ok(cards.indexOf("Coder") > width * 2 / 3 && cards.indexOf("Scout") > width / 3 && cards.indexOf("Scout") < width / 2, cards);
@@ -530,7 +529,7 @@ test("a wide and tall pane fills the header beside the queen with the whole over
   // Text shorter than the queen is centred on her: as many blank lines above it as below, give or take one.
   await harness({ ...board(), overview: { goal: "Ship the board", groups: board().overview!.groups } }).run(async (pane, tui) => {
     tui.terminal.rows = 60;
-    const said = plain(pane.render(180)).split("\n").slice(0, 8).map((line) => line.replace(/[▀▄█]/g, " ").trim());
+    const said = plain(pane.render(180)).split("\n").slice(0, 5).map((line) => line.replace(/[▀▄█]/g, " ").trim());
     const first = said.findIndex(Boolean), after = said.length - 1 - said.findLastIndex(Boolean);
     assert.match(said[first]!, /Swarm board/);
     assert.ok(Math.abs(first - after) <= 1, `${first} above, ${after} below`);
@@ -538,7 +537,7 @@ test("a wide and tall pane fills the header beside the queen with the whole over
   // Without an overview there is nothing to put beside the queen: the small header stays.
   await harness({ ...board(), overview: undefined }).run(async (pane, tui) => {
     tui.terminal.rows = 60;
-    assert.equal(plain(pane.render(180)).split("\n")[4], "─".repeat(180));
+    assert.equal(plain(pane.render(180)).split("\n")[3], "─".repeat(180));
   });
 });
 
@@ -1125,7 +1124,7 @@ test("parkedReason shows a parked worker as waiting with parked: <reason> on boa
     for (const width of [120, 60]) for (const line of pane.render(width)) assert.ok(visibleWidth(line) <= width, `${width}: ${line}`);
     const screen = plain(pane.render(120));
     assert.match(screen, /○ waiting/);
-    assert.match(screen, /parked: awaiting @api s…/);
+    assert.match(screen, /parked: awaiting @api schema(?!…)/);
     assert.match(screen, /Roster · 3 members, 1 waiting/);
   });
 

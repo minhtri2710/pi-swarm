@@ -395,13 +395,10 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
     const fullHeader = (overview: SwarmOverview, heading: string, status: string[], sleeping: boolean, inner: number): string[] => {
       const width = inner - HEADER_BEE_WIDTH - HEADER_GAP, lines = [heading, ...status], goal = wrap(flat(overview.goal), width);
       const about = [fg("muted", overviewCount(overview)), ...(goal.length > 2 ? [goal[0]!, truncateToWidth(`${goal[1]} ${goal[2]}`, width, "…")] : goal), ...(overview.subtitle ? [fg("dim", flat(overview.subtitle))] : [])];
-      const groups = groupLines(overview, width, HEADER_BEE_HEIGHT - lines.length - about.length);
-      // Lines to spare set the title and the groups apart.
-      const spare = HEADER_BEE_HEIGHT - lines.length - about.length - groups.length;
-      lines.push(...(spare > 0 ? [""] : []), ...about, ...(spare > 1 && groups.length ? [""] : []), ...groups);
+      lines.push(...about, ...groupLines(overview, width, HEADER_BEE_HEIGHT - lines.length - about.length));
       return beside(renderHeaderBee(mode, sleeping), HEADER_BEE_WIDTH, lines);
     };
-    /** The header in a small bee's four rows, for a narrow or short pane: the overview folds to its goal and its groups inline. */
+    /** The header in four lines at most beside a small bee, for a narrow or short pane: the overview folds to its goal and its groups inline. */
     const smallHeader = (heading: string, status: string[], sleeping: boolean, withOverview: boolean): string[] => {
       const overview = withOverview ? view.overview : undefined;
       const lines = [heading, ...(status.length ? [status.join(fg("dim", "  │  "))] : []), ...(overview ? [
@@ -419,7 +416,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
     /** Lines a card takes: a fifth for the usage while the details show and a worker has one. */
     const cardLines = () => showDetails && view.workers.some((worker) => worker.usage) ? 5 : 4;
     /**
-     * A card is the bee's four rows beside the name, the status, the member's own model and what it last did (its error,
+     * A card is the bee beside the name, the status, the member's own model and what it last did (its error,
      * why it is parked, or when it posted), then its usage while the details show.
      */
     const cardOf = (member: Member, active: boolean, width: number): string[] => {
@@ -441,7 +438,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         `${sprite[0]} ${active && chosen ? fg("accent", name) : chosen ? fg("text", name) : fg("muted", name)}`,
         `${sprite[1]} ${fg(color, `${mark} ${label}`)}${elapsed ? fg("dim", elapsed) : ""}`,
         `${sprite[2]} ${fg("dim", clip(member.model ? flat(shortModel(member.model)) : "", textWidth))}`,
-        `${sprite[3]} ${detail}`,
+        `${indent} ${detail}`,
         ...(cardLines() === 5 ? [member.worker?.usage ? `${indent} ${usageLine(member.worker.usage, textWidth, fg)}` : ""] : []),
       ];
     };

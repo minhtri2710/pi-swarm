@@ -11,7 +11,7 @@ const stray = (row: string) => row.replace(/\u001b\[[0-9;:]*m/g, "").match(/[\u0
 const plain = (row: string) => row.replace(/\u001b\[[0-9;:]*m/g, "");
 
 test("the header bee fills its declared size with only styling sequences; asleep, a Z sits in its top right corner", () => {
-  assert.deepEqual([HEADER_BEE_WIDTH, HEADER_BEE_HEIGHT], [24, 8]);
+  assert.deepEqual([HEADER_BEE_WIDTH, HEADER_BEE_HEIGHT], [16, 5]);
   for (const mode of MODES) for (const sleeping of [false, true]) {
     const rows = renderHeaderBee(mode, sleeping);
     assert.equal(rows.length, HEADER_BEE_HEIGHT);
@@ -21,8 +21,8 @@ test("the header bee fills its declared size with only styling sequences; asleep
   assert.doesNotMatch(renderHeaderBee("truecolor", false).map(plain).join(""), /z/i);
 });
 
-test("a member bee is 4 rows of its declared width with only styling sequences, in every state", () => {
-  assert.deepEqual([MEMBER_BEE_WIDTH, MEMBER_BEE_HEIGHT], [14, 4]);
+test("a member bee is 3 rows of its declared width with only styling sequences, in every state", () => {
+  assert.deepEqual([MEMBER_BEE_WIDTH, MEMBER_BEE_HEIGHT], [10, 3]);
   for (const mode of MODES) for (const state of STATES) for (const isCoordinator of [false, true]) {
     const rows = renderMemberBee({ state, isCoordinator }, mode);
     assert.equal(rows.length, MEMBER_BEE_HEIGHT);
