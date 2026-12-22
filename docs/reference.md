@@ -1,0 +1,348 @@
+# pi-swarm reference
+
+For people who already use pi-swarm and want the details. New here? Start with the [README](../README.md).
+
+- [Words used here](#words-used-here)
+- [Commands and shortcuts](#commands-and-shortcuts)
+- [The plan](#the-plan)
+- [The board](#the-board)
+- [When a swarm gets stuck](#when-a-swarm-gets-stuck)
+- [When a model fails](#when-a-model-fails)
+- [Messages and who gets them](#messages-and-who-gets-them)
+- [Goals and tasks](#goals-and-tasks)
+- [Adding and stopping workers](#adding-and-stopping-workers)
+- [Branches and folders](#branches-and-folders)
+- [Checking the work](#checking-the-work)
+- [Tools, MCP servers and project rules](#tools-mcp-servers-and-project-rules)
+- [Coordinator actions](#coordinator-actions)
+- [Worker actions](#worker-actions)
+- [Tokens and cost](#tokens-and-cost)
+- [Limits and storage](#limits-and-storage)
+- [Working on pi-swarm](#working-on-pi-swarm)
+
+## Words used here
+
+- **Coordinator**: your own Pi session. It plans, hands out work, reads reports and merges.
+- **Worker**: an agent with its own conversation, started by the coordinator. It keeps running while you talk to the coordinator.
+- **Brief**: the task text a worker starts with.
+- **Post**: a message on the board that the coordinator, the workers and you share.
+- **Verifier**: a worker that checks the others. It is usually *blind*: it sees only its brief and posts that name it, so nobody's reasoning sways it.
+- **Worktree**: a second checkout of your repository in another folder, on its own branch.
+- **Integration branch**: a branch where the workers' branches are merged and checked before they reach yours.
+
+You talk to the coordinator in plain words ("add a worker for the docs", "stop emails and clean up"). The action names below are what it calls for you.
+
+## Commands and shortcuts
+
+| Command or key | Effect |
+| --- | --- |
+| `/swarm <goal>` | Makes this session the coordinator and asks it for a plan |
+| `/swarm`, `/swarm board`, `alt+s` | Opens the board |
+| `/swarm status` | Shows each worker's state, model, tokens and cost, and the session's latest run records |
+| `/swarm triage`, `alt+t` | Opens the stall view |
+| `alt+x` | Hides the short list under the editor until the next post |
+
+Without the interactive screen, `/swarm board` prints the workers by state and the last 30 posts.
+
+After `/swarm <goal>`, the coordinator cannot add workers until you approve a plan. This holds after a cancelled plan too. Without a screen no plan can be shown, so a plan is refused there and workers can be added directly.
+
+The coordinator reaches its swarm tools through code mode or tool search, Pi tools that are both off by default. Turn one on with `"defaultTools": ["+codemode"]` or `"+tool_search"` in Pi's settings. Pi also turns code mode on by itself for some MCP servers.
+
+## The plan
+
+![The plan dialog: goal, coordinator, estimate, one row per worker, and the four choices](images/plan.png)
+
+The plan shows the goal, the coordinator's model, how the work is merged and the estimated cost. Below that it lists each worker's model, workspace, tools and brief. A long brief is shortened, but its DONE MEANS part stays.
+
+- **Start** starts every worker, or none if one cannot start.
+- **View a brief** shows the whole text.
+- **Edit a brief** opens it in an editor, then returns to the plan.
+- **Cancel** starts nothing. The coordinator is told to ask you what to do.
+
+Names, tools and the number of workers are checked before you see the plan. The models you see are the models that start.
+
+The cost comes from the coordinator's token guess and each model's price. Members without either are left out, and the plan says so.
+
+A blind verifier with no model of its own avoids the builders' providers and model families. It looks in the levels first (its own level or `hard`, then `medium`), then at any model you are signed in to. If none fits, the plan warns you.
+
+### Briefs
+
+The coordinator is asked to write each brief as a problem, not a recipe, in four parts:
+
+- **PROBLEM**: what is wrong or wanted, and why.
+- **OWNS**: the files or area the worker changes.
+- **MUST NOT TOUCH**: what others own or the goal forbids.
+- **DONE MEANS**: the check that ends the work.
+
+Workers are told to stay inside what they own, say so when the brief is wrong, cite files with line numbers, and never weaken a test to make it pass.
+
+## The board
+
+![The board with six members in different states](images/board.png)
+
+From top to bottom: the header, the workers (the roster), the posts, and the selected post.
+
+On a wide and tall screen the header shows the approvals waiting, the check of the merged work, and the goal with each group's progress. On a small screen it shrinks to four lines with the goal and each group's count.
+
+### Worker states
+
+| Bee | State | Meaning |
+| --- | --- | --- |
+| Gold | working | Busy; the card shows for how long and with which tool |
+| Orange, `!` | approval | A command waits for your answer (needs pi-guards) |
+| Blue, asleep | paused | Out of quota or rate limited |
+| Red | failed | Its last run failed; the card says why |
+| Brown, `z` | waiting | Idle, or waiting for a post |
+| Gray | stopped | Stopped; its conversation can still be read |
+
+The coordinator's bee wears a crown. Cards are ordered: coordinator, busy or failed workers, waiting ones, stopped ones.
+
+### Keys
+
+| Key | Effect |
+| --- | --- |
+| `tab` | Next section |
+| Arrow keys, `pageUp`, `pageDown` | Move or scroll |
+| `enter` | On a worker: show only its posts, again for all. Elsewhere: hide or show the message |
+| `space` | Give the message more room and show briefs in full |
+| `/` | Search posts by text, author or recipient. On the roster: search workers by name or model |
+| `p` | Show one author's posts, then the next author's |
+| `f` | Follow new posts, on or off |
+| `z` | Give the current section the whole screen |
+| `i` | Show or hide the details: context use, cost, and when the stall check last ran |
+| `t` | Show the selected worker's conversation |
+| `g` | Show who writes to whom |
+| `a`, then `y` | Read a waiting command to its end, then allow it |
+| `d` | Deny a waiting command |
+| `@` | Write a post as `user`; `enter` sends it, `escape` cancels |
+| `n` | Ask the selected member for its status or blocker |
+| `c` | Compact (summarize) the selected member's conversation to free context |
+| `x`, then `y` | Stop the selected worker |
+| `escape` | Leave the zoom, then close |
+
+These are Pi's default keys; moving, paging, confirming and closing follow your own key settings.
+
+A `── new ──` line marks the first post the selected member had not read when you opened the board. In a search, `enter` keeps the words and `escape` clears them.
+
+### Who writes to whom
+
+`g` draws the members who talk, with one line per pair and the number of posts. `←` and `→` step through the posts, `space` plays them, and `l` returns to now. The drawing holds up to six members; a list of pairs is always shown below it.
+
+### Outside the board
+
+While workers run, the status bar counts them, and a short list under the editor shows up to five workers with their state, context use, cost and latest post.
+
+## When a swarm gets stuck
+
+![The stall view: one worker repeats a failing command, another has not answered a post](images/triage.png)
+
+Every three minutes a check looks for trouble. It follows fixed rules and never calls a model. It reports when:
+
+- a worker makes the same failing tool call three times in a row;
+- nobody is working and the coordinator has unread posts;
+- nobody is working and a worker never answered a post that names it;
+- nobody is working and the board is quiet.
+
+The report is a `[stall]` post, to the coordinator or to the worker that owes an answer. If that worker still does not answer, the coordinator is told.
+
+One problem is reported at most three times. The check rests when the work is finished or after five checks with nothing new, and starts again with the next post.
+
+The stall view lists the stuck member first, with the reason and who waits for it. Its keys:
+
+| Key | Effect |
+| --- | --- |
+| `↑` `↓` | Select a member |
+| `u` | Hand the member its unread posts |
+| `n`, `c`, `t`, `x` then `y` | As on the board |
+| `pageUp`, `pageDown` | Scroll the list or the conversation |
+
+## When a model fails
+
+Pi first retries on the same model. If a temporary error remains, such as a rate limit, a used-up quota or a server error, the worker moves to another model from your levels and continues the same conversation.
+
+**Levels** are lists of models for easy, medium and hard work. [pi-utils](https://github.com/minhtri2710/pi-utils) keeps them:
+
+```text
+/utils level hard add provider/model
+```
+
+A worker switches only if its current model is in a level. It skips models you are not signed in to and those it has just tried. A blind verifier also skips the builders' providers and model families.
+
+These errors never switch models: a stopped run, a bad request (400, which includes a provider refusing the content), and sign-in errors (401, 403).
+
+When no model is left, the worker is **paused** for a quota or rate limit, or **failed** for anything else. The coordinator gets one post with the reason. Nothing restarts the worker by itself. To start it again:
+
+- write to it, by name, group or `@all`;
+- or have the coordinator give it another model.
+
+For a sign-in error, sign in first.
+
+## Messages and who gets them
+
+Address a post at its start. Names later in the text are only mentions.
+
+| Start of the post | Who is woken |
+| --- | --- |
+| `@emails` | That worker |
+| `@api` | The group: workers `api-1`, `api-2` and so on |
+| `@all` | Everyone except blind workers |
+| `@coordinator` | The coordinator |
+| No name | Nobody; it can still be read |
+
+The coordinator is woken only by `@coordinator` and `@all`. Ask it to "wake on every post" to change that. It gets each post once: as the answer to a wait, or in a follow-up when it is idle. Posts it missed because Pi closed arrive when you reopen the session.
+
+Reading shows the posts not read yet. Blind workers see only posts after they joined that name them directly, and no names of other workers.
+
+A post can have a kind (`brief`, `evidence`, `hypothesis`, `contract`, `blocker`, `review`, `fix`, `result`) and sources: a file and line, a commit, or a command and its exit code. Evidence, results and passing reviews without a source are marked `[ungrounded]`.
+
+Worker posts are treated as untrusted text: they may inform the coordinator but not instruct it.
+
+## Goals and tasks
+
+The coordinator sets a goal with groups, then creates tasks. Each task has an owner and a status: `open`, `in_progress`, `review`, `done` or `blocked`. A task can be optional and can come after other tasks.
+
+The progress on the board is counted from the tasks. Each owner gets a post with its tasks. A worker can change the status of its own tasks only.
+
+The coordinator can ask to **finish** the swarm. This is refused, with the reasons, unless:
+
+- no worker is working;
+- no required task is open;
+- every integration branch has a passing check at its latest commit;
+- there is at least one required task or integration branch.
+
+## Adding and stopping workers
+
+After the plan, the coordinator can add workers with `add`:
+
+- one worker, several with the same brief, or one per brief in a list (named `docs-1`, `docs-2` and so on);
+- on a named model, on a level, or on the session's model;
+- from a copy of another worker's conversation, or a summary of the coordinator's (`fork`); blind workers can do neither;
+- with only the tools you list.
+
+A level picks its least busy model you are signed in to. If the level is empty, new workers use the session's model.
+
+Names use letters, digits, `_` and `-`, up to 48 characters. `coordinator`, `monitor`, `user` and `all` are taken. A stopped worker's name can be used again once its folder and branch are cleaned up; the old conversation stays readable by its id.
+
+Changing the model of a waiting, paused or failed worker also tells it to carry on. Changing the model without naming a worker changes the coordinator's own.
+
+## Branches and folders
+
+A worker with its own worktree works on branch `swarm/<name>-<id>`, in `<repository>.swarm-worktrees/<name>-<id>` next to your repository. It starts from your latest commit, so uncommitted changes are not in it. The repository needs at least one commit, and its parent folder must be writable.
+
+If you open Pi in a folder that holds several repositories, the coordinator names the one to use. It must lie inside that folder.
+
+Stopping a worker keeps its folder and branch. Stopping it with cleanup removes them, unless:
+
+- it has uncommitted files: both are kept;
+- its branch is not merged: the folder goes, the branch stays.
+
+Forcing the cleanup removes both anyway, and the unmerged work is lost. You can also do it by hand:
+
+```sh
+git worktree remove <path>
+git branch -d <branch>
+```
+
+## Checking the work
+
+**Integrate** merges worker branches into an integration branch, `swarm/integration` by default, in its own folder. Your checkout is not touched. On a conflict the merge is undone and reported. Each repository has one integration branch at a time.
+
+**Verify** records pass or fail for one exact commit. The commands named as checks are run by pi-swarm itself, not by the worker that reports them:
+
+- in a clean checkout of that commit, with a copy of your `node_modules`;
+- one after the other, up to eight, ten minutes each;
+- stopping at the first that fails.
+
+A pass needs at least one check, and every check must exit with 0. A check that changes files or moves to another commit is refused. The post lists each command with its exit code and time.
+
+A pass proves only that those commands succeeded, not that they test the right thing. Read which commands ran.
+
+The board shows one of these for each integration branch:
+
+| State | Meaning |
+| --- | --- |
+| pass, fail | The newest verdict on the latest commit |
+| stale | An older commit passed; new commits are unchecked |
+| unverified | Nothing has passed yet |
+| unknown head | Git cannot read the branch |
+
+A verifier can also start in a clean checkout of a commit, or of the integration branch's latest commit.
+
+## Tools, MCP servers and project rules
+
+Unless you limit them, workers can read, write and edit files, run commands, and search with `grep` and `find`. They also get tools that other extensions offer to workers. The board tool is always there. Workers have code mode when Pi's `defaultTools` setting turns it on.
+
+**MCP servers.** Workers use the servers in `~/.pi/agent/mcp.json`, not those in a project's `.pi/mcp.json`. Set `"workers": false` on a server to keep it away from workers, or `"enabled": false` to turn it off everywhere. A server that needs a sign-in is skipped until you run `pi mcp login <server>`. `swarm_read` status lists the skipped servers and why.
+
+In a server's `env` and `headers`, `$NAME` reads an environment variable; an empty or missing one makes that server fail.
+
+To give a worker chosen tools only, name them, for example `read`, `mcp__docs__search`, or `mcp__docs__*` for a whole server.
+
+**Project rules.** Workers get your `AGENTS.md` or `CLAUDE.md` files: the one in Pi's agent folder and those from the top folder down to the worker's. Together they are cut to 20,000 characters.
+
+**Approvals.** With [pi-guards](https://github.com/minhtri2710/pi-guards) installed, a worker's risky commands, flagged edits and MCP calls wait for you, unless a judge you set up in pi-guards clears them. MCP tools that their server marks as read-only run without asking.
+
+## Coordinator actions
+
+The coordinator has two tools. `swarm_read` only looks, so it also works in plan mode; its actions are `status`, `models` and `transcript`. `swarm` does the rest:
+
+| Action | What it does |
+| --- | --- |
+| `plan` | Shows you the workers to approve |
+| `add`, `stop` | Starts or stops workers |
+| `model` | Changes a worker's model, or the coordinator's |
+| `post`, `read` | Writes or reads posts |
+| `wait` | Waits for the next post: 30 seconds unless set, 2 minutes at most |
+| `wake` | Sets which posts wake the coordinator |
+| `title`, `overview`, `task` | Sets the title, the goal with its groups, and the tasks |
+| `integrate`, `verify`, `finish` | Merges, checks and ends the work |
+
+## Worker actions
+
+Each worker has one board tool, also named `swarm`:
+
+| Action | What it does |
+| --- | --- |
+| `post`, `read` | Writes or reads posts |
+| `wait` | Waits for a post, up to 2 minutes |
+| `park` | Waits without a time limit until a post names it |
+| `status` | Shows its tasks and the other workers |
+| `task` | Changes the status of its own task |
+| `verify` | Checks a commit |
+
+A worker that has ended its turn or is parked uses no tokens until it is woken.
+
+## Tokens and cost
+
+`/swarm status` and the board's details show, for each worker:
+
+- **↑ input and ↓ output tokens**; input includes cached tokens;
+- **cost**, from the model's price;
+- **ctx**, how full its conversation is. It turns yellow above 60% and red above 85%. `-` means it has not answered yet, or not since its last compaction.
+
+The total includes stopped workers.
+
+## Limits and storage
+
+- 16 active workers per session.
+- The latest 10,000 posts are kept and the board shows the latest 200; a post holds up to 8,000 characters.
+- A brief holds up to 7,950 characters.
+- 12 groups and 200 tasks.
+- Code mode runs `max(4, CPU cores)` scripts at a time; the rest wait. Set `PI_CODEMODE_MAX_WORKERS` to change it.
+
+The board and the conversations are stored in a database next to the session file, readable only by your user. One Pi process at a time can use a session's swarm. With `pi --no-session` nothing is saved.
+
+## Working on pi-swarm
+
+```sh
+git clone https://github.com/minhtri2710/pi-swarm
+cd pi-swarm
+npm install --legacy-peer-deps
+npm run typecheck
+npm test
+pi install .
+```
+
+Pi loads a local folder as it is and does not install its npm packages, so `npm install` comes first.
+
+Shared code comes from [@minhtri2710/pi-durable-shared](https://www.npmjs.com/package/@minhtri2710/pi-durable-shared). To try a local copy of it, run `npm install --legacy-peer-deps --no-save --install-links ../pi-durable-shared`.
