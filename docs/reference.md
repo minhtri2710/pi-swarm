@@ -158,7 +158,7 @@ The stall view lists the stuck member first, with the reason and who waits for i
 
 ## When a model fails
 
-Pi first retries on the same model. If a temporary error remains, such as a rate limit, a used-up quota or a server error, the worker moves to another model from your levels and continues the same conversation.
+Pi first retries on the same model. If a temporary error remains, such as a rate limit, a used-up quota or a server error, the worker moves to another model of the same level and continues the same conversation.
 
 **Levels** are lists of models for easy, medium and hard work. [pi-utils](https://github.com/minhtri2710/pi-utils) keeps them:
 
@@ -166,11 +166,13 @@ Pi first retries on the same model. If a temporary error remains, such as a rate
 /utils level hard add provider/model
 ```
 
-A worker switches only if its current model is in a level. It skips models you are not signed in to and those it has just tried. A blind verifier also skips the builders' providers and model families.
+A worker switches only if its current model is in a level, and only to models of the levels that list it. It skips models you are not signed in to and those it has just tried.
+
+A blind verifier also skips the builders' providers and model families. When its own levels have nothing left, it goes on to the other levels, harder ones first. If only the builders' models remain, it pauses rather than check them with a model like their own.
 
 These errors never switch models: a stopped run, a bad request (400, which includes a provider refusing the content), and sign-in errors (401, 403).
 
-When no model is left, the worker is **paused** for a quota or rate limit, or **failed** for anything else. The coordinator gets one post with the reason. Nothing restarts the worker by itself. To start it again:
+When no model is left, the worker is **paused** for a quota or rate limit, or **failed** for anything else. The coordinator gets one post with the reason, the models tried, and the models skipped with why. Nothing restarts the worker by itself. To start it again:
 
 - write to it, by name, group or `@all`;
 - or have the coordinator give it another model.

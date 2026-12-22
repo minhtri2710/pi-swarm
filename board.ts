@@ -8,7 +8,7 @@ import { processState } from "@minhtri2710/pi-durable-shared/process-state";
 import { fallbackModel, isTransientModelError, readLevels, reportModelFallback, TASK_LEVELS } from "@minhtri2710/pi-durable-shared/levels";
 import { codemodeSection as codemodeSectionFor } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { syncRuntimeModels, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
-import { taskLine, boardBatch, boardLine, boardRow, boardView, reaches, describeFailure, displayStatus, evaluateStall, hasEvidenceSource, inferPostKind, isPaused, loopOf, modelFamily, providerOfSpec, repoName, toolOutcomes, unfinishedWork, verificationBadge, verificationStatus, type VerificationSummary, mentions, mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, type BoardMessage, type Loop, type PostMeta, type PostSource, type Stall, type VerificationRecord } from "./swarm-utils.ts";
+import { taskLine, boardBatch, boardLine, boardRow, boardView, reaches, describeFailure, displayStatus, evaluateStall, hasEvidenceSource, inferPostKind, isPaused, loopOf, modelFamily, noModelLeft, providerOfSpec, repoName, toolOutcomes, unfinishedWork, verificationBadge, verificationStatus, type VerificationSummary, mentions, mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, type BoardMessage, type Loop, type PostMeta, type PostSource, type Stall, type VerificationRecord } from "./swarm-utils.ts";
 import { BoardPosted, MAX_MESSAGES, MAX_POST_LENGTH, type RuntimeRef, SHA_RE, Swarm, type SwarmState, type WaitCheckpoint, type Waiter, Waiters, type WorkerRecord, detached, snapshot, stateSchema, waitMs } from "./swarm-state.ts";
 import { integrationHeads, isAncestor, mainRepoOf, resolveCommit, resolveRepoDir, runChecksAt, verificationSummaries } from "./swarm-git.ts";
 
@@ -631,10 +631,10 @@ export async function admitBrief(runtime: DurableRuntime, worker: WorkerRecord) 
  * After worker run `submissionId` failed on its model with a transient error: in one commit, the worker's conversation
  * moves to the next model of the levels that list its model (`fallbackModel`), skipping those tried since its last
  * answer, and a continue reruns the turn there as the worker's current submission; the failed answer is not in the model
- * context, and the board and conversation stay. Returns the continue's submission and both models, the failed model and
- * those tried when none is left, or undefined when the worker moved on, its conversation is busy again, or its model is in no level.
+ * context, and the board and conversation stay. A blind worker goes on to the other levels when its own have none left.
+ * Returns the continue's submission and both models, the failed model, those tried and why no other is left, or undefined when the worker moved on, its conversation is busy again, or its model is in no level.
  */
-async function switchWorkerModel(runtime: DurableRuntime, registry: NonNullable<RuntimeRef["modelRegistry"]>, worker: WorkerRecord, submissionId: number): Promise<{ submissionId: number; from: string; to: string } | { from: string; attempted: string[] } | undefined> {
+async function switchWorkerModel(runtime: DurableRuntime, registry: NonNullable<RuntimeRef["modelRegistry"]>, worker: WorkerRecord, submissionId: number): Promise<{ submissionId: number; from: string; to: string } | { from: string; attempted: string[]; left: string } | undefined> {
   syncRuntimeModels(runtime, registry);
   const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
   if (!conversation) return undefined;
@@ -644,17 +644,18 @@ async function switchWorkerModel(runtime: DurableRuntime, registry: NonNullable<
     const levels = readLevels(), slash = current.model.indexOf("/");
     if (slash <= 0 || !TASK_LEVELS.some((level) => levels[level]?.some((entry) => entry.model === current.model))) return undefined;
     const attempted = [...new Set([...(current.attemptedModels ?? []), current.model])];
-    // A blind worker never moves to a provider or model family an active builder uses.
+    // A blind worker never moves to a provider or model family an active builder uses; when that leaves none of its levels, any level's model will do.
     const builderSpecs = current.blind ? doc.workers.filter((item) => item.status !== "stopped" && !item.blind).map((item) => item.model) : [];
     const builderProviders = new Set(builderSpecs.map(providerOfSpec)), builderFamilies = new Set(builderSpecs.map(modelFamily));
-    const skip = (entry: { model: string }) => builderProviders.has(providerOfSpec(entry.model)) || builderFamilies.has(modelFamily(entry.model));
-    const next = fallbackModel(levels, registry, { provider: current.model.slice(0, slash), modelId: current.model.slice(slash + 1) }, attempted, { skip });
+    const skip = (entry: { model: string }) => builderProviders.has(providerOfSpec(entry.model)) ? "a builder's provider" : builderFamilies.has(modelFamily(entry.model)) ? "a builder's model family" : undefined;
+    const skipped = new Map<string, string>();
+    const next = fallbackModel(levels, registry, { provider: current.model.slice(0, slash), modelId: current.model.slice(slash + 1) }, attempted, { anyLevel: current.blind, skip, onSkip: (model, reason) => skipped.set(model, reason) });
     let admitted: number | undefined;
     // A continue must be the commit's first table write; a run already going on queued posts settles the worker on its own.
     if (next) try { admitted = await conversation.admit(tx, { type: "continue" }); } catch (error) { if (error instanceof ConversationBusy) return undefined; throw error; }
     current.attemptedModels = attempted;
     const from = current.model;
-    if (!next || admitted === undefined) return { from, attempted };
+    if (!next || admitted === undefined) return { from, attempted, left: noModelLeft(attempted, skipped, current.blind) };
     await configure(tx, conversation.id, { model: { provider: next.provider, modelId: next.modelId }, ...(next.thinking ? { thinkingLevel: next.thinking } : {}) });
     current.model = next.spec;
     if (next.thinking) current.thinking = next.thinking;
@@ -701,7 +702,7 @@ export async function settleWorker(runtime: DurableRuntime, worker: WorkerRecord
     if (switched) reportModelFallback({ sessionId: runtime.sessionId, worker: `swarm worker ${worker.name}`, from: switched.from, reason: describeFailure(settled.reason!, settled.detail), ...("to" in switched ? { to: switched.to } : { tried: switched.attempted }) });
     if (switched && "submissionId" in switched) { void settleWorker(runtime, { ...worker, submissionId: switched.submissionId }); return; }
     // A run that ended without an answer keeps why on the worker (quota, auth or other), for status, the board view and the stall note.
-    if (settled.status !== "done") return await failWorker(runtime, worker, submissionId, `${describeFailure(settled.reason, settled.detail)}${switched && "attempted" in switched ? `; models tried: ${switched.attempted.join(", ")}, none of their levels left` : ""}`);
+    if (settled.status !== "done") return await failWorker(runtime, worker, submissionId, `${describeFailure(settled.reason, settled.detail)}${switched && "left" in switched ? `; ${switched.left}` : ""}`);
     await runtime.harness.commit(async (tx) => {
       const current = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id);
       if (!current) return;

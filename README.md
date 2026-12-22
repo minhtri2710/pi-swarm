@@ -60,7 +60,7 @@ Choose **Start**, or edit a worker's task first. Press `alt+s` to open the board
 
 - **Workers act with your permissions.** They can run commands and change files without asking. Install [pi-guards](https://github.com/minhtri2710/pi-guards) to be asked before risky ones.
 - **Every worker uses your model quota.** A session can have up to 16 workers. The plan's cost is an estimate, not a limit.
-- **A worker can run out of quota.** It pauses and the coordinator is told. To let workers move to another model by themselves, list your models in [pi-utils](https://github.com/minhtri2710/pi-utils).
+- **A worker can run out of quota.** List your models in [pi-utils](https://github.com/minhtri2710/pi-utils), and the worker moves to another one by itself. When none fits, it pauses and the coordinator is told which models it tried and skipped.
 - **Work stops when Pi closes.** Open the same session again and the workers carry on.
 - **Finished work leaves folders behind.** Worker branches and their folders, next to your repository, stay until you ask the coordinator to clean them up.
 

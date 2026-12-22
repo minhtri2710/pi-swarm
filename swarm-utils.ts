@@ -662,6 +662,12 @@ export const providerOfSpec = (spec: string) => {
   const slash = spec.indexOf("/");
   return slash > 0 ? spec.slice(0, slash) : spec;
 };
+/** Why a failed worker has no model to go on with: those it tried, and those of its levels (of every level when `blind`) it passed over with the reason; long lists are cut. */
+export function noModelLeft(tried: readonly string[], skipped: ReadonlyMap<string, string>, blind = false): string {
+  const list = (items: readonly string[]) => `${items.slice(0, 6).join(", ")}${items.length > 6 ? ` and ${items.length - 6} more` : ""}`;
+  const passed = [...skipped].map(([model, reason]) => `${oneLine(model, 60)} (${reason})`);
+  return `models tried: ${list(tried.map((model) => oneLine(model, 60)))}, ${blind ? "none usable in any level" : "none of their levels left"}${passed.length ? `; skipped: ${list(passed)}` : ""}`;
+}
 /** Bounded single-line brief for the plan card; when truncated and containing DONE MEANS, keeps the opening and DONE MEANS. */
 const planBriefLine = (brief: string, max = 300): string => {
   const flat = brief.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").replace(/\s+/g, " ").trim();

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { closeDurableRuntime, getDurableRuntime, hasDurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
-import { onModelFallback, registerLevelsProvider, type ModelFallback } from "@minhtri2710/pi-durable-shared/levels";
+import { onModelFallback, registerLevelsProvider, type LevelsConfig, type ModelFallback } from "@minhtri2710/pi-durable-shared/levels";
 import { mkdtempSync as mkAgentDir, rmSync as rmAgentDir } from "node:fs";
 import { tmpdir as agentTmp } from "node:os";
 import { join as agentJoin } from "node:path";
@@ -2022,6 +2022,78 @@ test("4.2 blind provider/family selection respects existing builders, level sear
     assert.equal(blindv.model, "openrouter/google/gemini-2.5-pro", "blind fallback skipped anthropic provider and claude family");
     assert.equal(blindv.attemptedModels, undefined, "attemptedModels cleared on success and never polluted by excluded builder models");
   } finally { unregister(); resetModelLoad(); resetDemotedModels(); await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
+/** A swarm with a builder on anthropic/claude-sonnet-4 and the worker "judge", added on zai/glm-5.4 as `params` say; every request to zai ends in `error`, every other model answers. No one is signed in to xai. */
+async function judgeSwarm(levels: LevelsConfig, error: string, params: object) {
+  const { resetDemotedModels, resetModelLoad } = await import("@minhtri2710/pi-durable-shared/levels");
+  const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
+  const { snapshot, Swarm } = await import("./swarm-state.ts");
+  resetDemotedModels(); resetModelLoad();
+  const s = await swarmOn();
+  const ids: Record<string, string[]> = { zai: ["glm-5.4"], anthropic: ["claude-sonnet-4", "claude-opus-4"], openrouter: ["anthropic/claude-3.7-sonnet"], openai: ["gpt-5"], google: ["gemini-2.5-flash"], xai: ["grok-3"] };
+  const fauxes = Object.fromEntries(Object.entries(ids).map(([provider, models]) => [provider, fauxProvider({ provider, models: models.map((id) => ({ id })) })]));
+  const used: string[] = [];
+  for (const [provider, faux] of Object.entries(fauxes)) faux.setResponses(Array.from({ length: 4 }, () => (_context: unknown, _options: unknown, _state: unknown, model: { id: string }) => {
+    used.push(`${provider}/${model.id}`);
+    return provider === "zai" ? fauxAssistantMessage("", { stopReason: "error", errorMessage: error }) : fauxAssistantMessage("verified");
+  }) as never);
+  Object.assign(s.ctx.modelRegistry, {
+    getAll: () => Object.values(fauxes).flatMap((faux) => faux.models), find: (provider: string, id: string) => fauxes[provider]?.getModel(id), hasConfiguredAuth: (model: { provider: string }) => model.provider !== "xai",
+    stream: (model: any, context: any, options: any) => fauxes[model.provider]!.provider.stream(model, context, options), streamSimple: (model: any, context: any, options: any) => fauxes[model.provider]!.provider.streamSimple(model, context, options),
+  });
+  const unregister = registerLevelsProvider(() => levels);
+  await s.swarmCall({ action: "read" });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm");
+  await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "b1", name: "builder", model: "anthropic/claude-sonnet-4", thinking: "off", brief: "build", conversationId: 900, submissionId: 0, status: "waiting", joined: 0 }); }, BACKGROUND_CONTEXT);
+  await s.swarmCall({ action: "add", name: "judge", brief: "check it", model: "zai/glm-5.4", ...params });
+  const settled = async () => {
+    for (let i = 0; i < 500; i++) { const judge = (await snapshot(runtime)).workers.find((item) => item.name === "judge")!; if (judge.status !== "working") return judge; await new Promise((resolve) => setTimeout(resolve, 10)); }
+    throw new Error("judge did not settle");
+  };
+  const notices = async () => (await snapshot(runtime)).messages.filter((message) => message.workerId === "monitor").map((message) => message.text);
+  return { ...s, used, settled, notices, shutdown: async () => { unregister(); resetDemotedModels(); resetModelLoad(); await s.shutdown(); } };
+}
+const GLM_QUOTA = "429 {\"error\":{\"code\":\"1308\",\"message\":\"Usage limit reached for 5 hour\"}}";
+
+test("a blind worker whose levels hold only a builder's family besides its failed model goes on, on another level's model no builder's family or provider has", async (t) => {
+  const s = await judgeSwarm({ easy: [{ model: "google/gemini-2.5-flash" }], medium: [{ model: "zai/glm-5.4" }, { model: "anthropic/claude-sonnet-4" }], hard: [{ model: "anthropic/claude-opus-4" }, { model: "openai/gpt-5", thinking: "high" }] }, GLM_QUOTA, { blind: true });
+  t.after(() => s.shutdown());
+  const judge = await s.settled();
+  assert.deepEqual([judge.status, judge.lastError, judge.model, judge.thinking], ["waiting", undefined, "openai/gpt-5", "high"]);
+  assert.deepEqual(s.used, ["zai/glm-5.4", "openai/gpt-5"]);
+  assert.deepEqual(await s.notices(), []);
+});
+
+test("a blind worker left with only builders' models pauses instead of giving up its independence, and says once what it tried and skipped", async (t) => {
+  const s = await judgeSwarm({ medium: [{ model: "zai/glm-5.4" }, { model: "anthropic/claude-sonnet-4" }], hard: [{ model: "openrouter/anthropic/claude-3.7-sonnet" }, { model: "xai/grok-3" }] }, GLM_QUOTA, { blind: true });
+  t.after(() => s.shutdown());
+  const judge = await s.settled();
+  assert.deepEqual([judge.status, judge.model, s.used], ["failed", "zai/glm-5.4", ["zai/glm-5.4"]]);
+  assert.match(judge.lastError!, /^quota or rate limit: .*; models tried: zai\/glm-5\.4, none usable in any level; skipped: anthropic\/claude-sonnet-4 \(a builder's provider\), openrouter\/anthropic\/claude-3\.7-sonnet \(a builder's model family\), xai\/grok-3 \(no credentials\)$/);
+  await s.on.agent_settled({}, s.ctx);
+  const notices = await s.notices();
+  assert.equal(notices.length, 1);
+  assert.ok(notices[0]!.startsWith("@coordinator [paused] judge is paused") && notices[0]!.includes(judge.lastError!), notices[0]);
+  assert.equal(s.sent.length, 1, "the coordinator is woken once");
+});
+
+test("a worker that is not blind does not leave its levels, and says which of their models it skipped", async (t) => {
+  const s = await judgeSwarm({ medium: [{ model: "zai/glm-5.4" }, { model: "xai/grok-3" }], hard: [{ model: "openai/gpt-5" }] }, GLM_QUOTA, {});
+  t.after(() => s.shutdown());
+  const judge = await s.settled();
+  assert.deepEqual([judge.status, judge.model, s.used], ["failed", "zai/glm-5.4", ["zai/glm-5.4"]]);
+  assert.match(judge.lastError!, /; models tried: zai\/glm-5\.4, none of their levels left; skipped: xai\/grok-3 \(no credentials\)$/);
+});
+
+test("a blind worker does not switch models on a bad request or a sign-in error", async (t) => {
+  for (const error of ["400 invalid_request_error: blocked by the content policy", "401 invalid api key"]) {
+    const s = await judgeSwarm({ medium: [{ model: "zai/glm-5.4" }], hard: [{ model: "openai/gpt-5" }] }, error, { blind: true });
+    t.after(() => s.shutdown());
+    const judge = await s.settled();
+    assert.deepEqual([judge.status, judge.model, s.used], ["failed", "zai/glm-5.4", ["zai/glm-5.4"]], error);
+    assert.doesNotMatch(judge.lastError!, /models tried/);
+  }
 });
 
 test("intra-batch checkGroupClash rejects ambiguous base and <base>-k names in the same batch in either order", async () => {

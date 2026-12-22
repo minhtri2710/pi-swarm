@@ -14,7 +14,7 @@ import { type TriageView } from "./triage-pane.ts";
  * `joined`: the board's sequence when it was added; earlier posts under its name are a predecessor's.  `lastReadSeq`,
  * `lastPostSeq`: the newest post it read and wrote; `lastError`: why its last run failed (quota, auth or other), until it works again.
  * `blind`: a verifier reached only by posts naming it itself (see `reaches`), never forked from or into.
- * `attemptedModels`: the models its runs failed on with a transient error since its last answer, each left for the next of its levels.
+ * `attemptedModels`: the models its runs failed on with a transient error since its last answer, each left for the next one.
  */
 export type WorkerRecord = { id: string; name: string; blind?: true; model: string; thinking: string; brief: string; conversationId: number; submissionId: number; status: "working" | "waiting" | "stopped" | "failed"; joined?: number; lastReadSeq?: number; lastPostSeq?: number; lastError?: string; startedAt?: string; cwd?: string; repo?: string; branch?: string; verifiedSha?: string; attemptedModels?: string[] };
 /**
