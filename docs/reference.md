@@ -141,6 +141,7 @@ While workers run, the status bar counts them, and a short list under the editor
 Every three minutes a check looks for trouble. It follows fixed rules and never calls a model. It reports when:
 
 - a worker makes the same failing tool call three times in a row;
+- nobody is working and workers are blocked on each other in a circle; the report names them;
 - nobody is working and the coordinator has unread posts;
 - nobody is working and a worker never answered a post that names it;
 - nobody is working and the board is quiet; the report names the tasks in review and the ones still open.

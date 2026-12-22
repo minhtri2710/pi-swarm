@@ -498,6 +498,22 @@ test("a worker repeating the same failing tool call three times is looping, whic
   assert.deepEqual(stallRules({ workers: [{ name: "builder", status: "working", joined: 0, loop }, { name: "verifier", status: "failed", joined: 0 }], messages: board([1, "builder", "@verifier check"]), sequence: 1, coordinatorLastReadSeq: 0, coordinatorSeen: [], coordinatorBusy: false, waiting: new Set() }), new Map([["coordinator", ["unread: 1 post"]], ["builder", ["looping: bash failed 3× in a row"]], ["verifier", ["failed", "unanswered: #1"]]]));
 });
 
+test("a stall names workers whose blockers wait on each other in a circle, and only blockers nobody above them answered", () => {
+  const workers = ["api", "ui", "docs"].map((name) => ({ name, status: "waiting" as const, joined: 0 }));
+  const posts = (...rows: [number, string, string][]) => board(...rows).map((message) => /\[blocker\]/.test(message.text) ? { ...message, kind: "blocker" as const } : message);
+  const judge = (messages: ReturnType<typeof posts>, over: object = {}) => stall({ workers, messages, sequence: messages.length, coordinatorLastReadSeq: messages.length, ...over }) as Stall;
+  const circle = posts([1, "api", "@ui [blocker] need the form fields"], [2, "ui", "@docs [blocker] need the wording"], [3, "docs", "@api [blocker] need the schema"]);
+  assert.deepEqual(judge(circle), { target: "coordinator", subject: "api", sig: "circle:3", text: "@coordinator [stall] workers wait on each other: api waits on ui (#1), ui waits on docs (#2), docs waits on api (#3). None can go on; decide one of these blockers (swarm post)." });
+  assert.equal(judge(circle, { coordinatorLastReadSeq: 0 }).sig, "circle:3", "named before the coordinator's unread posts");
+  assert.equal(judge(circle, { workers: workers.map((worker) => worker.name === "ui" ? { ...worker, status: "working" } : worker) }), undefined, "someone still works");
+  // The coordinator answered one of them: the circle is open.
+  assert.doesNotMatch(judge([...circle, ...posts([4, "coordinator", "@ui use the old wording"])]).sig, /^circle/);
+  // A question and its answer name each other too, but nobody is blocked.
+  assert.doesNotMatch(judge(posts([1, "api", "@ui check the form"], [2, "ui", "@api checked, fine"])).sig, /^circle/);
+  // A chain that ends at someone who is not blocked is no circle.
+  assert.doesNotMatch(judge(posts([1, "docs", "@ui [blocker] a"], [2, "ui", "@api [blocker] b"])).sig, /^circle/);
+});
+
 test("waitersOn follows waits through chains: a member whose newest post names another that has not posted since waits on it", () => {
   const members = ["coordinator", "api", "ui", "docs", "lone"].map((name) => ({ name }));
   // docs waits on ui, ui on api, api on coordinator; lone's @all post waits on no one, and the coordinator's post to docs
