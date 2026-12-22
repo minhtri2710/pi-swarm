@@ -80,9 +80,9 @@ Workers are told to stay inside what they own, say so when the brief is wrong, c
 
 ![The board with six members in different states](images/board.png)
 
-From top to bottom: the header, the workers (the roster), the posts, and the selected post.
+The board covers the whole terminal and follows its size. From top to bottom: the header, the workers (the roster), the posts, and the selected post.
 
-On a wide and tall screen the header shows the approvals waiting, the check of the merged work, and the goal with each group's progress. On a small screen it shrinks to four lines with the goal and each group's count.
+On a wide and tall screen the header shows the approvals waiting, the check of the merged work, and the goal with each group's progress. On a small screen it shrinks to at most four lines with the goal and each group's count.
 
 ### Worker states
 
