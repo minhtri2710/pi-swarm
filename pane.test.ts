@@ -214,7 +214,7 @@ test("the board spans the width with rules and no side borders, shows the overvi
     assert.match(screen, /○ Verify\s+━{2}─{8} 1\/5\s+Coder failed/);
     assert.match(screen, /Roster · 3 members\s*$/m);
     assert.match(screen, /♛ coordinator[^\n]*Scout[^\n]*Coder/);
-    assert.match(screen, /^\s+opus\s+off\s+off\s*$/m, "each card shows its member's model without the provider");
+    assert.match(screen.replace(/[▀▄█]/g, " "), /^\s+opus\s+off\s+off\s*$/m, "each card shows its member's model without the provider");
     assert.match(hintOf(pane.render(120)), /z zoom · i details/);
     pane.handleInput("i");
     pane.handleInput("i");
@@ -473,20 +473,73 @@ test("the roster is one grid of every member, stopped ones last, and / in the ro
   });
 });
 
-test("a short pane drops the overview before the posts and keeps one roster row", async () => {
+test("a short pane folds the overview to two lines of the small header, and keeps one roster row and the posts", async () => {
   await harness(board()).run(async (pane, tui) => {
     pane.handleInput("i");
-    tui.terminal.rows = 24;
-    let screen = plain(pane.render(100));
-    assert.doesNotMatch(screen, /Overview/);
-    assert.match(screen, /Roster · 3 members/);
-    assert.match(screen, /Posts · 3 total/);
-    assert.match(screen, /> #3 \d\d:\d\d Coder run/);
-    tui.terminal.rows = 30;
-    screen = plain(pane.render(100));
-    assert.doesNotMatch(screen, /Overview/);
-    assert.match(screen, /> #3 \d\d:\d\d Coder run/);
-    assert.match(screen, /Message · #3 Coder/);
+    for (const rows of [24, 30]) {
+      tui.terminal.rows = rows;
+      const screen = plain(pane.render(100)), lines = screen.split("\n");
+      assert.match(lines[2]!, /Overview · 4 of 8 tasks done · Ship the board/, `${rows} rows`);
+      assert.match(lines[3]!, /✓ Build 3\/3 · ○ Verify 1\/5/);
+      assert.equal(lines[5], "─".repeat(100), "the small header is a card bee's four rows");
+      assert.doesNotMatch(screen, /phase one|━/);
+      assert.match(screen, /Roster · 3 members/);
+      assert.match(screen, /Posts · 3 total/);
+      assert.match(screen, /> #3 \d\d:\d\d Coder run/);
+      if (rows === 30) assert.match(screen, /Message · #3 Coder/);
+    }
+  });
+});
+
+test("every line fits the width exactly, within the pane's height, and the overview shows once in the header at every size", async () => {
+  const states = ["working", "waiting", "paused", "failed", "stopped"];
+  const crowd: PaneView = { ...board(), verification: [{ repo: "/w/api", branch: "swarm/integration", state: "verified", headSha: "9d41e07abcdef" }],
+    overview: { goal: "Ship the board to every terminal ".repeat(12), subtitle: "phase one", groups: Array.from({ length: 7 }, (_, index) => ({ id: `g${index}`, title: `Group ${index} 日本`, done: index, total: 7, assignees: ["Bee0", "Bee3"] })) },
+    workers: Array.from({ length: 9 }, (_, index) => worker(`w${index}`, `Bee${index}`, { status: states[index % 5], active: index % 5 !== 4, lastError: "quota or rate limit: 429", ...(index === 0 ? { parked: [{ taskId: 7, command: "git push", reason: "pushes" }] } : {}) })) };
+  for (const view of [board(), crowd]) await harness(view).run(async (pane, tui) => {
+    for (const width of [60, 100, 180, 240]) for (const rows of [16, 24, 30, 40, 60]) for (const key of ["", "i", "i"]) {
+      if (key) pane.handleInput(key);
+      tui.terminal.rows = rows;
+      const at = `${width}x${rows}`, lines = pane.render(width) as string[], text = plain(lines).split("\n");
+      for (const line of lines) assert.equal(visibleWidth(line), width, `${at}: ${line}`);
+      if (rows >= 30) assert.equal(lines.length, Math.floor(rows * 0.96) - 2, at);
+      const found = text.flatMap((line, index) => /Overview · \d+ of \d+ tasks done/.test(line) ? [index] : []);
+      assert.equal(found.length, 1, at);
+      // Rows of cards never touch: a blank line stands between the last line of one and the names of the next.
+      const names = text.flatMap((line, index) => /(?:coordinator|Bee\d|Scout|Coder)/.test(line) && /[▀▄█]/.test(line) && index > text.findIndex((row) => row.includes("Roster ·")) ? [index] : []);
+      for (const index of names.slice(1)) assert.equal(text[index - 1]!.trim(), "", at);
+      assert.ok(found[0]! < text.findIndex((line) => line.includes("Roster ·")), at);
+    }
+  });
+});
+
+test("a wide and tall pane fills the header beside the queen with the whole overview, and the cards share the width", async () => {
+  await harness({ ...board(), verification: [{ state: "verified", headSha: "9d41e07abcdef" }] }).run(async (pane, tui) => {
+    tui.terminal.rows = 60;
+    for (const width of [180, 240]) {
+      const text = plain(pane.render(width)).split("\n"), roster = text.findIndex((line) => line.includes("Roster ·"));
+      const header = text.slice(1, roster - 1);
+      assert.equal(header.length, 10);
+      assert.deepEqual([header[0]!.trim(), header.at(-1)!.trim()], ["", ""], "a blank line sets the header off from both rules");
+      const said = header.map((line) => line.replace(/[▀▄█]/g, " ").trim()).filter(Boolean);
+      assert.equal(said.length, 7, "one line at most is left as a gap");
+      for (const part of [/Swarm board "Ship it"/, /9d41e07 · pass/, /4 of 8 tasks done/, /Ship the board/, /phase one/, /✓ Build\s+━+ 3\/3\s+Scout working/, /○ Verify\s+━+─+ 1\/5\s+Coder failed/]) assert.equal(said.filter((line) => part.test(line)).length, 1, String(part));
+      const cards = text[roster + 1]!;
+      assert.ok(cards.indexOf("Coder") > width * 2 / 3 && cards.indexOf("Scout") > width / 3 && cards.indexOf("Scout") < width / 2, cards);
+    }
+  });
+  // Text shorter than the queen is centred on her: as many blank lines above it as below, give or take one.
+  await harness({ ...board(), overview: { goal: "Ship the board", groups: board().overview!.groups } }).run(async (pane, tui) => {
+    tui.terminal.rows = 60;
+    const said = plain(pane.render(180)).split("\n").slice(2, 10).map((line) => line.replace(/[▀▄█]/g, " ").trim());
+    const first = said.findIndex(Boolean), after = said.length - 1 - said.findLastIndex(Boolean);
+    assert.match(said[first]!, /Swarm board/);
+    assert.ok(Math.abs(first - after) <= 1, `${first} above, ${after} below`);
+  });
+  // Without an overview there is nothing to put beside the queen: the small header stays.
+  await harness({ ...board(), overview: undefined }).run(async (pane, tui) => {
+    tui.terminal.rows = 60;
+    assert.equal(plain(pane.render(180)).split("\n")[5], "─".repeat(180));
   });
 });
 

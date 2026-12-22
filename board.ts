@@ -8,8 +8,8 @@ import { processState } from "@minhtri2710/pi-durable-shared/process-state";
 import { fallbackModel, isTransientModelError, readLevels, reportModelFallback, TASK_LEVELS } from "@minhtri2710/pi-durable-shared/levels";
 import { codemodeSection as codemodeSectionFor } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { syncRuntimeModels, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
-import { taskLine, boardBatch, boardLine, boardRow, boardView, reaches, describeFailure, displayStatus, evaluateStall, hasEvidenceSource, inferPostKind, loopOf, modelFamily, providerOfSpec, repoName, toolOutcomes, unfinishedWork, verificationBadge, verificationStatus, type VerificationSummary, mentions, mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, type BoardMessage, type Loop, type PostMeta, type PostSource, type Stall, type VerificationRecord } from "./swarm-utils.ts";
-import { BoardPosted, MAX_MESSAGES, MAX_POST_LENGTH, type RuntimeRef, SHA_RE, Swarm, type SwarmState, type WaitCheckpoint, type Waiter, Waiters, type WorkerRecord, snapshot, stateSchema, waitMs } from "./swarm-state.ts";
+import { taskLine, boardBatch, boardLine, boardRow, boardView, reaches, describeFailure, displayStatus, evaluateStall, hasEvidenceSource, inferPostKind, isPaused, loopOf, modelFamily, providerOfSpec, repoName, toolOutcomes, unfinishedWork, verificationBadge, verificationStatus, type VerificationSummary, mentions, mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, type BoardMessage, type Loop, type PostMeta, type PostSource, type Stall, type VerificationRecord } from "./swarm-utils.ts";
+import { BoardPosted, MAX_MESSAGES, MAX_POST_LENGTH, type RuntimeRef, SHA_RE, Swarm, type SwarmState, type WaitCheckpoint, type Waiter, Waiters, type WorkerRecord, detached, snapshot, stateSchema, waitMs } from "./swarm-state.ts";
 import { integrationHeads, isAncestor, mainRepoOf, resolveCommit, resolveRepoDir, runChecksAt, verificationSummaries } from "./swarm-git.ts";
 
 /** The peer board: posts and their delivery to workers and the coordinator, waits, the stall monitor, worker settling. */
@@ -196,8 +196,8 @@ export function markSeen(ref: RuntimeRef, rows: readonly BoardMessage[]) {
 const isSeen = (ref: RuntimeRef, state: Readonly<SwarmState>, seq: number) => ref.seen?.has(seq) === true || state.coordinatorSeen.includes(seq);
 /**
  * Records `rows` as seen by the coordinator (read, waited for or sent) and moves `coordinatorLastReadSeq` over every
- * post it has seen, its own and the monitor's, stopping before the first worker post it has not: a post the wake filter
- * passed over stays unread, so the stall monitor names it and a wait without `since` returns it.
+ * post it has seen, its own and the monitor's notes to others, stopping before the first it has not: a post the wake
+ * filter passed over stays unread, so the stall monitor names it, and a wait without `since` returns it.
  */
 export async function noteRead(runtime: DurableRuntime, rows: readonly BoardMessage[]) {
   if (!rows.length) return;
@@ -206,14 +206,18 @@ export async function noteRead(runtime: DurableRuntime, rows: readonly BoardMess
     let cursor = doc.coordinatorLastReadSeq;
     for (const message of doc.messages) {
       if (message.seq <= cursor) continue;
-      if (message.workerId !== "coordinator" && message.workerId !== "monitor" && !seen.has(message.seq)) break;
+      if (message.workerId !== "coordinator" && !(message.workerId === "monitor" && !mentions(message, "coordinator")) && !seen.has(message.seq)) break;
       cursor = message.seq;
     }
     doc.coordinatorLastReadSeq = cursor;
     doc.coordinatorSeen = [...seen].filter((seq) => seq > cursor).sort((a, b) => a - b);
   }, BACKGROUND_CONTEXT);
 }
-/** `unseen`: leave out posts the coordinator has seen, for a wait that starts at the delivered cursor, not at a `since`. */
+/**
+ * The coordinator's wait: the posts after `cursor` now, or the next ones. `unseen`: leave out posts the coordinator has
+ * seen, for a wait that starts at the delivered cursor, not at a `since`. A worker's failure the coordinator has not seen
+ * ends the wait even from before `since`: a coordinator that waits from its own newest post would else never hear of it.
+ */
 export async function nextBoardRows(ref: RuntimeRef, runtime: DurableRuntime, cursor: number, unseen: boolean, mentionsOnly: boolean, timeoutMs: number, signal: AbortSignal | undefined) {
   await runtime.harness.commit(async (tx) => { await tx.doc(Swarm); }, BACKGROUND_CONTEXT);
   const watch = await runtime.harness.watchDoc(Swarm, BACKGROUND_CONTEXT);
@@ -228,6 +232,7 @@ export async function nextBoardRows(ref: RuntimeRef, runtime: DurableRuntime, cu
     const check = async (state: Readonly<SwarmState>) => {
       if (done) return;
       const rows = selectMessages(state.messages, cursor, "coordinator", { mentionsOf: mentionsOnly ? "coordinator" : undefined }).filter((row) => !unseen || !isSeen(ref, state, row.seq));
+      rows.unshift(...state.messages.filter((row) => row.seq <= cursor && row.seq > state.coordinatorLastReadSeq && row.requestId?.startsWith(FAILURE) && !isSeen(ref, state, row.seq)));
       if (rows.length) finish(rows);
     };
     if (signal?.aborted) return stop();
@@ -271,7 +276,7 @@ export async function appendMessage(runtime: DurableRuntime, workerId: string, t
   await runtime.harness.commit(async (tx) => {
     const state = await tx.doc(Swarm), parked = await tx.doc(Waiters);
     const earlier = requestId ? state.messages.find((item) => item.requestId === requestId) : undefined;
-    if (earlier) { message = { ...earlier, mentions: [...earlier.mentions], ...(earlier.sources ? { sources: earlier.sources.map((source) => ({ ...source })) } : {}) }; return; }
+    if (earlier) { message = detached(earlier); return; }
     inCommit?.check?.(state, parked);
     const text = typeof textOf === "string" ? textOf : textOf(state);
     if (typeof textOf !== "string") precheck(text);
@@ -313,7 +318,7 @@ export async function appendMessage(runtime: DurableRuntime, workerId: string, t
       if (live(index)) return [{ ...waiter, held: [...waiter.held ?? [], message.seq] }];
       return waiter.held?.length ? [{ ...waiter }] : [];
     });
-    nextWaiters = parked.waiters.map((waiter) => ({ ...waiter }));
+    nextWaiters = detached(parked.waiters);
     due.forEach((waiter, index) => { if (waiter.name && live(index)) woken.add(waiter.name.toLowerCase()); });
     state.sequence = message.seq;
     state.messages.push(message);
@@ -337,7 +342,7 @@ export async function appendMessage(runtime: DurableRuntime, workerId: string, t
     if (author) { author.lastPostSeq = message.seq; }
     inCommit?.apply?.(state, message);
     if (state.messages.length > MAX_MESSAGES) state.messages.splice(0, state.messages.length - MAX_MESSAGES);
-    workers = state.workers.map((item) => ({ ...item }));
+    workers = detached(state.workers);
   }, BACKGROUND_CONTEXT);
   if (nextWaiters) applyWaiters([...refs.values()].find((item) => item.value === runtime), nextWaiters);
   return { message, woken, workers, verification };
@@ -389,7 +394,7 @@ async function dropWaiter(ref: RuntimeRef, api: ToolExecutionApi, context: Conte
   const { held, next } = await api.commit(async (tx) => {
     const parked = await tx.doc(Waiters), own = parked.waiters.find((waiter) => waiter.taskId === api.taskId);
     parked.waiters = parked.waiters.filter((waiter) => waiter !== own);
-    return { held: [...own?.held ?? []], next: parked.waiters.map((waiter) => ({ ...waiter })) };
+    return { held: [...own?.held ?? []], next: detached(parked.waiters) };
   }, context);
   applyWaiters(ref, next);
   const runtime = ref.value;
@@ -406,7 +411,7 @@ export async function reclaimWaiter(runtime: DurableRuntime, taskId: number) {
     const parked = await tx.doc(Waiters), own = parked.waiters.find((waiter) => waiter.taskId === taskId && !waiter.returned);
     if (!own) return { stranded: undefined, next: undefined };
     parked.waiters = parked.waiters.filter((waiter) => waiter !== own);
-    return { stranded: { name: own.name, conversationId: own.conversationId, held: [...own.held ?? []] }, next: parked.waiters.map((waiter) => ({ ...waiter })) };
+    return { stranded: { name: own.name, conversationId: own.conversationId, held: [...own.held ?? []] }, next: detached(parked.waiters) };
   }, BACKGROUND_CONTEXT);
   if (next) applyWaiters([...refs.values()].find((item) => item.value === runtime), next);
   if (stranded?.name && stranded.held.length) await deliverHeld(runtime, stranded.held, (worker) => worker.conversationId === stranded.conversationId);
@@ -448,7 +453,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
       if (!own) throw new Error(`No task ${args.taskId ?? ""} of yours; yours: ${mine.map((item) => item.id).join(", ") || "none"}`);
       if (!args.taskStatus) throw new Error("task requires taskStatus");
       own.status = args.taskStatus;
-      return { ...own };
+      return detached(own);
     }, context);
     return { output: `Task ${taskLine(task)}` };
   }
@@ -496,7 +501,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
       const rows = selectMessages((await tx.doc(Swarm)).messages, cursor, worker?.name, view);
       const current = worker && (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id), newest = Math.max(0, ...rows.map((row) => row.seq));
       if (current && newest > (current.lastReadSeq ?? 0)) current.lastReadSeq = newest;
-      return { messages: rows.map((message) => ({ ...message, mentions: [...message.mentions] })), nextWaiters: parked.waiters.map((waiter) => ({ ...waiter })) };
+      return { messages: detached(rows), nextWaiters: detached(parked.waiters) };
     }, context);
     applyWaiters(ref, nextWaiters);
     return { output: messages.length ? capBoardOutput(formatRows(messages), messages) : (isPark ? "Wait ended." : "Wait timed out.") };
@@ -506,17 +511,16 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
   // Check and register in one commit, so a post either lands before the check or finds the waiter.
   const { ready, nextWaiters } = await api.commit(async (tx) => {
     const doc = await tx.doc(Swarm), messages = selectMessages(doc.messages, cursor, worker?.name, view);
-    // Draft values do not outlive the commit.
     if (messages.length) {
       const current = worker && doc.workers.find((item) => item.id === worker.id), newest = Math.max(...messages.map((row) => row.seq));
       if (current && newest > (current.lastReadSeq ?? 0)) current.lastReadSeq = newest;
-      return { ready: messages.map((message) => ({ ...message, mentions: [...message.mentions] })), nextWaiters: undefined };
+      return { ready: detached(messages), nextWaiters: undefined };
     }
     const parked = await tx.doc(Waiters);
     // This worker's earlier wait, which returned, is done with: one entry per worker.
     parked.waiters = parked.waiters.filter((waiter) => !(waiter.returned && waiter.conversationId === worker?.conversationId));
     if (!parked.waiters.some((waiter) => waiter.taskId === api.taskId)) parked.waiters.push({ taskId: api.taskId, cursor, ...(worker ? { name: worker.name, conversationId: worker.conversationId } : {}), ...(effectiveMentionsOnly && worker ? { mentionsOnly: true as const } : {}), ...(isPark ? { indefinite: true as const } : {}), ...(reason ? { reason } : {}) });
-    return { ready: [] as BoardMessage[], nextWaiters: parked.waiters.map((waiter) => ({ ...waiter })) };
+    return { ready: [] as BoardMessage[], nextWaiters: detached(parked.waiters) };
   }, context);
   if (ready.length) return { output: capBoardOutput(formatRows(ready), ready) };
   if (nextWaiters) applyWaiters(ref, nextWaiters);
@@ -658,6 +662,31 @@ async function switchWorkerModel(runtime: DurableRuntime, registry: NonNullable<
     return { submissionId: admitted, from, to: next.spec };
   }, BACKGROUND_CONTEXT);
 }
+/** `requestId` of the notice a worker's failed run leaves on the board. */
+const FAILURE = "failure:";
+class WorkerMovedOn extends Error {}
+/**
+ * Records that worker run `submissionId` failed with no model left to go on with, and tells the coordinator: one commit
+ * marks the worker and posts the reason as `monitor`, so a failure is reported exactly once, through the same cursors as any
+ * post (an open wait returns it, else a follow-up carries it, also after a restart). Nothing for a worker that was
+ * stopped or given newer work.
+ */
+async function failWorker(runtime: DurableRuntime, worker: WorkerRecord, submissionId: number, reason: string) {
+  const ref = [...refs.values()].find((item) => item.value === runtime);
+  try {
+    const { message } = await appendMessage(runtime, "monitor", () => {
+      const state = isPaused({ status: "failed", lastError: reason }) ? "paused" : "failed";
+      return `@coordinator [${state}] ${worker.name} ${state === "paused" ? "is paused" : "failed"} and stays so until you act: ${reason}. Switch its model (swarm model), post to it to try again, or stop it.`;
+    }, `${FAILURE}${submissionId}`, { kind: "blocker" }, {
+      check: (state) => { const current = state.workers.find((item) => item.id === worker.id); if (current?.submissionId !== submissionId || current.status !== "working") throw new WorkerMovedOn(); },
+      apply: (state) => settleWorkerSubmission(state.workers.find((item) => item.id === worker.id)!, submissionId, "failed", reason),
+    });
+    if (ref) toCoordinator(ref, message);
+  } catch (error) { if (!(error instanceof WorkerMovedOn)) throw error; }
+  await ref?.flushUsage?.().catch(() => {});
+  // A failed worker may be the last one the monitor was waiting on.
+  if (ref) ensureMonitor(ref);
+}
 export async function settleWorker(runtime: DurableRuntime, worker: WorkerRecord) {
   const submissionId = worker.submissionId as SubmissionId;
   // One watcher per submission in this process, however many posts, recoveries or reloads start one.
@@ -672,24 +701,16 @@ export async function settleWorker(runtime: DurableRuntime, worker: WorkerRecord
     if (switched) reportModelFallback({ sessionId: runtime.sessionId, worker: `swarm worker ${worker.name}`, from: switched.from, reason: describeFailure(settled.reason!, settled.detail), ...("to" in switched ? { to: switched.to } : { tried: switched.attempted }) });
     if (switched && "submissionId" in switched) { void settleWorker(runtime, { ...worker, submissionId: switched.submissionId }); return; }
     // A run that ended without an answer keeps why on the worker (quota, auth or other), for status, the board view and the stall note.
-    const failure = settled.status === "done" ? undefined : `${describeFailure(settled.reason, settled.detail)}${switched && "attempted" in switched ? `; models tried: ${switched.attempted.join(", ")}, none of their levels left` : ""}`;
+    if (settled.status !== "done") return await failWorker(runtime, worker, submissionId, `${describeFailure(settled.reason, settled.detail)}${switched && "attempted" in switched ? `; models tried: ${switched.attempted.join(", ")}, none of their levels left` : ""}`);
     await runtime.harness.commit(async (tx) => {
       const current = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id);
       if (!current) return;
-      if (settled.status === "done" && current.submissionId === submissionId) delete current.attemptedModels;
-      settleWorkerSubmission(current, submissionId, settled.status === "done" ? "waiting" : "failed", failure);
+      if (current.submissionId === submissionId) delete current.attemptedModels;
+      settleWorkerSubmission(current, submissionId);
     }, BACKGROUND_CONTEXT);
     await ref?.flushUsage?.().catch(() => {});
-    // A failed worker may be the last one the monitor was waiting on.
-    if (ref && settled.status !== "done") ensureMonitor(ref);
   } catch (error) {
-    await runtime.harness.commit(async (tx) => {
-      const current = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id);
-      if (current) settleWorkerSubmission(current, submissionId, "failed", describeFailure(error instanceof Error ? error.message : String(error)));
-    }, BACKGROUND_CONTEXT).catch(() => {});
-    const ref = [...refs.values()].find((item) => item.value === runtime);
-    await ref?.flushUsage?.().catch(() => {});    // A failed worker may be the last one the monitor was waiting on.
-    if (ref) ensureMonitor(ref);
+    await failWorker(runtime, worker, submissionId, describeFailure(error instanceof Error ? error.message : String(error))).catch(() => {});
   } finally {
     runtime.settling.delete(submissionId);
   }

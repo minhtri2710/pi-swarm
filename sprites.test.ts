@@ -10,19 +10,19 @@ const stray = (row: string) => row.replace(/\u001b\[[0-9;:]*m/g, "").match(/[\u0
 
 const plain = (row: string) => row.replace(/\u001b\[[0-9;:]*m/g, "");
 
-test("the header bee fills its declared size with only styling sequences; asleep, a Z sits in its top left corner", () => {
-  assert.equal(HEADER_BEE_HEIGHT, 4);
+test("the header bee fills its declared size with only styling sequences; asleep, a Z sits in its top right corner", () => {
+  assert.deepEqual([HEADER_BEE_WIDTH, HEADER_BEE_HEIGHT], [24, 8]);
   for (const mode of MODES) for (const sleeping of [false, true]) {
     const rows = renderHeaderBee(mode, sleeping);
     assert.equal(rows.length, HEADER_BEE_HEIGHT);
     for (const row of rows) { assert.equal(visibleWidth(row), HEADER_BEE_WIDTH); assert.equal(stray(row), null); }
   }
-  assert.equal(plain(renderHeaderBee("truecolor", true)[0]!)[0], "Z");
+  assert.equal(plain(renderHeaderBee("truecolor", true)[0]!).at(-1), "Z");
   assert.doesNotMatch(renderHeaderBee("truecolor", false).map(plain).join(""), /z/i);
 });
 
-test("a member bee is 2 rows of its declared width with only styling sequences, in every state", () => {
-  assert.equal(MEMBER_BEE_HEIGHT, 2);
+test("a member bee is 4 rows of its declared width with only styling sequences, in every state", () => {
+  assert.deepEqual([MEMBER_BEE_WIDTH, MEMBER_BEE_HEIGHT], [14, 4]);
   for (const mode of MODES) for (const state of STATES) for (const isCoordinator of [false, true]) {
     const rows = renderMemberBee({ state, isCoordinator }, mode);
     assert.equal(rows.length, MEMBER_BEE_HEIGHT);
@@ -30,13 +30,19 @@ test("a member bee is 2 rows of its declared width with only styling sequences, 
   }
 });
 
-test("member bees differ by state and for the coordinator; only a waiting one shows a z", () => {
-  const sprite = (state: MemberBeeState, isCoordinator = false) => renderMemberBee({ state, isCoordinator }, "truecolor").join("\n");
-  assert.equal(new Set(STATES.map((state) => sprite(state))).size, STATES.length);
-  assert.notEqual(sprite("working", true), sprite("working"));
-  for (const state of STATES) assert.equal(plain(sprite(state))[0] === "z", state === "waiting", state);
-  // The coordinator's crown changes the shape of its top row, not only its colour.
-  assert.notEqual(plain(sprite("working", true).split("\n")[0]!), plain(sprite("working").split("\n")[0]!));
+test("member bees differ by state and for the coordinator in both colour modes; only a waiting one shows a z, only an approval a !", () => {
+  for (const mode of MODES) {
+    const sprite = (state: MemberBeeState, isCoordinator = false) => renderMemberBee({ state, isCoordinator }, mode).join("\n");
+    assert.equal(new Set(STATES.map((state) => sprite(state))).size, STATES.length);
+    assert.notEqual(sprite("working", true), sprite("working"));
+    for (const state of STATES) {
+      const corner = plain(sprite(state)).split("\n")[0]!.at(-1);
+      assert.equal(corner === "z", state === "waiting", state);
+      assert.equal(corner === "!", state === "approval", state);
+    }
+    // The coordinator's crown changes the shape of its top row, not only its colour.
+    assert.notEqual(plain(sprite("working", true).split("\n")[0]!), plain(sprite("working").split("\n")[0]!));
+  }
 });
 
 test("a pixel pair renders as empty, upper half, lower half, full block, or upper over lower", () => {
