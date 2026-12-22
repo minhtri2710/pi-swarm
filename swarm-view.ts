@@ -8,7 +8,7 @@ import { stopStatus } from "@minhtri2710/pi-durable-shared/status";
 import { entryText } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { overviewOf, boardBatch, boardView, displayStatus, evaluateStall, stallRules, unreadByCoordinator, waitEdges, waitersOn, isStoppable, selectMessages, statusBar, widgetLines, sumUsage, usageText, type WidgetKind, type WorkerUsage } from "./swarm-utils.ts";
-import { liveActivity, openSwarmPane, type PaneSource, type PaneView } from "./pane.ts";
+import { liveActivity, type PaneSource, type PaneView } from "./pane.ts";
 import { openTriagePane, type TriageMember, type TriageSource, type TriageView } from "./triage-pane.ts";
 import { type RuntimeRef, Swarm, type SwarmState, type Waiter, Waiters, type WorkerRecord, snapshot } from "./swarm-state.ts";
 import { applyWaiters, boardPost, ensureMonitor, markSeen, noteRead, noteStall, parkedReasonsMap, refFor, settleWorker, stallInput, submitToWorker, withParkedReason } from "./board.ts";
@@ -174,8 +174,6 @@ export function statusView(ref: RuntimeRef, ui: Ui) {
   },
   };
 }
-/** The board pane, as `/swarm board` and alt+s open it. */
-export const openBoardPane = (ctx: ExtensionContext, runtime: DurableRuntime) => openSwarmPane(ctx, paneSource(runtime, ctx));
 /** A page of conversation entries, oldest first, without those that carry no text. */
 export const transcriptEntries = (items: readonly EntryRecord[]) => [...items].reverse().map((entry) => ({ id: entry.id as number, kind: entry.kind, text: entryText(entry) })).filter((entry) => entry.text);
 export const transcriptLine = (entry: { id: number; kind: string; text: string }) => `#${entry.id} [${entry.kind}] ${entry.text}`;

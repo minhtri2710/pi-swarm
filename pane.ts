@@ -1,8 +1,9 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { getTerminalColorMode, Input, matchesKey, replaceControlCharacters, truncateToWidth, visibleWidth, wrapTextWithAnsi, type KeybindingsManager } from "@earendil-works/pi-tui";
+import { Input, matchesKey, replaceControlCharacters, truncateToWidth, visibleWidth, wrapTextWithAnsi, type KeybindingsManager } from "@earendil-works/pi-tui";
 import { DIAGRAM_FALLBACK, drawGraph } from "./graph.ts";
 import { formatElapsed } from "@minhtri2710/pi-durable-shared/status";
-import { HEADER_BEE_HEIGHT, HEADER_BEE_WIDTH, MEMBER_BEE_WIDTH, renderHeaderBee, renderMemberBee, type MemberBeeState } from "./sprites.ts";
+import { HEADER_BEE_HEIGHT, MEMBER_BEE_HEIGHT, type MemberBeeState } from "./sprites.ts";
+import { beeRenderer, type BeeFrame, type BeeSlot } from "./bee-images.ts";
 import { contextLevel, contextPercent, formatClock, formatCost, formatRelativeAge, formatTokens, reaches, sumUsage, usageText, type SwarmOverview, type WorkerUsage } from "./swarm-utils.ts";
 
 
@@ -75,6 +76,7 @@ const FLEX_MIN = 8;
 const ROOM_MIN = 4;
 /** Stands for a divider rule in a list of body lines. */
 const DIVIDER = "\u0000divider";
+type RosterImage = { at: number; row: number; slots: BeeSlot[] };
 type Focus = "roster" | "posts" | "message";
 type Member = { key: string; name: string; coordinator: boolean; state: MemberBeeState; model?: string; worker?: PaneWorker };
 /** Text from the board or a worker for one terminal line: control characters and runs of whitespace flattened. */
@@ -219,7 +221,7 @@ export const keys = (keybindings: KeybindingsManager, id: Parameters<Keybindings
  * allows it only once its end was on screen), x then y stops the worker. A "new" rule marks the first post the selected
  * member had not read when the pane opened; / searches the posts, g shows who mentions whom in place of the whole body.
  */
-export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
+export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource, showImages: boolean) {
   if (ctx.mode !== "tui") {
     ctx.ui.notify("The swarm pane requires interactive mode; use /swarm status or /swarm board.", "error");
     return;
@@ -231,7 +233,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
   }
   await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
     const fg: Fg = (color, text) => theme.fg(color as never, text);
-    const mode = getTerminalColorMode();
+    const renderBees = beeRenderer(showImages);
     let focus: Focus = "posts", selectedKey = COORDINATOR, filter: string | undefined, follow = true, zoom = false, hidden = false, expanded = false, transcriptOn = false;
     let selectedSeq: number | undefined, postsScroll = 0, messageScroll = 0, messageTail = false, rosterScroll = 0, note = "", closed = false;
     let transcript: string[] | undefined, transcriptOf: string | undefined, confirming: string | undefined;
@@ -392,20 +394,20 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
       return Array.from({ length: rows }, (_, row) => Array.from({ length: columns }, (_, column) => cells[column * rows + row] ?? "").join(" ".repeat(GROUP_GAP)));
     };
     /** The full header, beside the queen: the title, the verification and approvals, then the whole overview. */
-    const fullHeader = (overview: SwarmOverview, heading: string, status: string[], sleeping: boolean, inner: number): string[] => {
-      const width = inner - HEADER_BEE_WIDTH - HEADER_GAP, lines = [heading, ...status], goal = wrap(flat(overview.goal), width);
+    const fullHeader = (overview: SwarmOverview, heading: string, status: string[], sleeping: boolean, inner: number, bees: BeeFrame): string[] => {
+      const width = inner - bees.headerWidth - HEADER_GAP, lines = [heading, ...status], goal = wrap(flat(overview.goal), width);
       const about = [fg("muted", overviewCount(overview)), ...(goal.length > 2 ? [goal[0]!, truncateToWidth(`${goal[1]} ${goal[2]}`, width, "…")] : goal), ...(overview.subtitle ? [fg("dim", flat(overview.subtitle))] : [])];
       lines.push(...about, ...groupLines(overview, width, HEADER_BEE_HEIGHT - lines.length - about.length));
-      return beside(renderHeaderBee(mode, sleeping), HEADER_BEE_WIDTH, lines);
+      return beside(bees.header(sleeping), bees.headerWidth, lines);
     };
     /** The header in four lines at most beside a small bee, for a narrow or short pane: the overview folds to its goal and its groups inline. */
-    const smallHeader = (heading: string, status: string[], sleeping: boolean, withOverview: boolean): string[] => {
+    const smallHeader = (heading: string, status: string[], sleeping: boolean, withOverview: boolean, bees: BeeFrame): string[] => {
       const overview = withOverview ? view.overview : undefined;
       const lines = [heading, ...(status.length ? [status.join(fg("dim", "  │  "))] : []), ...(overview ? [
         `${fg("muted", `${overviewCount(overview)} ·`)} ${flat(overview.goal)}`,
         overview.groups.map((group) => { const { mark, count } = groupMarks(group); return `${mark} ${flat(group.title)} ${count}`; }).join(fg("dim", " · ")),
       ] : [])];
-      return beside(renderMemberBee({ state: sleeping ? "waiting" : "working", isCoordinator: true }, mode), MEMBER_BEE_WIDTH, lines);
+      return beside(bees.member({ state: sleeping ? "waiting" : "working", coordinator: true }), bees.memberWidth, lines);
     };
     /** `lines` to the right of a sprite `width` columns wide, the shorter of the two centred on the other. */
     const beside = (sprite: string[], width: number, lines: string[]) => {
@@ -419,11 +421,11 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
      * A card is the bee beside the name, the status, the member's own model and what it last did (its error,
      * why it is parked, or when it posted), then its usage while the details show.
      */
-    const cardOf = (member: Member, active: boolean, width: number): string[] => {
-      const sprite = renderMemberBee({ state: member.state, isCoordinator: member.coordinator }, mode);
+    const cardOf = (member: Member, active: boolean, width: number, bees: BeeFrame): string[] => {
+      const sprite = bees.member(member);
       const [mark, label, color] = STATE_LABEL[member.state];
       const chosen = member.key === selectedKey;
-      const textWidth = Math.max(0, width - MEMBER_BEE_WIDTH - 1), indent = " ".repeat(MEMBER_BEE_WIDTH);
+      const textWidth = Math.max(0, width - bees.memberWidth - 1), indent = " ".repeat(bees.memberWidth);
       const name = clip(`${chosen ? "▸" : " "}${member.coordinator ? "♛ " : ""}${flat(member.name)}`, textWidth);
       const started = member.state === "working" && member.worker?.startedAt ? Date.parse(member.worker.startedAt) : NaN;
       const elapsed = Number.isNaN(started) ? "" : ` · ${formatElapsed(Date.now() - started)}`;
@@ -454,7 +456,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
     const rosterHeight = (count: number, inner: number) => { const rows = Math.min(count, rosterRows(inner).length); return Math.max(1, rows * (cardLines() + 1) - 1); };
     /** Lines the roster takes with `count` rows of cards: its title, the monitor row, the cards and the rule below. */
     const rosterSize = (count: number, inner: number) => 1 + monitorRow().length + rosterHeight(count, inner) + 1;
-    const rosterBlock = (count: number, inner: number): string[] => {
+    const rosterBlock = (count: number, inner: number, bees: BeeFrame, placements: RosterImage[]): string[] => {
       const all = members(), rows = rosterRows(inner);
       const selectedRow = Math.max(0, rows.findIndex((row) => row.some((member) => member.key === selectedKey)));
       const visible = Math.max(1, Math.min(count, rows.length));
@@ -469,7 +471,14 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         if (index) out.push("");
         // The cards share the whole width; the columns that do not divide go to the first ones.
         const free = inner - (cardsPerRow - 1) * CARD_GAP, widths = row.map((_, column) => Math.floor(free / cardsPerRow) + (column < free % cardsPerRow ? 1 : 0));
-        const cards = row.map((member, column) => cardOf(member, focus === "roster", widths[column]!));
+        let x = 1;
+        const slots: BeeSlot[] = [];
+        const cards = row.map((member, column) => {
+          slots.push({ state: member.state, coordinator: member.coordinator, x });
+          x += widths[column]! + CARD_GAP;
+          return cardOf(member, focus === "roster", widths[column]!, bees);
+        });
+        placements.push({ at: out.length, row: rosterScroll + index, slots });
         for (let line = 0; line < cardLines(); line++) out.push(cards.map((card, column) => clip(card[line]!, widths[column]!)).join(" ".repeat(CARD_GAP)));
       }
       return out;
@@ -576,7 +585,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
       render(width: number): string[] {
         // The whole terminal, no outer borders: a row is the text after a one-column gutter, padded to the width so nothing behind shows; rules divide the sections.
         const inner = Math.max(1, width - 1), row = (text: string) => ` ${truncateToWidth(text, inner, "…", true)}`, rule = () => fg("borderMuted", "─".repeat(width));
-        const height = tui.terminal.rows;
+        const height = tui.terminal.rows, bees = renderBees(width);
         const all = members(), current = selected(), target = approvalTarget(), next = target?.parked[0];
         const asking = next !== undefined && target !== undefined && approving === next.taskId && approvingKey === target.id;
         const waiting = view.workers.reduce((count, worker) => count + worker.parked.length, 0);
@@ -605,11 +614,15 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
 
         // The full header shows an overview with the board's sections only, and gives way to the small one unless the posts and the message keep twice what they need beside every wanted card row.
         const sections = !asking && !graphOn && !zoom, wantedRows = Math.min(rosterRows(inner).length, 3);
-        const full = sections && view.overview && inner >= HEADER_BEE_WIDTH + HEADER_GAP + HEADER_TEXT_MIN ? fullHeader(view.overview, heading, status, sleeping, inner) : undefined;
-        const header = full && height - full.length - 1 - bottom.length - rosterSize(wantedRows, inner) >= 2 * FLEX_MIN ? full : smallHeader(heading, status, sleeping, sections);
+        const full = sections && view.overview && inner >= bees.headerWidth + HEADER_GAP + HEADER_TEXT_MIN ? fullHeader(view.overview, heading, status, sleeping, inner, bees) : undefined;
+        const header = full && height - full.length - 1 - bottom.length - rosterSize(wantedRows, inner) >= 2 * FLEX_MIN ? full : smallHeader(heading, status, sleeping, sections, bees);
         // On a short terminal the header is cut before the body, and the body before the bottom rows, which end with how to close.
         const space = Math.max(0, height - bottom.length), top = [...header.map(row), rule()].slice(0, Math.max(0, space - ROOM_MIN));
+        const large = header === full;
+        const anchor = Math.floor((header.length - (large ? HEADER_BEE_HEIGHT : MEMBER_BEE_HEIGHT)) / 2);
+        bees.place(top, anchor, -1, [{ state: sleeping ? "waiting" : "working", coordinator: true, x: 1 }], large);
         const room = space - top.length;
+        const placements: RosterImage[] = [];
         let middle: string[];
         if (asking) middle = commandBlock(room, inner, target);
         else if (graphOn) middle = messageBlock(room, inner);
@@ -617,13 +630,13 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
           const fits = (count: number) => count <= rosterRows(inner).length && 1 + monitorRow().length + rosterHeight(count, inner) <= room;
           let count = 1;
           while (fits(count + 1)) count++;
-          middle = focus === "roster" ? rosterBlock(count, inner)
+          middle = focus === "roster" ? rosterBlock(count, inner, bees, placements)
             : focus === "posts" || hidden ? postsBlock(room) : messageBlock(room, inner);
         } else {
           // The roster takes what the posts and the message can spare.
           let cards = wantedRows;
           while (cards > 1 && rosterSize(cards, inner) > room - FLEX_MIN) cards--;
-          const upper = [...rosterBlock(cards, inner), DIVIDER];
+          const upper = [...rosterBlock(cards, inner, bees, placements), DIVIDER];
           const rest = Math.max(4, room - upper.length);
           // The message takes the lines its text needs (all of them once expanded), the posts the rest, so no half stays empty.
           const wanted = 1 + messageContent(inner, rest).content.length + MESSAGE_SLACK, postsWanted = 1 + posts().length + (unreadAt(posts()) >= 0 ? 1 : 0);
@@ -631,7 +644,9 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
           const lower = hidden ? postsBlock(rest) : [...postsBlock(postsHeight), DIVIDER, ...messageBlock(rest - postsHeight - 1, inner)];
           middle = [...upper, ...lower];
         }
-        return [...top, ...pad(middle, room).map((line) => line === DIVIDER ? rule() : row(line)), ...bottom].slice(-height);
+        const body = pad(middle, room).map((line) => line === DIVIDER ? rule() : row(line));
+        for (const { at, row, slots } of placements) bees.place(body, at, row, slots);
+        return [...top, ...body, ...bottom].slice(-height);
       },
       handleInput(data: string): void {
         const current = selected(), target = approvalTarget();

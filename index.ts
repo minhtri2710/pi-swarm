@@ -15,11 +15,12 @@ import { plain, trackStatus } from "@minhtri2710/pi-durable-shared/status";
 import { entryText } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { DELEGATION_ROUTING } from "@minhtri2710/pi-durable-shared/delegation-routing";
 import { parseJsonStringArguments } from "@minhtri2710/pi-durable-shared/tool-arguments";
-import { flushDurableUsage, getDurableRuntime, hasDurableRuntime, isOpen, workerCodingTools } from "@minhtri2710/pi-durable-shared/durable-runtime";
+import { type DurableRuntime, flushDurableUsage, getDurableRuntime, hasDurableRuntime, isOpen, workerCodingTools } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { durableTraces } from "@minhtri2710/pi-durable-shared/session-store";
 import { BRIEF_DISCIPLINE, PEER_PREFIX, POST_KINDS, boardRow, expandBatch, modelFamily, providerOfSpec, verificationBadge, verificationStatus, normalizeOverview, overview, overviewOf, openRequiredTasks, applyTaskItems, taskPosts, taskLine, TASK_STATUSES, planCard, planLine, type PlanMember, selectMessages, type BoardMessage } from "./swarm-utils.ts";
 import { MAX_BRIEF, MAX_POST_LENGTH, MAX_WORKERS, type RuntimeRef, SHA_RE, Swarm, Waiters, type WorkerRecord, detached, mentionsOnly, postKindSchema, postSourceSchema, shaSchema, snapshot, stringEnum, verdictSchema, waitMs } from "./swarm-state.ts";
-import { openBoardPane, openTriage, parkedOf, statusView, stopSwarmStatus, syncWidget, transcriptEntries, transcriptLine, usageLines, usageOf, workerStatus } from "./swarm-view.ts";
+import { openSwarmPane } from "./pane.ts";
+import { paneSource, openTriage, parkedOf, statusView, stopSwarmStatus, syncWidget, transcriptEntries, transcriptLine, usageLines, usageOf, workerStatus } from "./swarm-view.ts";
 import { admitBrief, appendMessage, capBoardOutput, capTranscriptOutput, deliver, ensureMonitor, flushToCoordinator, formatRows, markSeen, nextBoardRows, noteRead, parkedReasonsMap, recipientsOf, reclaimWaiter, refFor, refs, settleWorker, submitToWorker, finishSwarm, verifyCommit, withParkedReason } from "./board.ts";
 import { integrationHeads, resolveRepoDir, verificationSummaries } from "./swarm-git.ts";
 import { type AddParams, type BatchItem, checkBatch, integrateBranch, verifyTargets, removeWorktree, startBatch, stopWorker, workerModel } from "./workers.ts";
@@ -370,6 +371,8 @@ export default function (pi: ExtensionAPI) {
       }
     },
   });
+  const openBoardPane = (ctx: ExtensionContext, runtime: DurableRuntime) =>
+    openSwarmPane(ctx, paneSource(runtime, ctx), pi.getSettings().terminal?.showImages !== false);
   pi.registerShortcut("alt+s", { description: "Open the swarm board", handler: async (ctx) => {
     if (!(await hasDurableRuntime(ctx, "pi-swarm"))) { ctx.ui.notify("No swarm workers.", "info"); return; }
     await openBoardPane(ctx, await ensureRuntime(ctx, live(ctx)));

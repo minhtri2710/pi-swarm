@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CURSOR_MARKER, KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
+import { inflateSync } from "node:zlib";
+import { CURSOR_MARKER, getCapabilities, getCellDimensions, setCapabilities, setCellDimensions, KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
 import { boardRows, briefLine, liveActivity, mentionGraph, openSwarmPane, progressBar, rosterOrder, searchPosts, unreadIndex, usageLine, verificationLine, type PaneView } from "./pane.ts";
 import { openTriagePane, triageOrder, type TriageSource, type TriageView } from "./triage-pane.ts";
 import { formatClock } from "./swarm-utils.ts";
@@ -168,7 +169,7 @@ function harness(initial: PaneView, extra: Record<string, unknown> = {}, theme: 
     compact: async (key: string) => { calls.actions.push(`compact:${key}`); return "started"; },
     ...extra,
   };
-  const run = async (body: (pane: any, tui: { terminal: { rows: number } }) => Promise<void>) => {
+  const run = async (body: (pane: any, tui: { terminal: { rows: number } }) => Promise<void>, showImages = false) => {
     const ui = {
       notify: (message: string) => calls.notices.push(message),
       custom: async (factory: Function) => {
@@ -178,7 +179,7 @@ function harness(initial: PaneView, extra: Record<string, unknown> = {}, theme: 
         try { await body(pane, tui); } finally { pane.dispose(); }
       },
     };
-    await openSwarmPane({ mode: "tui", ui } as any, source);
+    await openSwarmPane({ mode: "tui", ui } as any, source, showImages);
   };
   return { run, calls, watches, set: (next: PaneView) => { view = next; changed?.(); }, unsubscribed: () => unsubscribed };
 }
@@ -193,6 +194,85 @@ const board = (): PaneView => ({
     { seq: 2, workerId: "Scout", text: "built it", mentions: [], timestamp: at(2, 3) },
     { seq: 3, workerId: "Coder", text: "run `npm test` please\nsecond line", mentions: [], timestamp: at(3, 30) },
   ],
+});
+
+test("the board uses character bees unless both kitty and Pi's image display are enabled", async (t) => {
+  const caps = getCapabilities();
+  t.after(() => setCapabilities(caps));
+  for (const images of [null, "iterm2", "kitty"] as const) {
+    setCapabilities({ ...caps, images });
+    await harness(board()).run(async (pane) => {
+      const lines: string[] = pane.render(120);
+      assert.doesNotMatch(lines.join(""), /\x1b_G|\x1b\]1337;/);
+      assert.match(plain(lines), /[▀▄█].*Swarm board/);
+      assert.match(plain(lines), /[▀▄█].*Scout/);
+    }, images !== "kitty");
+  }
+});
+
+/** Read a strip's Kitty controls and its non-transparent cells, including chunked PNGs. */
+function strips(lines: string[]) {
+  const { widthPx, heightPx } = getCellDimensions();
+  return lines.flatMap((line, at) => {
+    const chunks = [...line.matchAll(/\x1b_G([^;]+);([^\x1b]*)\x1b\\/g)];
+    if (!chunks.length) return [];
+    assert.equal(chunks[0]!.index, 0);
+    assert.equal(chunks.filter(chunk => chunk[1]!.includes("a=")).length, 1);
+    const { i, c, r, C } = Object.fromEntries(chunks[0]![1]!.split(",").map(pair => pair.split("=")));
+    assert.equal(C, "1");
+    assert.ok(Number(i) > 0);
+    assert.equal(Number(c), visibleWidth(line));
+    const png = Buffer.from(chunks.map(chunk => chunk[2]).join(""), "base64");
+    const width = png.readUInt32BE(16), height = png.readUInt32BE(20);
+    assert.deepEqual([width, height], [widthPx * Number(c), heightPx * Number(r)]);
+    const pixels = inflateSync(png.subarray(41, 41 + png.readUInt32BE(33)));
+    const columns = new Set<number>();
+    for (let y = 0; y < height; y++) {
+      const offset = y * (1 + 4 * width);
+      for (let x = 0; x < width; x++) if (pixels[offset + 4 * x + 4]) columns.add(Math.floor(x / widthPx));
+    }
+    return [{ at, rows: Number(r), id: i, png, columns }];
+  });
+}
+
+test("kitty places one strip per visible row and updates only the changed bees, not the text columns", async (t) => {
+  const caps = getCapabilities(), cells = getCellDimensions();
+  t.after(() => { setCapabilities(caps); setCellDimensions(cells); });
+  setCapabilities({ ...caps, images: "kitty" });
+  setCellDimensions({ widthPx: 16, heightPx: 34 });
+  const view = board();
+  view.workers.push(worker("w3", "Writer"), worker("w4", "Tester"));
+  const h = harness(view);
+  await h.run(async (pane, tui) => {
+    tui.terminal.rows = 60;
+    const lines: string[] = pane.render(101), images = strips(lines);
+    assert.ok(lines.every(line => visibleWidth(line) === 101));
+    assert.deepEqual(images.map(({ at, rows }) => [at, rows]), [[0, 5], [8, 3], [13, 3]]);
+    assert.equal(new Set(images.map(image => image.id)).size, images.length);
+    const occupied = (...starts: number[]) => new Set(starts.flatMap(x => [x, x + 1, x + 2, x + 3, x + 4]));
+    assert.deepEqual(images.map(image => image.columns), [new Set([2, 3, 4, 5, 6, 7, 8, 9, 10]), occupied(1, 35, 69), occupied(1, 35)]);
+    const text = plain(lines.map(line => line.replace(/\x1b_G[^\x1b]*\x1b\\/g, ""))).split("\n");
+    assert.equal(text[0]!.indexOf("Swarm board"), 13);
+    assert.deepEqual([text[8]!.indexOf("▸"), text[8]!.indexOf("Scout"), text[8]!.indexOf("Coder"), text[13]!.indexOf("Tester")], [7, 42, 76, 42]);
+    assert.deepEqual([text[9]!.indexOf("✗"), text[10]!.lastIndexOf("off"), text[11]!.indexOf("quota")], [75, 75, 75]);
+    pane.handleInput(TAB); pane.handleInput(TAB); pane.handleInput(RIGHT);
+    assert.deepEqual(strips(pane.render(101)), images);
+    h.set({ ...view, workers: view.workers.map(w => w.name === "Scout" ? { ...w, status: "paused" } : w) });
+    await tick();
+    const changed = strips(pane.render(101));
+    assert.deepEqual(changed.map(image => image.id), images.map(image => image.id));
+    assert.deepEqual(changed.map((image, i) => image.png.equals(images[i]!.png)), [true, false, true]);
+    setCellDimensions({ widthPx: 9, heightPx: 18 });
+    assert.notDeepEqual(strips(pane.render(101))[0]!.png, images[0]!.png);
+    tui.terminal.rows = 20;
+    assert.deepEqual(strips(pane.render(60)).map(image => image.rows), [3, 3]);
+    for (let height = 1; height <= 16; height++) {
+      tui.terminal.rows = height;
+      const short: string[] = pane.render(60);
+      const footer = short.findIndex(line => line.includes("Post 3/3"));
+      for (const { at, rows } of strips(short)) assert.ok(at + rows <= footer, String(height));
+    }
+  }, true);
 });
 
 test("the board spans the width with rules and no side borders, shows the overview and each card's own model, and i shows the details", async () => {
@@ -735,7 +815,7 @@ test("a worker's board text, names, failure and transcript never put control cha
 test("the board tells a non-interactive session to use /swarm status or /swarm board and opens nothing", async () => {
   const notes: string[] = [];
   let opened = false;
-  await openSwarmPane({ mode: "print", ui: { notify: (message: string) => notes.push(message), custom: async () => { opened = true; } } } as any, { load: async () => { throw new Error("must not load"); } } as any);
+  await openSwarmPane({ mode: "print", ui: { notify: (message: string) => notes.push(message), custom: async () => { opened = true; } } } as any, { load: async () => { throw new Error("must not load"); } } as any, false);
   assert.equal(opened, false);
   assert.match(notes[0]!, /\/swarm status or \/swarm board/);
 });
@@ -1169,7 +1249,7 @@ test("board and triage panes use custom keybindings for submit/confirm and decla
     post: async (text: string) => { posted.push(text); return "#4"; },
     nudge: async () => "#4",
     compact: async () => "started",
-  });
+  }, false);
   assert.deepEqual(posted, ["@coordinator hi"]);
   assert.deepEqual((customOptions[0] as { blocked?: unknown })?.blocked, { kind: "question", message: "Inspect swarm board" });
   assert.deepEqual((customOptions[0] as { overlayOptions?: unknown })?.overlayOptions, { anchor: "top-left", width: "100%", maxHeight: "100%" });
