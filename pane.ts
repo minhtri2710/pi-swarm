@@ -71,6 +71,8 @@ const HEADER_GAP = 2, HEADER_TEXT_MIN = 60, GROUP_GAP = 3, GROUP_MIN = 56;
 const MESSAGE_SLACK = 2;
 /** Lines the posts and the message need to be of any use; the full header and the roster give way before them. */
 const FLEX_MIN = 8;
+/** Lines the body keeps on a terminal too short for the header and the bottom rows. */
+const ROOM_MIN = 4;
 /** Stands for a divider rule in a list of body lines. */
 const DIVIDER = "\u0000divider";
 type Focus = "roster" | "posts" | "message";
@@ -211,8 +213,8 @@ export function usageLine(usage: WorkerUsage, width: number, fg: Fg = (_color, t
 /** The user's configured keys for `id`, as a hint, from the keybindings Pi injects into the pane. */
 export const keys = (keybindings: KeybindingsManager, id: Parameters<KeybindingsManager["getKeys"]>[0]) => keybindings.getKeys(id).join("/");
 /**
- * The swarm board: an overlay with the header (the overview of task groups in it), the roster of members, the posts and the
- * selected post or transcript, and the approval and stop controls over the selected (or first parked) worker.
+ * The swarm board: an overlay over the whole terminal, with the header (the overview of task groups in it), the roster of
+ * members, the posts and the selected post or transcript, and the approval and stop controls over the selected (or first parked) worker.
  * Tab moves between the roster, posts and message; a/d allow or deny a parked call (a shows the whole command and
  * allows it only once its end was on screen), x then y stops the worker. A "new" rule marks the first post the selected
  * member had not read when the pane opened; / searches the posts, g shows who mentions whom in place of the whole body.
@@ -561,7 +563,8 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
       const shown = linesOf(call.command).flatMap((line) => wrap(line, inner - 2));
       commandRoom = Math.max(1, height - 1);
       commandScroll = Math.max(0, Math.min(commandScroll, shown.length - commandRoom));
-      seenEnd ||= commandScroll + commandRoom >= shown.length;
+      // A room of one line holds the title alone.
+      seenEnd ||= height > 1 && commandScroll + commandRoom >= shown.length;
       return [fg("warning", `▸ Command swarm:${call.taskId} · ${flat(worker.name)} · lines ${commandScroll + 1}-${Math.min(shown.length, commandScroll + commandRoom)} of ${shown.length}`), ...Array.from({ length: commandRoom }, (_, index) => shown[commandScroll + index] === undefined ? "" : "  " + shown[commandScroll + index])];
     };
 
@@ -574,9 +577,9 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         if (editing) editing.input.focused = value;
       },
       render(width: number): string[] {
-        // Full width, no side borders: a row is the text after a one-column gutter, padded to the width so nothing behind shows; rules divide the sections.
+        // The whole terminal, no outer borders: a row is the text after a one-column gutter, padded to the width so nothing behind shows; rules divide the sections.
         const inner = Math.max(1, width - 1), row = (text: string) => ` ${truncateToWidth(text, inner, "…", true)}`, rule = () => fg("borderMuted", "─".repeat(width));
-        const height = Math.max(16, Math.floor(tui.terminal.rows * 0.96) - 2);
+        const height = tui.terminal.rows;
         const all = members(), current = selected(), target = approvalTarget(), next = target?.parked[0];
         const asking = next !== undefined && target !== undefined && approving === next.taskId && approvingKey === target.id;
         const waiting = view.workers.reduce((count, worker) => count + worker.parked.length, 0);
@@ -594,21 +597,22 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
         else if (editing?.kind === "post") hint = fg("accent", `enter posts · ${keys(keybindings, "tui.select.cancel")} cancels`);
         else if (editing?.kind === "posts") hint = fg("accent", `enter keeps · ${keys(keybindings, "tui.select.cancel")} clears`);
         else if (editing?.kind === "members") hint = fg("accent", `by name or model · enter keeps · ${keys(keybindings, "tui.select.cancel")} clears`);
-        const bottom = [rule()];
+        const bottom: string[] = [];
         if (note) bottom.push(row(fg("dim", flat(note))));
         if (next && source.decide) bottom.push(row(fg("warning", `swarm:${next.taskId} waits: ${flat(next.command)}`)));
         bottom.push(row(fg("dim", post ? `Post ${at + 1}/${list.length} (seq #${post.seq} by ${flat(post.workerId)}${post.timestamp ? ` at ${formatClock(post.timestamp, true)}, ${formatRelativeAge(post.timestamp)}` : ""})` : "No posts")));
         if (editing) bottom.push(...editing.input.render(inner).map(row));
-        bottom.push(...wrapTextWithAnsi(hint, inner).map(row), rule());
+        bottom.push(...wrapTextWithAnsi(hint, inner).map(row));
+        // The rule above the bottom rows is the first of them to go on a short terminal.
+        if (height - bottom.length > ROOM_MIN) bottom.unshift(rule());
 
-        // The full header shows an overview with the board's sections only, and gives way to the small one before a card row or the posts do.
+        // The full header shows an overview with the board's sections only, and gives way to the small one unless the posts and the message keep twice what they need beside every wanted card row.
         const sections = !asking && !graphOn && !zoom, wantedRows = Math.min(rosterRows(inner).length, 3);
         const full = sections && view.overview && inner >= HEADER_BEE_WIDTH + HEADER_GAP + HEADER_TEXT_MIN ? fullHeader(view.overview, heading, status, sleeping, inner) : undefined;
-        // What the full header leaves the posts and the message; with twice what they need, a blank line sets it off from both rules.
-        const left = full ? height - full.length - 2 - bottom.length - rosterSize(wantedRows, inner) : 0;
-        const header = full && left >= FLEX_MIN ? left >= 2 * FLEX_MIN + 2 ? ["", ...full, ""] : full : smallHeader(heading, status, sleeping, sections);
-        const top = [rule(), ...header.map(row), rule()];
-        const room = Math.max(4, height - top.length - bottom.length);
+        const header = full && height - full.length - 1 - bottom.length - rosterSize(wantedRows, inner) >= 2 * FLEX_MIN ? full : smallHeader(heading, status, sleeping, sections);
+        // On a short terminal the header is cut before the body, and the body before the bottom rows, which end with how to close.
+        const space = Math.max(0, height - bottom.length), top = [...header.map(row), rule()].slice(0, Math.max(0, space - ROOM_MIN));
+        const room = space - top.length;
         let middle: string[];
         if (asking) middle = commandBlock(room, inner, target);
         else if (graphOn) middle = messageBlock(room, inner);
@@ -616,7 +620,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
           const fits = (count: number) => count <= rosterRows(inner).length && 1 + monitorRow().length + rosterHeight(count, inner) <= room;
           let count = 1;
           while (fits(count + 1)) count++;
-          middle = focus === "roster" ? pad(rosterBlock(count, inner), room)
+          middle = focus === "roster" ? rosterBlock(count, inner)
             : focus === "posts" || hidden ? postsBlock(room) : messageBlock(room, inner);
         } else {
           // The roster takes what the posts and the message can spare.
@@ -628,9 +632,9 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
           const wanted = 1 + messageContent(inner, rest).content.length + MESSAGE_SLACK, postsWanted = 1 + posts().length + (unreadAt(posts()) >= 0 ? 1 : 0);
           const postsHeight = expanded ? 3 : Math.max(3, Math.min(rest - 4, postsWanted, Math.max(Math.floor(rest * 0.4), rest - 1 - wanted)));
           const lower = hidden ? postsBlock(rest) : [...postsBlock(postsHeight), DIVIDER, ...messageBlock(rest - postsHeight - 1, inner)];
-          middle = pad([...upper, ...lower], room);
+          middle = [...upper, ...lower];
         }
-        return [...top, ...middle.map((line) => line === DIVIDER ? rule() : row(line)), ...bottom];
+        return [...top, ...pad(middle, room).map((line) => line === DIVIDER ? rule() : row(line)), ...bottom].slice(-height);
       },
       handleInput(data: string): void {
         const current = selected(), target = approvalTarget();
@@ -731,5 +735,5 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource) {
       invalidate() {},
       dispose() { closed = true; syncTranscript(); pause(); unsubscribe(); },
     };
-  }, { overlay: true, overlayOptions: { anchor: "center", width: "100%", maxHeight: "96%", margin: 0 }, blocked: { kind: "question", message: "Inspect swarm board" } });
+  }, { overlay: true, overlayOptions: { anchor: "top-left", width: "100%", maxHeight: "100%" }, blocked: { kind: "question", message: "Inspect swarm board" } });
 }

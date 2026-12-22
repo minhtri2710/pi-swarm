@@ -12,8 +12,8 @@ const SGR = /\u001b\[[0-9;:]*m/g;
 /** Application program commands: the fake and the hardware cursor an Input draws. */
 const APC = /\u001b_[^\u0007]*\u0007/g;
 const plain = (lines: string[]) => lines.join("\n").replace(SGR, "").replace(APC, "");
-/** The screen's footer hint, its wrapped rows joined back into one line. */
-const hintOf = (lines: string[]) => plain(lines.slice(-3, -1)).split("\n").map((line) => line.replace(/│/g, "").trim()).join(" ");
+/** The footer hint, its wrapped rows joined back into one line: the board's last two rows, or the two above the triage frame's border. */
+const hintOf = (lines: string[]) => plain(/╯\s*$/.test(plain(lines.slice(-1))) ? lines.slice(-3, -1) : lines.slice(-2)).split("\n").map((line) => line.replace(/│/g, "").trim()).join(" ");
 
 test("boardRows keeps what a worker wrote or was named in, and every row without a worker", () => {
   const messages = [
@@ -200,8 +200,8 @@ test("the board spans the width with rules and no side borders, shows the overvi
   await h.run(async (pane) => {
     for (const width of [100, 60]) for (const line of pane.render(width)) assert.equal(visibleWidth(line), width, `${width}: ${line}`);
     const lines = plain(pane.render(120)).split("\n");
-    assert.equal(lines[0], "─".repeat(120));
-    assert.equal(lines.at(-1), "─".repeat(120));
+    assert.match(lines[0]!, /Swarm board/, "no row is spent on a rule at the screen's edge");
+    assert.match(lines.at(-1)!, /escape\/ctrl\+c close\s*$/);
     assert.ok(lines.every((line) => !/^[│╭╰├]|[│╮╯┤]$/.test(line)), "no box border at either side");
     let screen = lines.join("\n");
     assert.match(screen, /Swarm board "Ship it" · 3 posts · follow: on/);
@@ -479,9 +479,9 @@ test("a short pane folds the overview to two lines of the small header, and keep
     for (const rows of [24, 30]) {
       tui.terminal.rows = rows;
       const screen = plain(pane.render(100)), lines = screen.split("\n");
-      assert.match(lines[2]!, /Overview · 4 of 8 tasks done · Ship the board/, `${rows} rows`);
-      assert.match(lines[3]!, /✓ Build 3\/3 · ○ Verify 1\/5/);
-      assert.equal(lines[5], "─".repeat(100), "the small header is a card bee's four rows");
+      assert.match(lines[1]!, /Overview · 4 of 8 tasks done · Ship the board/, `${rows} rows`);
+      assert.match(lines[2]!, /✓ Build 3\/3 · ○ Verify 1\/5/);
+      assert.equal(lines[4], "─".repeat(100), "the small header is a card bee's four rows");
       assert.doesNotMatch(screen, /phase one|━/);
       assert.match(screen, /Roster · 3 members/);
       assert.match(screen, /Posts · 3 total/);
@@ -491,7 +491,7 @@ test("a short pane folds the overview to two lines of the small header, and keep
   });
 });
 
-test("every line fits the width exactly, within the pane's height, and the overview shows once in the header at every size", async () => {
+test("the board is exactly the terminal's rows and columns, and the overview shows once in the header at every size", async () => {
   const states = ["working", "waiting", "paused", "failed", "stopped"];
   const crowd: PaneView = { ...board(), verification: [{ repo: "/w/api", branch: "swarm/integration", state: "verified", headSha: "9d41e07abcdef" }],
     overview: { goal: "Ship the board to every terminal ".repeat(12), subtitle: "phase one", groups: Array.from({ length: 7 }, (_, index) => ({ id: `g${index}`, title: `Group ${index} 日本`, done: index, total: 7, assignees: ["Bee0", "Bee3"] })) },
@@ -502,7 +502,7 @@ test("every line fits the width exactly, within the pane's height, and the overv
       tui.terminal.rows = rows;
       const at = `${width}x${rows}`, lines = pane.render(width) as string[], text = plain(lines).split("\n");
       for (const line of lines) assert.equal(visibleWidth(line), width, `${at}: ${line}`);
-      if (rows >= 30) assert.equal(lines.length, Math.floor(rows * 0.96) - 2, at);
+      assert.equal(lines.length, rows, at);
       const found = text.flatMap((line, index) => /Overview · \d+ of \d+ tasks done/.test(line) ? [index] : []);
       assert.equal(found.length, 1, at);
       // Rows of cards never touch: a blank line stands between the last line of one and the names of the next.
@@ -518,9 +518,8 @@ test("a wide and tall pane fills the header beside the queen with the whole over
     tui.terminal.rows = 60;
     for (const width of [180, 240]) {
       const text = plain(pane.render(width)).split("\n"), roster = text.findIndex((line) => line.includes("Roster ·"));
-      const header = text.slice(1, roster - 1);
-      assert.equal(header.length, 10);
-      assert.deepEqual([header[0]!.trim(), header.at(-1)!.trim()], ["", ""], "a blank line sets the header off from both rules");
+      const header = text.slice(0, roster - 1);
+      assert.equal(header.length, 8);
       const said = header.map((line) => line.replace(/[▀▄█]/g, " ").trim()).filter(Boolean);
       assert.equal(said.length, 7, "one line at most is left as a gap");
       for (const part of [/Swarm board "Ship it"/, /9d41e07 · pass/, /4 of 8 tasks done/, /Ship the board/, /phase one/, /✓ Build\s+━+ 3\/3\s+Scout working/, /○ Verify\s+━+─+ 1\/5\s+Coder failed/]) assert.equal(said.filter((line) => part.test(line)).length, 1, String(part));
@@ -531,7 +530,7 @@ test("a wide and tall pane fills the header beside the queen with the whole over
   // Text shorter than the queen is centred on her: as many blank lines above it as below, give or take one.
   await harness({ ...board(), overview: { goal: "Ship the board", groups: board().overview!.groups } }).run(async (pane, tui) => {
     tui.terminal.rows = 60;
-    const said = plain(pane.render(180)).split("\n").slice(2, 10).map((line) => line.replace(/[▀▄█]/g, " ").trim());
+    const said = plain(pane.render(180)).split("\n").slice(0, 8).map((line) => line.replace(/[▀▄█]/g, " ").trim());
     const first = said.findIndex(Boolean), after = said.length - 1 - said.findLastIndex(Boolean);
     assert.match(said[first]!, /Swarm board/);
     assert.ok(Math.abs(first - after) <= 1, `${first} above, ${after} below`);
@@ -539,7 +538,31 @@ test("a wide and tall pane fills the header beside the queen with the whole over
   // Without an overview there is nothing to put beside the queen: the small header stays.
   await harness({ ...board(), overview: undefined }).run(async (pane, tui) => {
     tui.terminal.rows = 60;
-    assert.equal(plain(pane.render(180)).split("\n")[5], "─".repeat(180));
+    assert.equal(plain(pane.render(180)).split("\n")[4], "─".repeat(180));
+  });
+});
+
+test("on a terminal too short for the board, the last row still says how to close it, and a command cannot be allowed unseen", async () => {
+  const view = { ...board(), workers: [worker("w1", "Scout", { parked: [{ taskId: 7, command: "git push", reason: "pushes" }] })] };
+  const h = harness(view);
+  await h.run(async (pane, tui) => {
+    for (const width of [60, 100]) for (let rows = 1; rows <= 16; rows++) {
+      tui.terminal.rows = rows;
+      const lines = pane.render(width) as string[];
+      assert.equal(lines.length, rows);
+      for (const line of lines) assert.equal(visibleWidth(line), width);
+      assert.match(plain(lines).split("\n").at(-1)!, /close\s*$/, String(rows));
+    }
+    // y allows only what a render showed: at a height with no room for the command, nothing is decided.
+    for (let rows = 1; rows <= 16; rows++) {
+      tui.terminal.rows = rows;
+      pane.handleInput("a");
+      const seen = /^ {3}git push/m.test(plain(pane.render(100))), before = h.calls.decided.length;
+      pane.handleInput("y");
+      assert.equal(h.calls.decided.length - before, seen ? 1 : 0, String(rows));
+      if (!seen) pane.handleInput("q");
+      if (rows >= 8) assert.ok(seen, String(rows));
+    }
   });
 });
 
@@ -1150,6 +1173,7 @@ test("board and triage panes use custom keybindings for submit/confirm and decla
   });
   assert.deepEqual(posted, ["@coordinator hi"]);
   assert.deepEqual((customOptions[0] as { blocked?: unknown })?.blocked, { kind: "question", message: "Inspect swarm board" });
+  assert.deepEqual((customOptions[0] as { overlayOptions?: unknown })?.overlayOptions, { anchor: "top-left", width: "100%", maxHeight: "100%" });
 
   const triageUi = {
     notify: () => {},
