@@ -250,7 +250,7 @@ git branch -d <branch>
 
 ## Checking the work
 
-**Integrate** merges worker branches into an integration branch, `swarm/integration` by default, in its own folder. Your checkout is not touched. On a conflict the merge is undone and reported. Each repository has one integration branch at a time.
+**Integrate** merges worker branches into an integration branch, `swarm/integration` by default, in its own folder. It refuses to merge in either your session's checkout or the primary checkout. On a conflict the merge is undone and reported. Each repository has one integration branch at a time.
 
 **Verify** records pass or fail for one exact commit. The commands named as checks are run by pi-swarm itself, not by the worker that reports them:
 
@@ -271,7 +271,7 @@ The board shows one of these for each integration branch:
 | unverified | Nothing has passed yet |
 | unknown head | Git cannot read the branch |
 
-A verifier can also start in a clean checkout of a commit, or of the integration branch's latest commit.
+A verifier can also start in a clean checkout of a commit, or of the integration branch's latest commit. Its verdict counts against the repository it started from, including when you opened Pi in a linked checkout.
 
 ## Tools, MCP servers and project rules
 

@@ -1458,6 +1458,33 @@ async function swarmOn(session = `memory-${crypto.randomUUID()}`, cwd = process.
   return { faux, spec, tools, on, sent, ctx, swarmCall, shutdown: () => on.session_shutdown({ reason: "quit" }, ctx) };
 }
 
+test("integrating from a linked checkout protects both user copies and counts its verifier's pass", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const { fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const { Swarm } = await import("./swarm-state.ts");
+  const root = mkAgentDir(agentJoin(agentTmp(), "swarm-linked-"));
+  const primary = agentJoin(root, "repo"), linked = agentJoin(root, "linked");
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...args], { cwd: root, encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main", primary);
+  git("-C", primary, "commit", "-q", "--allow-empty", "-m", "base");
+  git("-C", primary, "worktree", "add", "-q", "-b", "topic", linked);
+  git("-C", linked, "commit", "-q", "--allow-empty", "-m", "topic");
+  const s = await swarmOn(undefined, linked);
+  t.after(async () => { await s.shutdown(); rmAgentDir(root, { recursive: true, force: true }); });
+  const integrate = (branch: string) => s.swarmCall({ action: "integrate", branch, branches: ["topic"] });
+  await assert.rejects(integrate("topic"), /checked out/);
+  await assert.rejects(integrate("main"), /checked out/);
+  assert.notEqual(git("-C", primary, "rev-parse", "HEAD"), git("-C", linked, "rev-parse", "HEAD"));
+  const { details: { headSha } } = await integrate("swarm/integration");
+  s.faux.setResponses([fauxAssistantMessage(fauxToolCall("swarm", { action: "verify", sha: headSha, verdict: "pass", checks: ["true"], summary: "checked" }), { stopReason: "toolUse" }), fauxAssistantMessage("done")]);
+  await s.swarmCall({ action: "add", name: "judge", brief: "check", verifyIntegration: true });
+  const { harness } = await getDurableRuntime(s.ctx, "pi-swarm");
+  const state = () => harness.snapshot(Swarm, BACKGROUND_CONTEXT);
+  for (const end = Date.now() + 5000; Date.now() < end && (await state())!.workers[0]!.status === "working";) await new Promise((r) => setTimeout(r, 10));
+  assert.equal((await state())!.verifications![0]!.repo, (await state())!.integrations![0]!.repo);
+  assert.equal((await s.swarmCall({ action: "finish" })).details.verification[0].state, "verified");
+});
+
 test("an add whose worker options fail after its worktree was made removes the worktree and its branch", async (t) => {
   const { mkdtemp, realpath, rm } = await import("node:fs/promises");
   const { execFileSync } = await import("node:child_process");

@@ -10,7 +10,7 @@ import { codemodeSection as codemodeSectionFor } from "@minhtri2710/pi-durable-s
 import { syncRuntimeModels, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { taskLine, boardBatch, boardLine, boardRow, boardView, reaches, describeFailure, displayStatus, evaluateStall, hasEvidenceSource, inferPostKind, isPaused, loopOf, modelFamily, noModelLeft, providerOfSpec, repoName, toolOutcomes, unfinishedWork, verificationBadge, verificationStatus, type VerificationSummary, mentions, mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, type BoardMessage, type Loop, type PostMeta, type PostSource, type Stall, type VerificationRecord } from "./swarm-utils.ts";
 import { BoardPosted, MAX_MESSAGES, MAX_POST_LENGTH, type RuntimeRef, SHA_RE, Swarm, type SwarmState, type WaitCheckpoint, type Waiter, Waiters, type WorkerRecord, detached, snapshot, stateSchema, waitMs } from "./swarm-state.ts";
-import { integrationHeads, isAncestor, mainRepoOf, resolveCommit, resolveRepoDir, runChecksAt, verificationSummaries } from "./swarm-git.ts";
+import { integrationHeads, isAncestor, repoTopOf, resolveCommit, resolveRepoDir, runChecksAt, verificationSummaries } from "./swarm-git.ts";
 
 /** The peer board: posts and their delivery to workers and the coordinator, waits, the stall monitor, worker settling. */
 /**
@@ -460,7 +460,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
   if (args.action === "verify") {
     if (!worker) throw new Error("Only swarm workers can verify");
     if (!ref.cwd) throw new Error("verify needs the coordinator's cwd");
-    const done = await verifyCommit(runtime, { verifier: worker.name, home: ref.cwd, cwd: worker.cwd, args, signal: context.abortSignal });
+    const done = await verifyCommit(runtime, { verifier: worker.name, home: ref.cwd, cwd: worker.repo, args, signal: context.abortSignal });
     toCoordinator(ref, done.message);
     await deliver(runtime, recipientsOf(done.workers, done.message, caller), done.message, done.woken, worker.name);
     return { output: done.output };
@@ -536,8 +536,8 @@ const ranLine = (command: string) => `- \`${command}\``;
 const CHECK_LINE_ROOM = 40;
 /**
  * Records a verdict on a commit, the one path both the coordinator and workers verify through. The repository is
- * `repo` (resolved inside `home`, the coordinator's cwd), else the one holding `cwd` when the verifier works in a
- * checkout of its own, else the only integrated one, else the one holding `home`. The sha resolves there to the full
+ * `repo` (resolved inside `home`, the coordinator's cwd), else the one holding `cwd` (the originating checkout for a
+ * worker in its own worktree), else the only integrated one, else the one holding `home`. The sha resolves there to the full
  * commit. The runtime runs `checks` itself, in order, in a clean detached worktree at that commit, and records each
  * command's exit code, duration and output tail: a pass needs checks and is refused unless every one exits 0; a fail
  * may stand on its text alone. The record names the repository's integration branch when the commit is on it.
@@ -577,10 +577,10 @@ export async function verifyCommit(runtime: DurableRuntime, input: { verifier: s
 /** The repository a verify is about, as `verifyCommit` says. */
 async function verifyRepo(state: Readonly<SwarmState>, input: { home: string; cwd?: string; args: VerifyArgs }, signal?: AbortSignal): Promise<string> {
   if (input.args.repo !== undefined) return (await resolveRepoDir(input.home, input.args.repo, "verify", signal)).repoTop;
-  const own = input.cwd ? await mainRepoOf(input.cwd, signal) : undefined;
+  const own = input.cwd ? await repoTopOf(input.cwd, signal) : undefined;
   if (own) return own;
   if (state.integrations?.length === 1) return state.integrations[0]!.repo;
-  const home = await mainRepoOf(input.home, signal);
+  const home = await repoTopOf(input.home, signal);
   if (home) return home;
   throw new Error(`verify needs repo${state.integrations?.length ? `: several repositories are integrated (${state.integrations.map((item) => item.repo).join(", ")})` : ": the coordinator's cwd is not a git repository"}`);
 }

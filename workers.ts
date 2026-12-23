@@ -45,10 +45,10 @@ export async function integrateBranch(runtime: DurableRuntime, cwd: string, bran
     await gitAt(repoTop, "rev-parse", "--verify", `${src}^{commit}`).catch(() => { throw new Error(`Branch not found: ${src}`); });
   }
   const existingWt = await findWorktreeForBranch(repoTop, branch, signal);
-  if (existingWt && (await realpath(existingWt).catch(() => existingWt)) === (await realpath(repoTop).catch(() => repoTop))) {
-    throw new Error(`Integration branch ${branch} is checked out in the main working copy; use another branch name so the main copy stays untouched`);
+  if (existingWt && (existingWt.primary || await realpath(existingWt.path) === await realpath(repoTop))) {
+    throw new Error(`Integration branch ${branch} is checked out in the primary or session working copy; use another branch name`);
   }
-  let wtPath = existingWt, createdWt = false;
+  let wtPath = existingWt?.path, createdWt = false;
   if (!wtPath) {
     const wtBase = join(dirname(repoTop), `${basename(repoTop)}.swarm-worktrees`);
     wtPath = join(wtBase, `integration-${randomUUID().slice(0, 8)}`);
@@ -122,11 +122,11 @@ async function addWorker(runtime: DurableRuntime, ctx: ExtensionContext, compact
   const detached = targetSha ? await createDetachedWorktree(ctx.cwd, `verify-${name}-${id}`, targetSha, signal, verifyRepo) : undefined;
   const tree = detached ?? (params.worktree ? await createWorktree(resolvedRepo!.targetDir, "swarm", `${name}-${id}`) : undefined);
   if (tree?.branch) record.branch = tree.branch;
-  const repoRoot = params.repo?.trim() ? resolvedRepo?.repoTop ?? detached?.repoTop : undefined;
+  const repoRoot = resolvedRepo?.repoTop ?? detached?.repoTop;
   if (repoRoot) record.repo = repoRoot;
   if (detached) record.verifiedSha = detached.sha;
   const cwd = tree?.cwd ?? resolvedRepo?.targetDir ?? ctx.cwd;
-  // Where its tools run, worktree or not: verify takes the repository from it.
+  // Tools run in cwd; verification uses the originating checkout, which may itself be linked.
   if (tree || params.repo?.trim()) record.cwd = cwd;
   const baseInstructions = workerInstructions(name, undefined, detached ? undefined : tree?.branch, params.fork?.toLowerCase() === "coordinator" ? coordinatorContext(ctx) : undefined, projectRulesBlock(cwd, getAgentDir()), params.blind);
   const instructions = detached ? `${baseInstructions}\nYour working directory is a clean detached git worktree at commit ${detached.sha}.` : baseInstructions;

@@ -26,17 +26,12 @@ export async function branchExists(repoTop: string, branch: string, signal?: Abo
   try { await runGitWith(repoTop, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], { signal }); return true; }
   catch { return false; }
 }
-export async function findWorktreeForBranch(repoTop: string, branch: string, signal?: AbortSignal): Promise<string | undefined> {
-  const raw = await runGitWith(repoTop, ["worktree", "list", "--porcelain"], { signal });
-  const fullRef = `refs/heads/${branch}`;
-  let currentPath: string | undefined, currentBranch: string | undefined;
-  for (const line of [...raw.split("\n"), ""]) {
-    if (!line.trim()) {
-      if (currentPath && currentBranch === fullRef) return currentPath;
-      currentPath = undefined; currentBranch = undefined; continue;
-    }
-    if (line.startsWith("worktree ")) currentPath = line.slice("worktree ".length).trim();
-    else if (line.startsWith("branch ")) currentBranch = line.slice("branch ".length).trim();
+/** Git lists the primary checkout first, even when invoked in a linked one. */
+export async function findWorktreeForBranch(repoTop: string, branch: string, signal?: AbortSignal) {
+  const raw = await runGitWith(repoTop, ["worktree", "list", "--porcelain", "-z"], { signal });
+  for (const [index, record] of raw.split("\0\0").entries()) {
+    const [entry, ...fields] = record.split("\0");
+    if (entry?.startsWith("worktree ") && fields.includes(`branch refs/heads/${branch}`)) return { path: entry.slice("worktree ".length), primary: index === 0 };
   }
   return undefined;
 }
@@ -118,9 +113,9 @@ export async function createDetachedWorktree(cwd: string, name: string, sha: str
     undo: async () => { await runGitWith(top, ["worktree", "remove", "--force", "--force", path]).catch(() => {}); await runGitWith(top, ["worktree", "prune"]).catch(() => {}); },
   };
 }
-/** The main repository of `dir` (a repository or one of its worktrees), as a top-level path; undefined outside git. */
-export async function mainRepoOf(dir: string, signal?: AbortSignal): Promise<string | undefined> {
-  try { return await realpath(dirname(await runGitWith(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"], { signal }))); }
+/** The repository top level, the same key that integrate uses, or undefined outside git. */
+export async function repoTopOf(dir: string, signal?: AbortSignal): Promise<string | undefined> {
+  try { return await runGitWith(dir, ["rev-parse", "--show-toplevel"], { signal }); }
   catch { return undefined; }
 }
 /** Whether `sha` is `head` or one of its ancestors in `repo`. */
