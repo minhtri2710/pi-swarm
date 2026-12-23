@@ -650,7 +650,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
   const cursor = args.since ?? state.sequence;
   const reason = args.reason?.trim() || undefined;
   // Check and register in one commit, so a post either lands before the check or finds the waiter.
-  const { ready, nextWaiters, queued } = await api.commit(async (tx) => {
+  const { ready, nextWaiters, queued, waiting } = await api.commit(async (tx) => {
     const doc = await tx.doc(Swarm), current = doc.workers.find((item) => item.conversationId === caller);
     const { rows, output } = boardPage(selectMessages(doc.messages, cursor, worker?.name, view));
     if (rows.length) {
@@ -660,6 +660,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
     // Pi places steers at the tool boundary. Sleeping here would block the very input that should wake us.
     if (current?.pending?.length || (await tx.doc(InboxDoc, caller)).items.some((item) => item.mode === "steer")) return { queued: true as const };
     const parked = await tx.doc(Waiters);
+    if (parked.waiters.some((waiter) => !waiter.returned && waiter.conversationId === caller && waiter.taskId !== api.taskId)) return { waiting: true as const };
     // This worker's earlier wait, which returned, is done with: one entry per worker.
     parked.waiters = parked.waiters.filter((waiter) => !(waiter.returned && waiter.conversationId === worker?.conversationId));
     if (!parked.waiters.some((waiter) => waiter.taskId === api.taskId))
@@ -673,6 +674,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
       });
     return { nextWaiters: detached(parked.waiters) };
   }, context);
+  if (waiting) return { output: "Another board wait is already open for this worker." };
   if (queued) return { output: "New input queued; ending the wait to receive it." };
   if (ready) return { output: ready };
   if (nextWaiters) applyWaiters(ref, nextWaiters);

@@ -3846,3 +3846,24 @@ test("integration refuses to overwrite an ignored local file", () => integration
   assert.equal(await readFile(local, "utf8"), "local data\n");
   assert.equal(git("rev-parse", "swarm/integration"), headSha);
 }));
+
+test("parallel board waits by one worker return a post only once", async (t) => {
+  const { fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const { snapshot, Waiters } = await import("./swarm-state.ts");
+  const s = await swarmOn();
+  t.after(() => s.shutdown());
+  s.faux.setResponses([fauxAssistantMessage([
+    fauxToolCall("swarm", { action: "wait", timeoutMs: 1000 }), fauxToolCall("swarm", { action: "wait", timeoutMs: 1000 }),
+  ], { stopReason: "toolUse" }), fauxAssistantMessage("done")]);
+  await s.swarmCall({ action: "add", name: "scout", brief: "wait" });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm"), { harness } = runtime;
+  const parked = async () => (await harness.snapshot(Waiters, BACKGROUND_CONTEXT))?.waiters.filter((item) => !item.returned).length ?? 0;
+  for (const end = Date.now() + 750; !await parked() && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(await parked());
+  await s.swarmCall({ action: "post", text: "@scout single-delivery-marker" });
+  const { conversationId, submissionId } = (await snapshot(runtime)).workers[0]!;
+  await (await harness.submission(submissionId as never, BACKGROUND_CONTEXT))!.wait(BACKGROUND_CONTEXT);
+  const conversation = (await harness.conversation(conversationId as never, BACKGROUND_CONTEXT))!;
+  const messages = (await conversation.context(BACKGROUND_CONTEXT)).messages;
+  assert.equal(JSON.stringify(messages).match(/single-delivery-marker/g)?.length, 1);
+});
