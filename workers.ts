@@ -42,8 +42,10 @@ export async function integrateBranch(runtime: DurableRuntime, cwd: string, bran
     const baseSha = prev?.baseSha ?? headSha;
     const integration: IntegrationState = { gitDir, repo: repoTop, branch, baseSha, updatedAt: new Date().toISOString() };
     await record(integration);
-    const posted = await appendMessage(runtime, "coordinator", `Integration branch ${branch} of ${repoTop} at ${headSha}`, undefined, { kind: "contract", sha: headSha });
-    return { integration, headSha, message: posted.message };
+    const notice = exists ? `Integration branch ${branch} of ${repoTop} at ${headSha}`
+      : `Integration branch ${branch} of ${repoTop} does not exist yet; ${prev ? `kept ${baseSha} as its recorded base` : `recorded HEAD ${headSha} as its base`}`;
+    const posted = await appendMessage(runtime, "coordinator", notice, undefined, { kind: "contract", sha: headSha });
+    return { integration, headSha, message: posted.message, missingBranch: !exists };
   }
   const sources = [];
   for (const src of list) {

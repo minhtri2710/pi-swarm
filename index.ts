@@ -665,7 +665,7 @@ export default function (pi: ExtensionAPI) {
             content: [
               {
                 type: "text",
-                text: `Integrated ${result.integration.branch} of ${result.integration.repo} at ${result.headSha}${result.worktree ? ` (${result.worktree})` : ""}. ${verificationBadge(status)}`
+                text: `${result.missingBranch ? result.message.text : `Integrated ${result.integration.branch} of ${result.integration.repo} at ${result.headSha}${result.worktree ? ` (${result.worktree})` : ""}`}. ${verificationBadge(status)}`
               }
             ],
             details: { ...result, verification: status }

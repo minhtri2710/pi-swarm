@@ -3158,6 +3158,11 @@ test("multi-repo workspace: repo option supports worktree, plan, integrate, veri
     assert.match(planned.content[0].text, /sub-a\/\.pi\/worktrees\/swarm/);
     await tools.swarm.execute("id", { action: "stop", name: "planw", cleanup: true, force: true }, undefined, undefined, uiCtx);
 
+    const absent = await tools.swarm.execute("id", { action: "integrate", repo: "sub-a" }, undefined, undefined, ctx);
+    const baseNotice = /does not exist yet; recorded HEAD .* as its base/;
+    assert.match(absent.content[0].text, baseNotice);
+    assert.match(absent.details.message.text, baseNotice);
+
     // 4. integrate with repo merges feat-sub in sub-a and verifySha with repo checks out featSha detached.
     const integrated = await tools.swarm.execute("id", { action: "integrate", repo: "sub-a", branches: ["feat-sub"] }, undefined, undefined, ctx);
     assert.equal(integrated.details.headSha, featSha);
