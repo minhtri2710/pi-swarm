@@ -384,6 +384,14 @@ test("the message fills the height the posts leave, so a long post shows more th
   });
 });
 
+test("overview uses the current assignee when a stopped worker's name is reused", async () => {
+  const view = board();
+  const workers = [worker("old", "scout", { status: "stopped", active: false }), ...view.workers];
+  await harness({ ...view, workers }).run(async (pane) => {
+    assert.match(plain(pane.render(120)), /Build\s+━+ 3\/3\s+Scout working/);
+  });
+});
+
 test("a quota-paused worker's card says paused with its reason", async () => {
   const paused = { ...board(), workers: [worker("w1", "Scout", { status: "paused", lastError: "quota or rate limit: 429" })] };
   await harness(paused).run(async (pane) => {

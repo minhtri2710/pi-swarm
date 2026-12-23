@@ -285,9 +285,12 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource, s
     const shownMembers = () => rosterOrder(members(), memberQuery);
     const keepSelectionShown = () => { const shown = shownMembers(); if (shown.length && !shown.some((member) => member.key === selectedKey)) selectedKey = shown[0]!.key; syncTranscript(); };
     const selected = () => members().find((member) => member.key === selectedKey) ?? members()[0]!;
-    const filterWorker = (name: string) => {
+    const workerNamed = (name: string) => {
       const lower = name.toLowerCase();
-      const worker = view.workers.find((item) => item.status !== "stopped" && item.name.toLowerCase() === lower) ?? view.workers.findLast((item) => item.name.toLowerCase() === lower);
+      return view.workers.find((item) => item.status !== "stopped" && item.name.toLowerCase() === lower) ?? view.workers.findLast((item) => item.name.toLowerCase() === lower);
+    };
+    const filterWorker = (name: string) => {
+      const worker = workerNamed(name);
       return worker ? { name, blind: worker.blind } : { name };
     };
     const posts = () => searchPosts(filter ? boardRows(view.messages, filterWorker(filter)) : view.messages, query);
@@ -386,7 +389,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource, s
       const cells = groups.map((group) => {
         const { complete, mark, count } = groupMarks(group);
         const who = (group.assignees ?? []).map((name) => {
-          const worker = view.workers.find((item) => item.name.toLowerCase() === name.toLowerCase());
+          const worker = workerNamed(name);
           if (!worker) return fg("dim", flat(name));
           const state = workerState(worker), [, label, color] = STATE_LABEL[state];
           return `${fg("muted", flat(name))} ${fg(color, label)}`;
