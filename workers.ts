@@ -263,9 +263,12 @@ export async function removeWorktree(runtime: DurableRuntime, worker: WorkerReco
         if (!force) {
           const dirty = (await at(top, "status", "--porcelain", "--untracked-files=normal")).split("\n").filter(Boolean).length;
           if (dirty) return `Kept ${top} and ${branch ?? "worktree"}: ${dirty} uncommitted file${dirty === 1 ? "" : "s"} (stop with force: true to discard).`;
-          const head = await at(top, "rev-parse", "HEAD");
-          if (head !== worker.verifiedSha && !await at(top, "for-each-ref", "--contains", head, "--count=1", "--format=%(refname)")) {
-            return `Kept ${top}: commit ${head} has no ref. Save it on a branch or stop with force: true to discard.`;
+          // Its HEAD, and each detached commit a checkout moved away from: only this folder's reflog still names those.
+          const left = [...(await at(top, "reflog", "show", "--format=%gs", "HEAD")).matchAll(/^checkout: moving from ([0-9a-f]{40,64}) to /gm)].map((match) => match[1]!);
+          // Read in the repository, whose refs outlive this folder's own (refs/worktree/).
+          const lost = await at(repo, "rev-list", "--ignore-missing", "--max-count=1", await at(top, "rev-parse", "HEAD"), ...new Set(left), "--not", ...(worker.verifiedSha ? [worker.verifiedSha] : []), "--glob=refs/*");
+          if (lost) {
+            return `Kept ${top}: commit ${lost} has no ref. Save it on a branch or stop with force: true to discard.`;
           }
         }
         await at(repo, "worktree", "remove", ...(force ? ["--force"] : []), top);

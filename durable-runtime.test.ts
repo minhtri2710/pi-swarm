@@ -1546,6 +1546,32 @@ test("cleanup keeps unreferenced detached commits, tracks the tree root, and acc
     await stop();
     assert.ok(!git("worktree", "list", "--porcelain").includes(tip));
   });
+  await t.test("detached commits left behind", async () => {
+    const lost = async (options: object, leave: (cwd: string, tip: string) => void) => {
+      const { cwd } = await add(options);
+      git("-C", cwd, "checkout", "-q", "--detach");
+      // Its own message: equal commits made in one second are one commit.
+      git("-C", cwd, "commit", "--allow-empty", "-qm", cwd);
+      const tip = git("-C", cwd, "rev-parse", "HEAD");
+      leave(cwd, tip);
+      const said = (await stop()).content[0].text;
+      assert.ok(existsSync(cwd) && said.includes(tip), said);
+      git("branch", "-f", "saved", tip);
+      await stop();
+      assert.ok(!existsSync(cwd));
+    };
+    const leave = (back: string) => (cwd: string) => { git("-C", cwd, "checkout", "-q", back); };
+    await lost({ verifySha: git("rev-parse", "HEAD") }, leave(git("rev-parse", "HEAD")));
+    await lost({ worktree: true }, leave("@{-1}"));
+    await lost({ verifySha: git("rev-parse", "HEAD") }, (cwd, tip) => { git("-C", cwd, "update-ref", "refs/worktree/keep", tip); });
+    // An amended commit was replaced, not left behind.
+    const { cwd, branch } = await add({ worktree: true });
+    git("-C", cwd, "commit", "--allow-empty", "-qm", "draft");
+    git("-C", cwd, "commit", "--amend", "--allow-empty", "-qm", "final");
+    git("merge", "-q", branch);
+    await stop();
+    assert.ok(!existsSync(cwd));
+  });
   await t.test("untracked files git status is set to hide", async () => {
     const { cwd } = await add({ worktree: true });
     git("config", "status.showUntrackedFiles", "no");
