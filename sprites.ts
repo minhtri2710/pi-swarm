@@ -83,7 +83,16 @@ const MEMBER_BEES: Record<MemberBeeState, Palette> = {
   approval: bee(rgb(166, 66, 14), [rgb(255, 222, 170), rgb(255, 168, 70), rgb(255, 128, 20), rgb(190, 74, 10)], rgb(100, 40, 20), false),
   paused: bee(rgb(52, 62, 160), [rgb(206, 226, 255), rgb(134, 170, 255), rgb(88, 118, 236), rgb(62, 78, 190)], rgb(38, 42, 110), true),
   failed: bee(rgb(150, 24, 44), [rgb(255, 200, 190), rgb(255, 112, 104), rgb(226, 50, 56), rgb(172, 28, 32)], rgb(96, 14, 30), false),
-  stopped: { ...bee(rgb(84, 84, 90), [rgb(168, 168, 174), rgb(142, 142, 148), GRAY, rgb(96, 96, 102)], rgb(66, 66, 72), true), V: rgb(196, 196, 202), W: rgb(164, 164, 170), w: rgb(104, 104, 110), P: GRAY, C: rgb(168, 168, 174), c: GRAY, J: rgb(88, 88, 94) },
+  stopped: {
+    ...bee(rgb(84, 84, 90), [rgb(168, 168, 174), rgb(142, 142, 148), GRAY, rgb(96, 96, 102)], rgb(66, 66, 72), true),
+    V: rgb(196, 196, 202),
+    W: rgb(164, 164, 170),
+    w: rgb(104, 104, 110),
+    P: GRAY,
+    C: rgb(168, 168, 174),
+    c: GRAY,
+    J: rgb(88, 88, 94)
+  },
 };
 /** What rises from a bee's top right corner: it dozes, or asks for its person. */
 const CORNER: Partial<Record<MemberBeeState, Pick<Overlay, "char" | "color">>> = { waiting: { char: "z", color: ZZZ }, approval: { char: "!", color: rgb(255, 210, 60) } };

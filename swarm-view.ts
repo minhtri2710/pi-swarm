@@ -80,11 +80,18 @@ function refreshVerification(ref: RuntimeRef) {
   });
 }
 /** A worker's parked calls, oldest first: a worker running parallel tool calls can park several at once. */
-export const parkedOf = (worker: Pick<WorkerRecord, "conversationId" | "status">): ParkedCall[] => worker.status === "working" ? [...guards()?.pending("swarm") ?? []].filter((item) => item.conversationId === worker.conversationId).sort((a, b) => a.taskId - b.taskId) : [];
+export const parkedOf = (worker: Pick<WorkerRecord, "conversationId" | "status">): ParkedCall[] =>
+  worker.status === "working"
+    ? [...guards()?.pending("swarm") ?? []]
+        .filter((item) => item.conversationId === worker.conversationId)
+        .sort((a, b) => a.taskId - b.taskId)
+    : [];
 /** A worker's status, with the command it waits on when pi-guards parked one, parked wait reason when parked on the board, and why its last run failed; a quota failure reads as paused. */
 export function workerStatus(worker: WorkerRecord, parkedReason?: string) {
   const calls = parkedOf(worker);
-  const status = calls.length ? `awaiting approval: ${calls.map((call) => `swarm:${call.taskId} (${call.reason}): ${call.command.replace(/\s+/g, " ").slice(0, 100)}`).join("; ")}` : displayStatus(parkedReason ? { ...worker, parkedReason } : worker);
+  const status = calls.length
+    ? `awaiting approval: ${calls.map((call) => `swarm:${call.taskId} (${call.reason}): ${call.command.replace(/\s+/g, " ").slice(0, 100)}`).join("; ")}`
+    : displayStatus(parkedReason ? { ...worker, parkedReason } : worker);
   const parkedNote = !calls.length && worker.status === "working" && parkedReason ? ` (parked: ${parkedReason})` : "";
   return `${status}${parkedNote}${worker.lastError ? ` (${worker.lastError})` : ""}`;
 }
@@ -102,7 +109,12 @@ export function syncWidget(ref: RuntimeRef, ui: Ui) {
   ui.setWidget(WIDGET_KEY, (tui, theme) => {
     const paints: Record<WidgetKind, (text: string) => string> = {
       header: (text) => theme.bold(theme.fg("accent", text)), working: (text) => theme.fg("accent", text), approval: (text) => theme.fg("warning", text),
-      waiting: (text) => theme.fg("muted", text), usage: (text) => theme.fg("dim", text), paused: (text) => theme.fg("warning", text), failed: (text) => theme.fg("error", text), detail: (text) => theme.fg("dim", text), more: (text) => theme.fg("dim", text),
+      waiting: (text) => theme.fg("muted", text),
+      usage: (text) => theme.fg("dim", text),
+      paused: (text) => theme.fg("warning", text),
+      failed: (text) => theme.fg("error", text),
+      detail: (text) => theme.fg("dim", text),
+      more: (text) => theme.fg("dim", text),
     };
     let timer: ReturnType<typeof setInterval> | undefined, seconds = 0;
     // The turn time ticks only while a worker works, and its usage loads again every few seconds, as answers do not change the board.
@@ -120,7 +132,12 @@ export function syncWidget(ref: RuntimeRef, ui: Ui) {
         if (!state) return [];
         const parked = new Set(state.workers.filter((worker) => parkedOf(worker).length).map((worker) => worker.id));
         const workers = withParkedReason(state.workers, ref.parkedWaiters);
-        return widgetLines({ ...state, workers, usage: ref.usage, stall: ref.openStall?.subject, verification: ref.verification ?? [] }, parked, Date.now(), (kind, text) => paints[kind](replaceControlCharacters(text))).map((line) => truncateToWidth(line, width, "…"));
+        return widgetLines(
+          { ...state, workers, usage: ref.usage, stall: ref.openStall?.subject, verification: ref.verification ?? [] },
+          parked,
+          Date.now(), (
+          kind, text) => paints[kind](replaceControlCharacters(text)))
+        .map((line) => truncateToWidth(line, width, "…"));
       },
       invalidate() {},
       dispose() { if (timer) clearInterval(timer); timer = undefined; if (ref.widget === handle) ref.widget = undefined; },
@@ -196,7 +213,19 @@ export function paneSource(runtime: DurableRuntime, ctx: ExtensionContext): Pane
       const parkedMap = parkedReasonsMap(parkedDoc?.waiters);
       const usage = await usageOf(runtime, ctx.modelRegistry, state.workers, ref.stoppedUsage ??= new Map());
       // What each working worker does now: its conversation's live tool round or generation, read only for those that work.
-      const activity = new Map(await Promise.all(state.workers.filter((worker) => worker.status === "working" && !parkedMap.has(worker.conversationId)).map(async (worker) => [worker.id, liveActivity(await runtime.harness.snapshot(LiveDoc, worker.conversationId as ConversationId, BACKGROUND_CONTEXT).catch(() => undefined))] as const)));
+      const activity = new Map(
+        await Promise.all(
+          state.workers
+            .filter((worker) => worker.status === "working" && !parkedMap.has(worker.conversationId))
+            .map(
+              async (worker) =>
+                [
+                  worker.id,
+                  liveActivity(
+                    await runtime.harness
+                      .snapshot(LiveDoc, worker.conversationId as ConversationId, BACKGROUND_CONTEXT)
+                      .catch(() => undefined))
+                ] as const)));
       return {
         title: state.title,
         overview: overviewOf(state.overview, state.tasks),
@@ -329,12 +358,35 @@ export function triageSource(runtime: DurableRuntime, ctx: ExtensionContext): Tr
       const rules = stallRules(input), edges = waitEdges([{ name: "coordinator" }, ...live], state.messages);
       const lastPost = (name: string, joined = 0) => state.messages.findLast((message) => message.seq > joined && message.workerId.toLowerCase() === name.toLowerCase());
       const window = ctx.getContextUsage?.();
-      const coordinator: TriageMember = { key: "coordinator", name: "coordinator", status: ref.busy ? "working" : "waiting", active: false, rules: rules.get("coordinator") ?? [], waiters: waitersOn("coordinator", edges), contextPercent: window?.percent ?? undefined, lastReadSeq: state.coordinatorLastReadSeq, unread: unreadByCoordinator(input).length, lastPost: lastPost("coordinator") };
+      const coordinator: TriageMember = {
+        key: "coordinator",
+        name: "coordinator",
+        status: ref.busy ? "working" : "waiting",
+        active: false,
+        rules: rules.get("coordinator") ?? [],
+        waiters: waitersOn("coordinator", edges),
+        contextPercent: window?.percent ?? undefined,
+        lastReadSeq: state.coordinatorLastReadSeq,
+        unread: unreadByCoordinator(input).length,
+        lastPost: lastPost("coordinator")
+      };
       return {
         stall: ref.openStall,
         members: [coordinator, ...live.map((worker): TriageMember => {
           const parkedReason = worker.status === "working" ? parkedMap.get(worker.conversationId) : undefined;
-          return { key: worker.id, name: worker.name, status: displayStatus(parkedReason ? { ...worker, parkedReason } : worker), active: true, rules: rules.get(worker.name.toLowerCase()) ?? [], waiters: waitersOn(worker.name, edges), usage: usage[worker.id], lastReadSeq: worker.lastReadSeq ?? worker.joined ?? 0, unread: worker.pending?.length ?? 0, lastPost: lastPost(worker.name, worker.joined), ...(parkedReason ? { parkedReason } : {}) };
+          return {
+            key: worker.id,
+            name: worker.name,
+            status: displayStatus(parkedReason ? { ...worker, parkedReason } : worker),
+            active: true,
+            rules: rules.get(worker.name.toLowerCase()) ?? [],
+            waiters: waitersOn(worker.name, edges),
+            usage: usage[worker.id],
+            lastReadSeq: worker.lastReadSeq ?? worker.joined ?? 0,
+            unread: worker.pending?.length ?? 0,
+            lastPost: lastPost(worker.name, worker.joined),
+            ...(parkedReason ? { parkedReason } : {})
+          };
         })],
       };
     },

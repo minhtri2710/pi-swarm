@@ -6,7 +6,20 @@ import { contextPercent, formatRelativeAge, type WorkerUsage } from "./swarm-uti
 import { COORDINATOR, type Fg, type PaneMessage, type PaneSource, contextBar, flat, highlight, keys, linesOf, wrap } from "./pane.ts";
 
 /** One member in the triage: the stall rules that hold for it, every member that waits on it, and where it stands. */
-export type TriageMember = { key: string; name: string; status: string; active: boolean; rules: readonly string[]; waiters: readonly string[]; usage?: WorkerUsage; contextPercent?: number; lastReadSeq: number; unread: number; lastPost?: Pick<PaneMessage, "seq" | "text" | "timestamp">; parkedReason?: string };
+export type TriageMember = {
+  key: string;
+  name: string;
+  status: string;
+  active: boolean;
+  rules: readonly string[];
+  waiters: readonly string[];
+  usage?: WorkerUsage;
+  contextPercent?: number;
+  lastReadSeq: number;
+  unread: number;
+  lastPost?: Pick<PaneMessage, "seq" | "text" | "timestamp">;
+  parkedReason?: string
+};
 /** `stall`: the open stall, the member it is about and since when; `members`: the coordinator, then each live worker. */
 export type TriageView = { stall?: { subject: string; text: string; since: string }; members: TriageMember[] };
 /** What the triage reads and does; each action resolves to a short result for its note. */
@@ -77,7 +90,8 @@ export async function openTriagePane(ctx: ExtensionContext, source: TriageSource
       const status = member.parkedReason && member.status === "working" ? "waiting" : member.status;
       const parked = member.parkedReason ? fg("dim", ` · parked: ${flat(member.parkedReason)}`) : "";
       const post = member.lastPost ? `last #${member.lastPost.seq}${member.lastPost.timestamp ? ` ${formatRelativeAge(member.lastPost.timestamp)}` : ""}: ${flat(member.lastPost.text)}` : "no posts yet";
-      const head = `${chosen ? "▸" : " "} ${flat(member.name)} · ${status}${parked} · ctx ${contextBar(percent, fg)} · read #${member.lastReadSeq}${member.unread ? fg("warning", ` (${member.unread} unread)`) : ""} · ${fg("dim", post)}`;
+      const head = `${chosen ? "▸" : " "} ${flat(member.name)} · ${status}${parked} · ctx ${contextBar(percent,
+        fg)} · read #${member.lastReadSeq}${member.unread ? fg("warning", ` (${member.unread} unread)`) : ""} · ${fg("dim", post)}`;
       const why = member.rules.length ? fg("warning", member.rules.map(flat).join(" · ")) : fg("dim", "no rule fired");
       const waiters = member.waiters.length ? fg("accent", ` · ${member.waiters.length} waiting on it: ${member.waiters.map(flat).join(", ")}`) : "";
       return [chosen ? fg("accent", head) : head, `    ${why}${waiters}`];
@@ -89,7 +103,18 @@ export async function openTriagePane(ctx: ExtensionContext, source: TriageSource
         const height = Math.max(12, Math.floor(tui.terminal.rows * 0.9) - 2);
         const stall = view.stall, member = selected(), viewingTranscript = transcriptOn && !!member && member.key !== COORDINATOR;
         const heading = stall ? fg("warning", `⚠ stall @${flat(stall.subject)} for ${formatElapsed(Date.now() - Date.parse(stall.since))}: ${flat(stall.text)}`) : fg("success", "No open stall.");
-        const keyHints = ["↑/↓ select", viewingTranscript ? `${keys(keybindings, "tui.select.pageUp")}/${keys(keybindings, "tui.select.pageDown")} scroll` : "", "u deliver unread", "n nudge", "c compact", member?.active ? "x stop" : "", member && member.key !== COORDINATOR ? (transcriptOn ? "t members" : "t transcript") : "", `${keys(keybindings, "tui.select.cancel")} close`].filter(Boolean).join(" · ");
+        const keyHints = [
+          "↑/↓ select",
+          viewingTranscript ? `${keys(keybindings, "tui.select.pageUp")}/${keys(keybindings, "tui.select.pageDown")} scroll` : "",
+          "u deliver unread",
+          "n nudge",
+          "c compact",
+          member?.active ? "x stop" : "",
+          member && member.key !== COORDINATOR ? (transcriptOn ? "t members" : "t transcript") : "",
+          `${keys(keybindings, "tui.select.cancel")} close`
+        ]
+          .filter(Boolean)
+          .join(" · ");
         const hint = confirming && confirming === member?.key ? fg("warning", `Stop worker ${flat(member.name)}? y/n`) : fg("dim", keyHints);
         const bottom = [rule(), ...(note ? [row(fg("dim", flat(note)))] : []), ...wrapTextWithAnsi(hint, inner).map(row), frame.bottom()];
         const room = Math.max(4, height - 3 - bottom.length);

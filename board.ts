@@ -8,7 +8,42 @@ import { processState } from "@minhtri2710/pi-durable-shared/process-state";
 import { fallbackModel, isTransientModelError, readLevels, reportModelFallback, TASK_LEVELS } from "@minhtri2710/pi-durable-shared/levels";
 import { codemodeSection as codemodeSectionFor } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { syncRuntimeModels, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
-import { taskLine, boardBatch, boardLine, boardRow, boardView, reaches, describeFailure, displayStatus, evaluateStall, hasEvidenceSource, inferPostKind, isPaused, loopOf, modelFamily, noModelLeft, providerOfSpec, repoName, toolOutcomes, unfinishedWork, verificationBadge, verificationStatus, type VerificationSummary, mentions, mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, type BoardMessage, type Loop, type PostMeta, type PostSource, type Stall, type VerificationRecord } from "./swarm-utils.ts";
+import {
+  taskLine,
+  boardBatch,
+  boardLine,
+  boardRow,
+  boardView,
+  reaches,
+  describeFailure,
+  displayStatus,
+  evaluateStall,
+  hasEvidenceSource,
+  inferPostKind,
+  isPaused,
+  loopOf,
+  modelFamily,
+  noModelLeft,
+  providerOfSpec,
+  repoName,
+  toolOutcomes,
+  unfinishedWork,
+  verificationBadge,
+  verificationStatus,
+  type VerificationSummary,
+  mentions,
+  mentionsIn,
+  selectMessages,
+  settleWorkerSubmission,
+  setWorkerSubmission,
+  stallStep,
+  type BoardMessage,
+  type Loop,
+  type PostMeta,
+  type PostSource,
+  type Stall,
+  type VerificationRecord
+} from "./swarm-utils.ts";
 import { BoardPosted, MAX_MESSAGES, MAX_POST_LENGTH, type RuntimeRef, SHA_RE, Swarm, type SwarmState, type WaitCheckpoint, type Waiter, Waiters, type WorkerRecord, detached, snapshot, stateSchema, waitMs } from "./swarm-state.ts";
 import { gitDirOf, integrationHeads, isAncestor, repoTopOf, resolveCommit, resolveRepoDir, runChecksAt, verificationSummaries } from "./swarm-git.ts";
 
@@ -140,7 +175,21 @@ export async function stallInput(ref: RuntimeRef, runtime: DurableRuntime) {
   const parkedMap = parkedReasonsMap(parked?.waiters);
   const waiting = new Set((parked?.waiters ?? []).filter((waiter) => !waiter.returned && waiter.name).map((waiter) => waiter.name!.toLowerCase()));
   const workers = state.workers.map((worker) => loops.has(worker.id) ? { ...worker, loop: loops.get(worker.id) } : worker);
-  return { state, parkedMap, input: { workers, messages: state.messages, sequence, coordinatorLastReadSeq: state.coordinatorLastReadSeq, coordinatorSeen: [...state.coordinatorSeen, ...ref.seen ?? []], coordinatorBusy: ref.busy === true, waiting, tasks: state.tasks, verification } };
+  return {
+    state,
+    parkedMap,
+    input: {
+      workers,
+      messages: state.messages,
+      sequence,
+      coordinatorLastReadSeq: state.coordinatorLastReadSeq,
+      coordinatorSeen: [...state.coordinatorSeen, ...ref.seen ?? []],
+      coordinatorBusy: ref.busy === true,
+      waiting,
+      tasks: state.tasks,
+      verification
+    }
+  };
 }
 /**
  * The coordinator's `finish`: refused, with every unmet condition, unless no worker works (one parked in a board wait
@@ -157,7 +206,8 @@ export async function finishSwarm(ref: RuntimeRef, runtime: DurableRuntime, sign
   try {
     const { message } = await appendMessage(runtime, "coordinator", (state) => {
       verification = (state.integrations ?? []).map((item) => verificationStatus(item, heads.get(`${item.repo}\0${item.branch}`), state.verifications));
-      return `[done] finish: ${verification.length ? verification.map((item) => `${repoName(item.repo)} ${item.branch} verified @${item.headSha!.slice(0, 7)}`).join(", ") : "no integration"}; ${state.tasks?.filter((task) => task.required).length ?? 0} required tasks done.`;
+      return `[done] finish: ${verification.length ? verification.map((item) => `${repoName(item.repo)} ${item.branch} verified @${item.headSha!.slice(0,
+        7)}`).join(", ") : "no integration"}; ${state.tasks?.filter((task) => task.required).length ?? 0} required tasks done.`;
     }, undefined, undefined, {
       check: (state, parked) => {
         const waiting = new Set(parked.waiters.filter((waiter) => !waiter.returned && waiter.name).map((waiter) => waiter.name!.toLowerCase()));
@@ -225,7 +275,17 @@ export async function nextBoardRows(ref: RuntimeRef, runtime: DurableRuntime, cu
   return await new Promise<ReturnType<typeof boardPage>>((resolve) => {
     let done = false;
     const wait = { cursor, unseen, mentionsOnly, take: (rows: BoardMessage[]) => finish(rows) };
-    const finish = (rows: BoardMessage[]) => { if (done) return; done = true; ref.waits?.delete(wait); const page = boardPage(rows); markSeen(ref, page.rows); clearTimeout(timer); signal?.removeEventListener("abort", stop); void watch.stop(); resolve(page); };
+    const finish = (rows: BoardMessage[]) => {
+      if (done) return;
+      done = true;
+      ref.waits?.delete(wait);
+      const page = boardPage(rows);
+      markSeen(ref, page.rows);
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", stop);
+      void watch.stop();
+      resolve(page);
+    };
     (ref.waits ??= new Set()).add(wait);
     const stop = () => finish([]);
     const timer = setTimeout(stop, timeoutMs);
@@ -421,7 +481,10 @@ export function boardPage(messages: readonly BoardMessage[], follows: (row: Boar
     text.push(row);
   }
   const rows = messages.slice(0, text.length), rest = messages.slice(text.length), following = rest.filter(follows);
-  if (rest.length) text.push(`[Board output truncated: ${following.length === rest.length ? `the ${rest.length} later posts follow in a message` : `continue with read since: ${rows.at(-1)!.seq}${following.length ? "; those naming you also follow in a message" : ""}`}]`);
+  if (rest.length)
+    text.push(
+      `[Board output truncated: ${following.length === rest.length ? `the ${rest.length} later posts follow in a message`
+        : `continue with read since: ${rows.at(-1)!.seq}${following.length ? "; those naming you also follow in a message" : ""}`}]`);
   return { rows, following, output: text.join("\n") };
 }
 /** Caps transcript output to the built-in 50KB / 2000-line tool budget from the head, noting how to page with `limit` / `beforeEntryId` / `entryId`. */
@@ -529,7 +592,14 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
       : withParkedReason(state.workers, parkedMap).filter((item) => item.id !== worker.id && item.status !== "stopped").map((item) => `${item.name} · ${displayStatus(item)} · last post #${item.lastPostSeq ?? "-"}`);
     const mine = (state.tasks ?? []).filter((task) => task.owner.toLowerCase() === worker.name.toLowerCase());
     const peerLines = worker.blind ? ["Peers: hidden (blind verifier)"] : peers.length ? ["Peers:", ...peers.map((line) => `  ${line}`)] : ["No peers."];
-    return { output: [`You: ${worker.name} · ${worker.status} · read up to #${worker.lastReadSeq ?? 0} · last post #${worker.lastPostSeq ?? "-"} · board at #${state.sequence}`, `Coordinator: ${state.coordinatorWake === "all" ? "woken by every post" : "woken by @coordinator and @all"}`, ...(mine.length ? ["Your tasks:", ...mine.map((task) => `  ${taskLine(task)}`)] : []), ...peerLines].join("\n") };
+    return {
+      output: [
+        `You: ${worker.name} · ${worker.status} · read up to #${worker.lastReadSeq ?? 0} · last post #${worker.lastPostSeq ?? "-"} · board at #${state.sequence}`,
+        `Coordinator: ${state.coordinatorWake === "all" ? "woken by every post" : "woken by @coordinator and @all"}`,
+        ...(mine.length ? ["Your tasks:", ...mine.map((task) => `  ${taskLine(task)}`)] : []),
+        ...peerLines
+      ].join("\n")
+    };
   }
   // Without `since`, a read returns what this worker has not read since joining; since: 0 is the whole board (still floored at joined for blind workers).
   const since = args.since ?? worker?.lastReadSeq ?? worker?.joined ?? 0;
@@ -579,7 +649,15 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
     const parked = await tx.doc(Waiters);
     // This worker's earlier wait, which returned, is done with: one entry per worker.
     parked.waiters = parked.waiters.filter((waiter) => !(waiter.returned && waiter.conversationId === worker?.conversationId));
-    if (!parked.waiters.some((waiter) => waiter.taskId === api.taskId)) parked.waiters.push({ taskId: api.taskId, cursor, ...(worker ? { name: worker.name, conversationId: worker.conversationId } : {}), ...(effectiveMentionsOnly && worker ? { mentionsOnly: true as const } : {}), ...(isPark ? { indefinite: true as const } : {}), ...(reason ? { reason } : {}) });
+    if (!parked.waiters.some((waiter) => waiter.taskId === api.taskId))
+      parked.waiters.push({
+        taskId: api.taskId,
+        cursor,
+        ...(worker ? { name: worker.name, conversationId: worker.conversationId } : {}),
+        ...(effectiveMentionsOnly && worker ? { mentionsOnly: true as const } : {}),
+        ...(isPark ? { indefinite: true as const } : {}),
+        ...(reason ? { reason } : {})
+      });
     return { nextWaiters: detached(parked.waiters) };
   }, context);
   if (queued) return { output: "New input queued; ending the wait to receive it." };
@@ -630,10 +708,21 @@ export async function verifyCommit(runtime: DurableRuntime, input: { verifier: s
   const [head] = integration ? await integrationHeads([integration], signal) : [];
   const branch = integration && head && await isAncestor(repo, sha, head, signal) ? integration.branch : undefined;
   const text = checks.length ? `${summary}\nChecks the runtime ran:${checks.map((check) => `\n${ranLine(check.command)}: ${check.exitCode === null ? "killed" : `exit ${check.exitCode}`}, ${check.durationMs} ms`).join("")}` : summary;
-  const posted = await appendMessage(runtime, input.verifier, text, undefined, { kind: "review", sha, verdict: args.verdict, sources: args.sources, verification: { gitDir, repo, summary, ...(branch ? { branch } : {}), ...(checks.length ? { checks } : {}) } });
+  const posted = await appendMessage(runtime, input.verifier, text, undefined, {
+    kind: "review",
+    sha,
+    verdict: args.verdict,
+    sources: args.sources,
+    verification: { gitDir, repo, summary, ...(branch ? { branch } : {}), ...(checks.length ? { checks } : {}) }
+  });
   const status = integration ? verificationStatus(integration, head, (await snapshot(runtime)).verifications) : undefined;
   const ran = checks.map((check) => `${check.command} (exit ${check.exitCode ?? "killed"}, ${check.durationMs} ms)`).join("; ");
-  return { ...posted, status, output: `Recorded verification ${posted.verification?.id ?? ""} (${args.verdict}${ran ? `; ran ${ran}` : ""}) of ${repoName(repo)}${branch ? ` ${branch}` : ""} at ${sha} as #${posted.message.seq}.${status ? ` ${verificationBadge(status)}` : ""}` };
+  return {
+    ...posted,
+    status,
+    output: `Recorded verification ${posted.verification?.id ?? ""} (${args.verdict}${ran ? `; ran ${ran}` : ""}) of ${
+      repoName(repo)}${branch ? ` ${branch}` : ""} at ${sha} as #${posted.message.seq}.${status ? ` ${verificationBadge(status)}` : ""}`
+  };
 }
 /** The repository a verify is about, as `verifyCommit` says. */
 async function verifyRepo(state: Readonly<SwarmState>, input: { home: string; cwd?: string; args: VerifyArgs }, signal?: AbortSignal): Promise<string> {
@@ -648,7 +737,10 @@ async function verifyRepo(state: Readonly<SwarmState>, input: { home: string; cw
 /** Prompt section: the codemode hint, rendered only while the worker's request offers that tool. */
 export const codemodeSection = codemodeSectionFor("swarm_codemode");
 export function createSwarmExtension(ref: RuntimeRef) {
-  const board = defineTool({ name: "swarm", description: "Post, read, or wait for messages on the durable peer board. Address recipients (@name, @group for <base>-1..k, or @all) at the start of the post; @names later in the text are references, not recipients. A post with no leading recipient wakes nobody (non-blind members still see it on read). Addressed workers wake with a durable follow-up.", parameters: stateSchema, structuredOutputSchema: Type.Object({ result: Type.String() }), async execute(args, api, context) {
+  const board = defineTool({ name: "swarm", description: "Post, read, or wait for messages on the durable peer board. Address recipients (@name, @group for <base>-1..k," +
+    " or @all) at the start of the post; @names later in the text are references, not recipients. A post with no" +
+    " leading recipient wakes nobody (non-blind members still see it on read). Addressed workers wake with a durable" +
+    " follow-up.", parameters: stateSchema, structuredOutputSchema: Type.Object({ result: Type.String() }), async execute(args, api, context) {
     const result = await durableTool(ref, api, args, context);
     if ("kind" in result) return result;
     return { output: [{ type: "text", text: result.output }], structuredOutput: { result: result.output } };
@@ -695,7 +787,12 @@ export async function admitBrief(runtime: DurableRuntime, worker: WorkerRecord) 
  * context, and the board and conversation stay. A blind worker goes on to the other levels when its own have none left.
  * Returns the continue's submission and both models, the failed model, those tried and why no other is left, or undefined when the worker moved on, its conversation is busy again, or its model is in no level.
  */
-async function switchWorkerModel(runtime: DurableRuntime, registry: NonNullable<RuntimeRef["modelRegistry"]>, worker: WorkerRecord, submissionId: number): Promise<{ submissionId: number; from: string; to: string } | { from: string; attempted: string[]; left: string } | undefined> {
+async function switchWorkerModel(
+  runtime: DurableRuntime,
+  registry: NonNullable<RuntimeRef["modelRegistry"]>,
+  worker: WorkerRecord,
+  submissionId: number
+): Promise<{ submissionId: number; from: string; to: string } | { from: string; attempted: string[]; left: string } | undefined> {
   syncRuntimeModels(runtime, registry);
   const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
   if (!conversation) return undefined;
@@ -760,7 +857,14 @@ export async function settleWorker(runtime: DurableRuntime, worker: WorkerRecord
     const settled = await submission.wait(BACKGROUND_CONTEXT);
     const ref = [...refs.values()].find((item) => item.value === runtime);
     const switched = settled.status === "unanswered" && isTransientModelError(settled.reason, settled.detail) && ref?.modelRegistry ? await switchWorkerModel(runtime, ref.modelRegistry, worker, submissionId) : undefined;
-    if (switched) reportModelFallback({ sessionId: runtime.sessionId, worker: `swarm worker ${worker.name}`, from: switched.from, reason: describeFailure(settled.reason!, settled.detail), ...("to" in switched ? { to: switched.to } : { tried: switched.attempted }) });
+    if (switched)
+      reportModelFallback({
+        sessionId: runtime.sessionId,
+        worker: `swarm worker ${worker.name}`,
+        from: switched.from,
+        reason: describeFailure(settled.reason!, settled.detail),
+        ...("to" in switched ? { to: switched.to } : { tried: switched.attempted })
+      });
     if (switched && "submissionId" in switched) { void settleWorker(runtime, { ...worker, submissionId: switched.submissionId }); return; }
     // A run that ended without an answer keeps why on the worker (quota, auth or other), for status, the board view and the stall note.
     if (settled.status !== "done") return await failWorker(runtime, worker, submissionId, `${describeFailure(settled.reason, settled.detail)}${switched && "left" in switched ? `; ${switched.left}` : ""}`);

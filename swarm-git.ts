@@ -212,7 +212,15 @@ export async function runChecksAt(repo: string, sha: string, commands: readonly 
       const head = (await git("git", ["rev-parse", "HEAD"], { cwd: tree.path, signal }).catch(() => ({ stdout: "" }))).stdout.trim();
       if (head !== sha) throw new Error(`check moved HEAD: ${command}: ${head || "unreadable"} is not ${sha}`);
       // -z keeps each entry's two status letters intact (a trimmed first line would lose a leading space) and paths unquoted.
-      const changed = (await git("git", ["status", "--porcelain", "-z", "--untracked-files=all", "--", ".", ":(exclude)node_modules", ":(exclude)**/node_modules"], { cwd: tree.path, signal })).stdout.split("\0").filter(Boolean).map((entry) => entry.slice(3));
+      const changed = (
+        await git(
+          "git",
+          ["status", "--porcelain", "-z", "--untracked-files=all", "--", ".", ":(exclude)node_modules", ":(exclude)**/node_modules"],
+          { cwd: tree.path, signal }
+      )).stdout
+        .split("\0")
+        .filter(Boolean)
+        .map((entry) => entry.slice(3));
       if (changed.length) throw new Error(`check modified the checkout: ${command}: ${changed.join(", ")}`);
     }
     signal?.throwIfAborted();

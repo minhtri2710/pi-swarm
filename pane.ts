@@ -9,12 +9,39 @@ import { contextLevel, contextPercent, formatClock, formatCost, formatRelativeAg
 
 type PaneCall = { taskId: number; command: string; reason: string };
 /** `status` is what the worker is doing as the coordinator reads it ("working", "waiting", "paused", "failed", "stopped"); `active`: it can still be stopped; `lastReadSeq`: its board read cursor; `usage`: its spend and context. */
-type PaneWorker = { id: string; name: string; status: string; active: boolean; model: string; branch?: string; lastError?: string; parked: readonly PaneCall[]; parkedReason?: string; joined?: number; lastPostSeq?: number; lastReadSeq?: number; usage?: WorkerUsage; blind?: boolean; startedAt?: string; activity?: string };
+type PaneWorker = {
+  id: string;
+  name: string;
+  status: string;
+  active: boolean;
+  model: string;
+  branch?: string;
+  lastError?: string;
+  parked: readonly PaneCall[];
+  parkedReason?: string;
+  joined?: number;
+  lastPostSeq?: number;
+  lastReadSeq?: number;
+  usage?: WorkerUsage;
+  blind?: boolean;
+  startedAt?: string;
+  activity?: string
+};
 export type PaneMessage = { seq: number; workerId: string; text: string; mentions: readonly string[]; timestamp?: string; kind?: string; ungrounded?: boolean; sha?: string; verdict?: "pass" | "fail" };
 export type PaneVerification = { repo?: string; branch?: string; state: "verified" | "failed" | "stale" | "unverified" | "unknown"; headSha?: string; verifiedSha?: string; verifier?: string; verdict?: "pass" | "fail" };
 /** The stall monitor: when its rules last ran, and whether its timer sleeps until the next post. */
 type PaneMonitor = { lastCheck?: string; asleep: boolean };
-export type PaneView = { title?: string; overview?: SwarmOverview; coordinatorModel?: string; coordinatorStatus?: "working" | "waiting"; coordinatorLastReadSeq?: number; monitor?: PaneMonitor; verification?: readonly PaneVerification[]; workers: PaneWorker[]; messages: PaneMessage[] };
+export type PaneView = {
+  title?: string;
+  overview?: SwarmOverview;
+  coordinatorModel?: string;
+  coordinatorStatus?: "working" | "waiting";
+  coordinatorLastReadSeq?: number;
+  monitor?: PaneMonitor;
+  verification?: readonly PaneVerification[];
+  workers: PaneWorker[];
+  messages: PaneMessage[]
+};
 export type PaneSource = {
   load(): Promise<PaneView>;
   /** Calls `listener` when workers, the board, their parked calls or their usage change; returns the unsubscribe. */
@@ -278,7 +305,10 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource, s
       player.unref?.();
     };
     // Each member's read cursor as the pane opened: the "new" rule stays where it was until the pane closes.
-    const readAt = new Map<string, number>([...(view.coordinatorLastReadSeq === undefined ? [] : [[COORDINATOR, view.coordinatorLastReadSeq] as const]), ...view.workers.flatMap((worker) => worker.lastReadSeq === undefined ? [] : [[worker.id, worker.lastReadSeq] as const])]);
+    const readAt = new Map<string, number>([
+      ...(view.coordinatorLastReadSeq === undefined ? [] : [[COORDINATOR, view.coordinatorLastReadSeq] as const]),
+      ...view.workers.flatMap((worker) => worker.lastReadSeq === undefined ? [] : [[worker.id, worker.lastReadSeq] as const])
+    ]);
 
     const members = () => membersOf(view);
     /** The members the roster shows cards for, in its order: what the arrows move through. */
@@ -457,7 +487,14 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource, s
       return Array.from({ length: Math.ceil(shown.length / cardsPerRow) }, (_, row) => shown.slice(row * cardsPerRow, (row + 1) * cardsPerRow));
     };
     /** The stall monitor's line under the roster title, while the details show: when it last checked; it runs rules, never a model. */
-    const monitorRow = () => showDetails && view.monitor ? [fg("dim", `  ◇ monitor · ${view.monitor.lastCheck ? `last check ${formatRelativeAge(view.monitor.lastCheck)}` : "no check yet"}${view.monitor.asleep ? " · asleep until a post" : ""} · rule-based · 0 model calls`)] : [];
+    const monitorRow = () =>
+      showDetails && view.monitor
+        ? [
+            fg(
+              "dim",
+              `  ◇ monitor · ${view.monitor.lastCheck ? `last check ${formatRelativeAge(view.monitor.lastCheck)}` : "no check yet"}${view.monitor.asleep ? " · asleep until a post" : ""} · rule-based · 0 model calls`
+          )]
+        : [];
     /** Lines `count` roster rows take, a blank one between them so no bee touches the next. */
     const rosterHeight = (count: number, inner: number) => { const rows = Math.min(count, rosterRows(inner).length); return Math.max(1, rows * (cardLines() + 1) - 1); };
     /** Lines the roster takes with `count` rows of cards: its title, the monitor row, the cards and the rule below. */
@@ -577,7 +614,13 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource, s
       commandScroll = Math.max(0, Math.min(commandScroll, shown.length - commandRoom));
       // A room of one line holds the title alone.
       seenEnd ||= height > 1 && commandScroll + commandRoom >= shown.length;
-      return [fg("warning", `▸ Command swarm:${call.taskId} · ${flat(worker.name)} · lines ${commandScroll + 1}-${Math.min(shown.length, commandScroll + commandRoom)} of ${shown.length}`), ...Array.from({ length: commandRoom }, (_, index) => shown[commandScroll + index] === undefined ? "" : "  " + shown[commandScroll + index])];
+      return [
+        fg(
+          "warning",
+          `▸ Command swarm:${call.taskId} · ${flat(worker.name)} · lines ${commandScroll + 1}-${Math.min(shown.length, commandScroll + commandRoom)} of ${shown.length}`
+        ), ...Array.from({ length: commandRoom }, (_, index) =>
+          shown[commandScroll + index] === undefined ? "" : "  " + shown[commandScroll + index]
+      )];
     };
 
     const pad = (lines: string[], height: number) => [...lines.slice(0, height), ...Array.from({ length: Math.max(0, height - lines.length) }, () => "")];
@@ -602,7 +645,25 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource, s
         // Any approvals waiting, then one integration per repository, side by side on one line.
         const status = [waiting ? fg("warning", `${waiting} awaiting approval`) : "", (view.verification ?? []).map((item) => verificationLine(item, fg)).join(fg("dim", "  │  "))].filter(Boolean);
 
-        const keyHints = ["tab switch pane", focus === "roster" ? "enter filter posts" : hidden ? "enter show message" : "enter hide message", "space expand", "p filter", "/ search", "f follow", "z zoom", "i details", transcriptOn ? "t message" : "t transcript", graphOn ? "←/→ replay · space play · l live · g board" : "g graph", next && source.decide ? "a/d allow/deny" : "", "@ post", current.worker?.active || current.coordinator ? "n nudge · c compact" : "", current.worker?.active ? "x stop" : "", `${keys(keybindings, "tui.select.cancel")} ${zoom ? "back" : "close"}`].filter(Boolean).join(" · ");
+        const keyHints = [
+          "tab switch pane",
+          focus === "roster" ? "enter filter posts" : hidden ? "enter show message" : "enter hide message",
+          "space expand",
+          "p filter",
+          "/ search",
+          "f follow",
+          "z zoom",
+          "i details",
+          transcriptOn ? "t message" : "t transcript",
+          graphOn ? "←/→ replay · space play · l live · g board" : "g graph",
+          next && source.decide ? "a/d allow/deny" : "",
+          "@ post",
+          current.worker?.active || current.coordinator ? "n nudge · c compact" : "",
+          current.worker?.active ? "x stop" : "",
+          `${keys(keybindings, "tui.select.cancel")} ${zoom ? "back" : "close"}`
+        ]
+          .filter(Boolean)
+          .join(" · ");
         let hint = fg("dim", keyHints);
         if (asking) hint = fg("warning", `Allow swarm:${next.taskId}? The whole command is above: ${keys(keybindings, "tui.select.pageDown")} to its end, then y allows · any other key goes back`);
         else if (confirming && confirming === current.key) hint = fg("warning", `Stop worker ${flat(current.name)}? y/n`);

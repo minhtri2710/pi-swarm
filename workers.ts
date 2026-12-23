@@ -30,7 +30,11 @@ export async function integrateBranch(runtime: DurableRuntime, cwd: string, bran
   const known = (await snapshot(runtime)).integrations?.find((item) => item.gitDir === gitDir);
   const prev = known?.branch === branch ? known : undefined;
   /** Keeps `integration` as its repository's one integration, replacing any earlier one of that repository. */
-  const record = (integration: IntegrationState) => runtime.harness.commit(async (tx) => { const doc = await tx.doc(Swarm); doc.integrations = [...(doc.integrations ?? []).filter((item) => item.gitDir !== gitDir).map((item) => ({ ...item })), integration]; }, BACKGROUND_CONTEXT);
+  const record = (integration: IntegrationState) =>
+    runtime.harness.commit(async (tx) => {
+      const doc = await tx.doc(Swarm);
+      doc.integrations = [...(doc.integrations ?? []).filter((item) => item.gitDir !== gitDir).map((item) => ({ ...item })), integration];
+    }, BACKGROUND_CONTEXT);
   const list = (branches ?? []).map((item) => item.trim()).filter(Boolean);
   const exists = await branchExists(repoTop, branch, signal);
   if (!list.length) {
@@ -111,9 +115,31 @@ export function workerModel(ctx: ExtensionContext, params: Pick<AddParams, "mode
   const modelSpec = params.model ?? level?.spec ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "");
   return { modelSpec, model: resolveModel(ctx.modelRegistry, modelSpec), thinking: params.thinking ?? level?.thinking ?? ctx.thinkingLevel ?? "medium", fromLevel: level !== undefined };
 }
-async function addWorker(runtime: DurableRuntime, ctx: ExtensionContext, compaction: CompactionSettings | undefined, codemode: WorkerCodemode, params: AddParams, name: string, brief: string, state: readonly WorkerRecord[], signal?: AbortSignal) {
+async function addWorker(
+  runtime: DurableRuntime,
+  ctx: ExtensionContext,
+  compaction: CompactionSettings | undefined,
+  codemode: WorkerCodemode,
+  params: AddParams,
+  name: string,
+  brief: string,
+  state: readonly WorkerRecord[],
+  signal?: AbortSignal
+) {
   const { modelSpec, model, thinking } = workerModel(ctx, params);
-  const id = randomUUID().slice(0, 8), record: WorkerRecord = { id, name, ...(params.blind ? { blind: true as const } : {}), model: modelSpec, thinking, brief, conversationId: 0, submissionId: 0, status: "working", startedAt: new Date().toISOString() };
+  const id = randomUUID().slice(0, 8),
+    record: WorkerRecord = {
+      id,
+      name,
+      ...(params.blind ? { blind: true as const } : {}),
+      model: modelSpec,
+      thinking,
+      brief,
+      conversationId: 0,
+      submissionId: 0,
+      status: "working",
+      startedAt: new Date().toISOString()
+    };
   const parent = params.fork && params.fork.toLowerCase() !== "coordinator" ? state.find((item) => item.name.toLowerCase() === params.fork!.toLowerCase() && item.status !== "stopped") : undefined;
   if (params.fork && params.fork.toLowerCase() !== "coordinator" && !parent) throw new Error(`fork names no active worker: ${params.fork}`);
   // A verifyIntegration item comes here as the integration head's verifySha (see `verifyTargets`).
@@ -136,7 +162,16 @@ async function addWorker(runtime: DurableRuntime, ctx: ExtensionContext, compact
   // Everything after the worktree exists undoes it on failure, so a refused add leaves no checkout behind.
   try {
     if (repoRoot) record.gitDir = await gitDirOf(repoRoot, signal);
-    const agent = await workerAgentOptions(runtime, { model, thinkingLevel: thinking, cwd, agentDir: getAgentDir(), compaction, codemode, ...(params.tools ? { tools: params.tools, extraTools: refFor(ctx).board!.tools! } : {}), instructions });
+    const agent = await workerAgentOptions(runtime, {
+      model,
+      thinkingLevel: thinking,
+      cwd,
+      agentDir: getAgentDir(),
+      compaction,
+      codemode,
+      ...(params.tools ? { tools: params.tools, extraTools: refFor(ctx).board!.tools! } : {}),
+      instructions
+    });
     const options = { ownership: { kind: "ownerless" as const }, agent, init: async (tx: Tx, conversationId: number) => {
       const doc = await tx.doc(Swarm);
       if (doc.workers.some((item: WorkerRecord) => item.name.toLowerCase() === name.toLowerCase() && item.status !== "stopped")) throw new Error(`Worker ${name} already exists`);
@@ -228,7 +263,20 @@ export async function startBatch(runtime: DurableRuntime, ctx: ExtensionContext,
     for (const done of started) {
       await stopWorker(runtime, done.record).catch(() => {}); await done.tree?.undo();
       // The worktree is gone, so the stopped record must not point at it.
-      if (done.tree) await runtime.harness.commit(async (tx) => { const target = (await tx.doc(Swarm)).workers.find((item) => item.id === done.record.id); if (target) { delete target.cwd; delete target.treePath; delete target.repo; delete target.gitDir; delete target.branch; delete target.verifiedSha; } }, BACKGROUND_CONTEXT).catch(() => {});
+      if (done.tree)
+        await runtime.harness
+          .commit(async (tx) => {
+            const target = (await tx.doc(Swarm)).workers.find((item) => item.id === done.record.id);
+            if (target) {
+              delete target.cwd;
+              delete target.treePath;
+              delete target.repo;
+              delete target.gitDir;
+              delete target.branch;
+              delete target.verifiedSha;
+            }
+          }, BACKGROUND_CONTEXT)
+          .catch(() => {});
     }
     throw error;
   }
