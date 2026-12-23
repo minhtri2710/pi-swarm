@@ -3918,3 +3918,30 @@ test("parallel board waits by one worker return a post only once", async (t) => 
   const messages = (await conversation.context(BACKGROUND_CONTEXT)).messages;
   assert.equal(JSON.stringify(messages).match(/single-delivery-marker/g)?.length, 1);
 });
+
+test("a wait with an older cursor does not also return a queued steer", async (t) => {
+  const { fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const { snapshot } = await import("./swarm-state.ts");
+  const s = await swarmOn();
+  t.after(() => s.shutdown());
+  let release!: () => void, entered!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  s.faux.setResponses([async () => {
+    entered();
+    await gate;
+    return fauxAssistantMessage(fauxToolCall("swarm", { action: "wait", since: 1, mentionsOnly: true }), { stopReason: "toolUse" });
+  }, fauxAssistantMessage("received")]);
+  try {
+    await s.swarmCall({ action: "add", name: "scout", brief: "review" });
+    await started;
+    await s.swarmCall({ action: "post", text: "@scout queued-once" });
+    release();
+    const runtime = await getDurableRuntime(s.ctx, "pi-swarm"), { harness } = runtime;
+    const { conversationId, submissionId } = (await snapshot(runtime)).workers[0]!;
+    await (await harness.submission(submissionId as never, BACKGROUND_CONTEXT))!.wait(BACKGROUND_CONTEXT);
+    const conversation = (await harness.conversation(conversationId as never, BACKGROUND_CONTEXT))!;
+    const messages = (await conversation.context(BACKGROUND_CONTEXT)).messages;
+    assert.equal(JSON.stringify(messages).match(/queued-once/g)?.length, 1);
+  } finally { release(); }
+});

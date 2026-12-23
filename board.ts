@@ -666,13 +666,14 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
   // Check and register in one commit, so a post either lands before the check or finds the waiter.
   const { ready, nextWaiters, queued, waiting } = await api.commit(async (tx) => {
     const doc = await tx.doc(Swarm), current = doc.workers.find((item) => item.conversationId === caller);
+    // Pi delivers queued steers at the tool boundary; the wait must not return the same input.
+    if ((await tx.doc(InboxDoc, caller)).items.some((item) => item.mode === "steer")) return { queued: true as const };
     const { rows, output } = boardPage(selectMessages(doc.messages, cursor, worker?.name, view));
     if (rows.length) {
       if (current) recordWorkerRead(doc, current, rows);
       return { ready: output };
     }
-    // Pi places steers at the tool boundary. Sleeping here would block the very input that should wake us.
-    if (current?.pending?.length || (await tx.doc(InboxDoc, caller)).items.some((item) => item.mode === "steer")) return { queued: true as const };
+    if (current?.pending?.length) return { queued: true as const };
     const parked = await tx.doc(Waiters);
     if (parked.waiters.some((waiter) => !waiter.returned && waiter.conversationId === caller && waiter.taskId !== api.taskId)) return { waiting: true as const };
     // This worker's earlier wait, which returned, is done with: one entry per worker.
