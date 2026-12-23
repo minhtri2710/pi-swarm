@@ -1618,6 +1618,32 @@ test("integrating from a linked checkout protects both user copies and counts it
   assert.equal((await s.swarmCall({ action: "finish" })).details.verification[0].state, "verified");
 });
 
+test("checkouts of one repository share its integration and its verdicts", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const { fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const { snapshot } = await import("./swarm-state.ts");
+  const root = mkAgentDir(agentJoin(agentTmp(), "swarm-shared-"));
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...args], { cwd: root, encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main", "a");
+  git("-C", "a", "commit", "-q", "--allow-empty", "-m", "base");
+  git("-C", "a", "worktree", "add", "-q", "-b", "topic", agentJoin(root, "linked"));
+  git("-C", "linked", "commit", "-q", "--allow-empty", "-m", "topic");
+  const s = await swarmOn(undefined, root);
+  t.after(async () => { await s.shutdown(); rmAgentDir(root, { recursive: true, force: true }); });
+  const { details: { headSha } } = await s.swarmCall({ action: "integrate", repo: "a", branches: ["topic"] });
+  s.faux.setResponses([fauxAssistantMessage(fauxToolCall("swarm", { action: "verify", sha: headSha, verdict: "pass", checks: ["true"], summary: "checked" }), { stopReason: "toolUse" }), fauxAssistantMessage("done")]);
+  await s.swarmCall({ action: "add", name: "judge", brief: "check", repo: "linked", verifyIntegration: true });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm");
+  for (const end = Date.now() + 5000; Date.now() < end && (await snapshot(runtime)).workers[0]!.status === "working";) await new Promise((r) => setTimeout(r, 10));
+  assert.equal((await s.swarmCall({ action: "finish" })).details.verification[0].state, "verified");
+  // Integrating again from the other checkout goes on with the same integration, its verdict included.
+  const again = await s.swarmCall({ action: "integrate", repo: "linked", branches: ["topic"] });
+  assert.equal(again.details.verification.state, "verified");
+  assert.equal((await snapshot(runtime)).integrations!.length, 1);
+  git("-C", "a", "worktree", "remove", agentJoin(root, "linked"));
+  assert.equal((await s.swarmCall({ action: "finish" })).details.verification[0].state, "verified", "the checkout it was integrated from may go");
+});
+
 test("an add whose worker options fail after its worktree was made removes the worktree and its branch", async (t) => {
   const { mkdtemp, realpath, rm } = await import("node:fs/promises");
   const { execFileSync } = await import("node:child_process");
@@ -3166,7 +3192,7 @@ test("explicit repo must lie inside cwd with its whole repository, an implicit s
     // The monitor reads git, not a cached head: a commit after the verification makes the pass stale.
     git(b, "branch", "swarm/integration");
     const head = second.headSha;
-    await runtime.harness.commit(async (tx) => { const doc = await tx.doc(Swarm); doc.verifications = [...doc.verifications ?? [], { id: "v", repo: b, branch: "swarm/integration", sha: head, verifier: "v", verdict: "pass", summary: "ok", at: "t" }]; }, BACKGROUND_CONTEXT);
+    await runtime.harness.commit(async (tx) => { const doc = await tx.doc(Swarm); doc.verifications = [...doc.verifications ?? [], { id: "v", gitDir: join(b, ".git"), repo: b, branch: "swarm/integration", sha: head, verifier: "v", verdict: "pass", summary: "ok", at: "t" }]; }, BACKGROUND_CONTEXT);
     const ref: any = { cwd: join(root, "ws") };
     const forB = async () => (await stallInput(ref, runtime)).input.verification.find((item) => item.repo === b)!;
     assert.equal((await forB()).headSha, head);
@@ -3230,7 +3256,7 @@ test("stall dormancy needs a head git confirms now: a missing or deleted integra
     const { input } = await stallInput({ cwd: root } as any, runtime);
     return evaluateStall({ ...input, workers: [{ name: "a", status: "waiting", joined: 0 }], messages: ping, sequence: 1, coordinatorLastReadSeq: 1 });
   };
-  const verify = (sha: string) => runtime.harness.commit(async (tx) => { const doc = await tx.doc(Swarm); doc.verifications = [...doc.verifications ?? [], { id: "v" + sha.slice(0, 4), repo: root, branch: "swarm/integration", sha, verifier: "v", verdict: "pass", summary: "ok", at: "t" }]; }, BACKGROUND_CONTEXT);
+  const verify = (sha: string) => runtime.harness.commit(async (tx) => { const doc = await tx.doc(Swarm); doc.verifications = [...doc.verifications ?? [], { id: "v" + sha.slice(0, 4), gitDir: join(root, ".git"), repo: root, branch: "swarm/integration", sha, verifier: "v", verdict: "pass", summary: "ok", at: "t" }]; }, BACKGROUND_CONTEXT);
   try {
     // A branchless integrate records HEAD, but no integration ref exists: the verified pass is unconfirmed and the ping stays.
     const branchless = await integrateBranch(runtime, root, undefined, []);

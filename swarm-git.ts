@@ -68,7 +68,7 @@ export async function resolveRepoDir(cwd: string, repo: string | undefined, purp
 }
 /** The head of each integration branch as git reads it now, in order; undefined where git cannot read the repository or the branch. */
 export async function integrationHeads(integrations: readonly IntegrationState[] | undefined, signal?: AbortSignal): Promise<(string | undefined)[]> {
-  return await Promise.all((integrations ?? []).map((item) => runGitWith(item.repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${item.branch}^{commit}`], { signal }).then((sha) => sha || undefined, () => undefined)));
+  return await Promise.all((integrations ?? []).map((item) => runGitWith(item.gitDir, ["rev-parse", "--verify", "--quiet", `refs/heads/${item.branch}^{commit}`], { signal }).then((sha) => sha || undefined, () => undefined)));
 }
 /** Every integration's verification at its live head: the one reading of git that status, the pane, the widget, the monitor and finish share. */
 export async function verificationSummaries(state: Pick<SwarmState, "integrations" | "verifications">, signal?: AbortSignal): Promise<VerificationSummary[]> {
@@ -113,11 +113,13 @@ export async function createDetachedWorktree(cwd: string, name: string, sha: str
     undo: async () => { await runGitWith(top, ["worktree", "remove", "--force", "--force", path]).catch(() => {}); await runGitWith(top, ["worktree", "prune"]).catch(() => {}); },
   };
 }
-/** The repository top level, the same key that integrate uses, or undefined outside git. */
+/** The top level of the checkout `dir` is in, or undefined outside git. */
 export async function repoTopOf(dir: string, signal?: AbortSignal): Promise<string | undefined> {
   try { return await runGitWith(dir, ["rev-parse", "--show-toplevel"], { signal }); }
   catch { return undefined; }
 }
+/** The git common dir of the repository `dir` is in: one for all its checkouts, so it says which repository a path belongs to. */
+export const gitDirOf = (dir: string, signal?: AbortSignal) => runGitWith(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"], { signal });
 /** Whether `sha` is `head` or one of its ancestors in `repo`. */
 export async function isAncestor(repo: string, sha: string, head: string, signal?: AbortSignal): Promise<boolean> {
   try { await runGitWith(repo, ["merge-base", "--is-ancestor", sha, head], { signal }); return true; }

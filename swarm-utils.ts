@@ -7,17 +7,17 @@ export type PostKind = (typeof POST_KINDS)[number];
 /** Structured citation attached to an evidence, result, or review post. */
 export type PostSource = { file?: string; line?: number; commit?: string; check?: string; exitCode?: number };
 /** Optional metadata accepted when appending a structured board post. */
-export type PostMeta = { kind?: PostKind; sources?: PostSource[]; sha?: string; verdict?: "pass" | "fail"; verification?: Pick<VerificationRecord, "repo" | "branch" | "checks" | "summary"> };
-/** An integration branch of one repository, keyed by `repo`, the repository's top-level path as git reports it. Its head is read from git whenever it is needed, never stored. */
-export type IntegrationState = { repo: string; branch: string; baseSha: string; updatedAt: string };
+export type PostMeta = { kind?: PostKind; sources?: PostSource[]; sha?: string; verdict?: "pass" | "fail"; verification?: Pick<VerificationRecord, "gitDir" | "repo" | "branch" | "checks" | "summary"> };
+/** An integration branch of one repository, keyed by `gitDir`, its git common dir, which all its checkouts share; `repo` is the top level of the checkout it was integrated from. Its head is read from git whenever it is needed, never stored. */
+export type IntegrationState = { gitDir: string; repo: string; branch: string; baseSha: string; updatedAt: string };
 /** A check the runtime ran itself in a clean checkout of the commit: the command, its exit code (null when a signal or the timeout ended it), how long it took, and the end of its output. */
 export type CheckRun = { command: string; exitCode: number | null; durationMs: number; outputTail: string };
 /**
- * A verdict on the full commit `sha` of `repo` (a repository top-level path); `branch` is the integration branch of that
+ * A verdict on the full commit `sha` of the repository `gitDir` (as in `IntegrationState`), reached through its checkout `repo`; `branch` is the integration branch of that
  * repository when the commit is on it, and only such records count for the integration. A pass always carries the
  * `checks` it ran, every one exiting 0.
  */
-export type VerificationRecord = { id: string; repo: string; branch?: string; sha: string; verifier: string; verdict: "pass" | "fail"; summary: string; checks?: CheckRun[]; seq?: number; at: string };
+export type VerificationRecord = { id: string; gitDir: string; repo: string; branch?: string; sha: string; verifier: string; verdict: "pass" | "fail"; summary: string; checks?: CheckRun[]; seq?: number; at: string };
 /** One integration's verification: `unknown` when git cannot read its head now, which never counts as verified. */
 export type VerificationSummary = { repo: string; branch: string; state: "verified" | "failed" | "stale" | "unverified" | "unknown"; headSha?: string; verifiedSha?: string; verifier?: string; verdict?: "pass" | "fail" };
 /** `requestId`: set by a post that must land once, such as a worker's brief; a retry finds the first instead of posting again. */
@@ -43,7 +43,7 @@ export function hasEvidenceSource(text: string, sources?: readonly PostSource[])
  */
 export function verificationStatus(integration: IntegrationState, headSha: string | undefined, records: readonly VerificationRecord[] | undefined): VerificationSummary {
   const key = { repo: integration.repo, branch: integration.branch };
-  const own = (records ?? []).filter((record) => record.repo === integration.repo && record.branch === integration.branch);
+  const own = (records ?? []).filter((record) => record.gitDir === integration.gitDir && record.branch === integration.branch);
   const lastPass = own.findLast((record) => record.verdict === "pass");
   if (!headSha) return { ...key, state: "unknown", ...(lastPass ? { verifiedSha: lastPass.sha, verifier: lastPass.verifier, verdict: lastPass.verdict } : {}) };
   const forHead = own.findLast((record) => record.sha === headSha);
@@ -65,13 +65,13 @@ export function verificationBadge(summary: VerificationSummary): string {
   if (summary.state === "unknown") return `${where} unknown (git cannot read the head)`;
   return `${where} unverified${summary.headSha ? ` @${short(summary.headSha)}` : ""}`;
 }
-/** The integration of `repo` (a repository top-level path), or the only one when `repo` is not given; throws naming the choices otherwise. */
-export function pickIntegration(integrations: readonly IntegrationState[] | undefined, repo: string | undefined, purpose: string): IntegrationState {
+/** The integration of the repository `at` names, or the only one when `at` is not given; throws naming the choices otherwise. */
+export function pickIntegration(integrations: readonly IntegrationState[] | undefined, at: Pick<IntegrationState, "gitDir" | "repo"> | undefined, purpose: string): IntegrationState {
   const all = integrations ?? [];
   if (!all.length) throw new Error(`${purpose} needs an integration branch: run action: "integrate" first`);
-  if (repo !== undefined) {
-    const found = all.find((item) => item.repo === repo);
-    if (!found) throw new Error(`${purpose}: ${repo} has no integration branch; integrated: ${all.map((item) => item.repo).join(", ")}`);
+  if (at) {
+    const found = all.find((item) => item.gitDir === at.gitDir);
+    if (!found) throw new Error(`${purpose}: ${at.repo} has no integration branch; integrated: ${all.map((item) => item.repo).join(", ")}`);
     return found;
   }
   if (all.length > 1) throw new Error(`${purpose} needs repo: several repositories are integrated (${all.map((item) => item.repo).join(", ")})`);

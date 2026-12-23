@@ -13,7 +13,7 @@ import { createWorktree } from "@minhtri2710/pi-durable-shared/worktree";
 import { projectRulesBlock, workerAgentOptions } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { checkWorkerName, coordinatorDigest, groupOf, pickIntegration, workerInstructions, type IntegrationState } from "./swarm-utils.ts";
-import { branchExists, checkBranchName, createDetachedWorktree, findWorktreeForBranch, integrationHeads, resolveRepoDir, runGit, runGitWith } from "./swarm-git.ts";
+import { branchExists, checkBranchName, createDetachedWorktree, findWorktreeForBranch, gitDirOf, integrationHeads, resolveRepoDir, runGit, runGitWith } from "./swarm-git.ts";
 import { MAX_WORKERS, SHA_RE, Swarm, type Waiter, Waiters, type WorkerRecord, detached, snapshot } from "./swarm-state.ts";
 import { admitBrief, appendMessage, applyWaiters, ensureMonitor, refFor, refs, settleWorker } from "./board.ts";
 
@@ -25,17 +25,18 @@ export async function integrateBranch(runtime: DurableRuntime, cwd: string, bran
   const gitAt = (dir: string, ...args: string[]) => runGitWith(dir, args, { signal });
   const { repoTop } = await resolveRepoDir(cwd, repo, "integrate", signal);
   await gitAt(repoTop, "rev-parse", "--verify", "-q", "HEAD").catch(() => { throw new Error("integrate needs a git repository with at least one commit"); });
+  const gitDir = await gitDirOf(repoTop, signal);
   // The base belongs to one branch of one repository; another branch or repository starts its own.
-  const known = (await snapshot(runtime)).integrations?.find((item) => item.repo === repoTop);
+  const known = (await snapshot(runtime)).integrations?.find((item) => item.gitDir === gitDir);
   const prev = known?.branch === branch ? known : undefined;
   /** Keeps `integration` as its repository's one integration, replacing any earlier one of that repository. */
-  const record = (integration: IntegrationState) => runtime.harness.commit(async (tx) => { const doc = await tx.doc(Swarm); doc.integrations = [...(doc.integrations ?? []).filter((item) => item.repo !== repoTop).map((item) => ({ ...item })), integration]; }, BACKGROUND_CONTEXT);
+  const record = (integration: IntegrationState) => runtime.harness.commit(async (tx) => { const doc = await tx.doc(Swarm); doc.integrations = [...(doc.integrations ?? []).filter((item) => item.gitDir !== gitDir).map((item) => ({ ...item })), integration]; }, BACKGROUND_CONTEXT);
   const list = (branches ?? []).map((item) => item.trim()).filter(Boolean);
   const exists = await branchExists(repoTop, branch, signal);
   if (!list.length) {
     const headSha = exists ? await gitAt(repoTop, "rev-parse", "--verify", `refs/heads/${branch}^{commit}`) : await gitAt(repoTop, "rev-parse", "HEAD");
     const baseSha = prev?.baseSha ?? headSha;
-    const integration: IntegrationState = { repo: repoTop, branch, baseSha, updatedAt: new Date().toISOString() };
+    const integration: IntegrationState = { gitDir, repo: repoTop, branch, baseSha, updatedAt: new Date().toISOString() };
     await record(integration);
     const posted = await appendMessage(runtime, "coordinator", `Integration branch ${branch} of ${repoTop} at ${headSha}`, undefined, { kind: "contract", sha: headSha });
     return { integration, headSha, message: posted.message };
@@ -80,7 +81,7 @@ export async function integrateBranch(runtime: DurableRuntime, cwd: string, bran
     }
   }
   const headSha = await gitAt(wtPath, "rev-parse", "HEAD");
-  const integration: IntegrationState = { repo: repoTop, branch, baseSha, updatedAt: new Date().toISOString() };
+  const integration: IntegrationState = { gitDir, repo: repoTop, branch, baseSha, updatedAt: new Date().toISOString() };
   await record(integration);
   const posted = await appendMessage(runtime, "coordinator", `Integration branch ${branch} of ${repoTop} at ${headSha} (merged: ${list.join(", ")})`, undefined, { kind: "contract", sha: headSha });
   return { integration, headSha, worktree: wtPath, message: posted.message };
@@ -189,7 +190,7 @@ export async function verifyTargets(cwd: string, integrations: readonly Integrat
   return await Promise.all(items.map(async (item) => {
     if (!item.params.verifyIntegration) return item;
     const repoTop = item.params.repo === undefined ? undefined : (await resolveRepoDir(cwd, item.params.repo, "verifyIntegration", signal)).repoTop;
-    const integration = pickIntegration(integrations, repoTop, `Worker ${item.name}: verifyIntegration`);
+    const integration = pickIntegration(integrations, repoTop === undefined ? undefined : { gitDir: await gitDirOf(repoTop, signal), repo: repoTop }, `Worker ${item.name}: verifyIntegration`);
     const [head] = await integrationHeads([integration], signal);
     if (!head) throw new Error(`Worker ${item.name}: git cannot read the head of ${integration.branch} in ${integration.repo}`);
     // A repository below cwd is named relative to it; one cwd itself is in is cwd's own (no repo).

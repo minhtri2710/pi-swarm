@@ -10,7 +10,7 @@ import { codemodeSection as codemodeSectionFor } from "@minhtri2710/pi-durable-s
 import { syncRuntimeModels, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { taskLine, boardBatch, boardLine, boardRow, boardView, reaches, describeFailure, displayStatus, evaluateStall, hasEvidenceSource, inferPostKind, isPaused, loopOf, modelFamily, noModelLeft, providerOfSpec, repoName, toolOutcomes, unfinishedWork, verificationBadge, verificationStatus, type VerificationSummary, mentions, mentionsIn, selectMessages, settleWorkerSubmission, setWorkerSubmission, stallStep, type BoardMessage, type Loop, type PostMeta, type PostSource, type Stall, type VerificationRecord } from "./swarm-utils.ts";
 import { BoardPosted, MAX_MESSAGES, MAX_POST_LENGTH, type RuntimeRef, SHA_RE, Swarm, type SwarmState, type WaitCheckpoint, type Waiter, Waiters, type WorkerRecord, detached, snapshot, stateSchema, waitMs } from "./swarm-state.ts";
-import { integrationHeads, isAncestor, repoTopOf, resolveCommit, resolveRepoDir, runChecksAt, verificationSummaries } from "./swarm-git.ts";
+import { gitDirOf, integrationHeads, isAncestor, repoTopOf, resolveCommit, resolveRepoDir, runChecksAt, verificationSummaries } from "./swarm-git.ts";
 
 /** The peer board: posts and their delivery to workers and the coordinator, waits, the stall monitor, worker settling. */
 /**
@@ -325,6 +325,7 @@ export async function appendMessage(runtime: DurableRuntime, workerId: string, t
     if (record && sha && verdict) {
       verification = {
         id: randomUUID().slice(0, 8),
+        gitDir: record.gitDir,
         repo: record.repo,
         ...(record.branch ? { branch: record.branch } : {}),
         sha,
@@ -609,17 +610,17 @@ export async function verifyCommit(runtime: DurableRuntime, input: { verifier: s
   if (room > MAX_POST_LENGTH) throw new Error(`A verification summary and its checks exceed ${MAX_POST_LENGTH} characters (about ${room}); shorten the summary or the commands`);
   const state = await snapshot(runtime);
   const repo = await verifyRepo(state, input, signal);
-  const sha = await resolveCommit(repo, short, signal);
+  const gitDir = await gitDirOf(repo, signal), sha = await resolveCommit(repo, short, signal);
   const checks = commands.length ? await runChecksAt(repo, sha, commands, signal, input.timeoutMs) : [];
   const failed = checks.find((check) => check.exitCode !== 0);
   if (args.verdict === "pass" && failed) throw new Error(`A pass needs every check to exit 0: ${failed.command} exited ${failed.exitCode ?? "by a signal or the timeout"} after ${failed.durationMs} ms\n${failed.outputTail}`);
   if (args.verdict === "pass" && checks.length < commands.length) throw new Error("A pass needs every check to run");
   // Only a commit on the integration branch counts for it; any other is kept under its repository alone.
-  const integration = state.integrations?.find((item) => item.repo === repo);
+  const integration = state.integrations?.find((item) => item.gitDir === gitDir);
   const [head] = integration ? await integrationHeads([integration], signal) : [];
   const branch = integration && head && await isAncestor(repo, sha, head, signal) ? integration.branch : undefined;
   const text = checks.length ? `${summary}\nChecks the runtime ran:${checks.map((check) => `\n${ranLine(check.command)}: ${check.exitCode === null ? "killed" : `exit ${check.exitCode}`}, ${check.durationMs} ms`).join("")}` : summary;
-  const posted = await appendMessage(runtime, input.verifier, text, undefined, { kind: "review", sha, verdict: args.verdict, sources: args.sources, verification: { repo, summary, ...(branch ? { branch } : {}), ...(checks.length ? { checks } : {}) } });
+  const posted = await appendMessage(runtime, input.verifier, text, undefined, { kind: "review", sha, verdict: args.verdict, sources: args.sources, verification: { gitDir, repo, summary, ...(branch ? { branch } : {}), ...(checks.length ? { checks } : {}) } });
   const status = integration ? verificationStatus(integration, head, (await snapshot(runtime)).verifications) : undefined;
   const ran = checks.map((check) => `${check.command} (exit ${check.exitCode ?? "killed"}, ${check.durationMs} ms)`).join("; ");
   return { ...posted, status, output: `Recorded verification ${posted.verification?.id ?? ""} (${args.verdict}${ran ? `; ran ${ran}` : ""}) of ${repoName(repo)}${branch ? ` ${branch}` : ""} at ${sha} as #${posted.message.seq}.${status ? ` ${verificationBadge(status)}` : ""}` };

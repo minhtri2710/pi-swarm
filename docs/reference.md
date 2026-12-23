@@ -274,7 +274,7 @@ The board shows one of these for each integration branch:
 | unverified | Nothing has passed yet |
 | unknown head | Git cannot read the branch |
 
-A verifier can also start in a clean checkout of a commit, or of the integration branch's latest commit. Its verdict counts against the repository it started from, including when you opened Pi in a linked checkout.
+A verifier can also start in a clean checkout of a commit, or of the integration branch's latest commit. Its verdict counts for the whole repository, whichever of its checkouts the verifier or the integration started from.
 
 ## Tools, MCP servers and project rules
 

@@ -689,10 +689,10 @@ test("P1.1 POST_KINDS, inferPostKind, hasEvidenceSource, kinds filter, and backw
 });
 
 test("P1.2 verificationStatus matches full SHAs of one repository and branch, ignores records of no branch, handles fails, stale and unknown heads", () => {
-  const integration = { repo: "/w/app", branch: "swarm/integration", baseSha: H1, updatedAt: "t" }, key = { repo: "/w/app", branch: "swarm/integration" };
+  const integration = { gitDir: "/w/app/.git", repo: "/w/app", branch: "swarm/integration", baseSha: H1, updatedAt: "t" }, key = { repo: "/w/app", branch: "swarm/integration" };
   assert.deepEqual(verificationStatus(integration, H2, []), { ...key, state: "unverified", headSha: H2 });
 
-  const passOld = { id: "v1", ...key, sha: H2, verifier: "judge", verdict: "pass" as const, summary: "npm test passed", at: "t1" };
+  const passOld = { id: "v1", gitDir: "/w/app/.git", ...key, sha: H2, verifier: "judge", verdict: "pass" as const, summary: "npm test passed", at: "t1" };
   assert.deepEqual(verificationStatus(integration, H2, [passOld]), { ...key, state: "verified", headSha: H2, verifiedSha: H2, verifier: "judge", verdict: "pass" });
   assert.match(verificationBadge(verificationStatus(integration, H2, [passOld])), /^verification: app swarm\/integration verified @2222222 \(judge\)$/);
   // Matching is exact: a record of a 7-character prefix is not the head.
@@ -702,7 +702,7 @@ test("P1.2 verificationStatus matches full SHAs of one repository and branch, ig
   const { branch: _, ...unbranched } = passOld;
   assert.equal(verificationStatus(integration, H2, [unbranched]).state, "unverified");
 
-  const failHead = { id: "v3", ...key, sha: H2, verifier: "judge", verdict: "fail" as const, summary: "exit 1", at: "t3" };
+  const failHead = { id: "v3", gitDir: "/w/app/.git", ...key, sha: H2, verifier: "judge", verdict: "fail" as const, summary: "exit 1", at: "t3" };
   assert.deepEqual(verificationStatus(integration, H2, [passOld, failHead]), { ...key, state: "failed", headSha: H2, verifiedSha: H2, verifier: "judge", verdict: "fail" });
 
   assert.deepEqual(verificationStatus(integration, H3, [passOld]), { ...key, state: "stale", headSha: H3, verifiedSha: H2, verifier: "judge", verdict: "pass" });
@@ -712,7 +712,7 @@ test("P1.2 verificationStatus matches full SHAs of one repository and branch, ig
   assert.deepEqual(verificationStatus(integration, undefined, [passOld]), { ...key, state: "unknown", verifiedSha: H2, verifier: "judge", verdict: "pass" });
   assert.match(verificationBadge(verificationStatus(integration, undefined, [passOld])), /unknown/);
   // Another repository's or branch's pass at the same SHA does not count here.
-  assert.equal(verificationStatus(integration, H2, [{ ...passOld, repo: "/w/other" }]).state, "unverified");
+  assert.equal(verificationStatus(integration, H2, [{ ...passOld, gitDir: "/w/other/.git" }]).state, "unverified");
   assert.equal(verificationStatus(integration, H2, [{ ...passOld, branch: "release" }]).state, "unverified");
 });
 
@@ -760,11 +760,11 @@ test("work counts as done only for a verified current head or a nonempty list of
 });
 
 test("pickIntegration defaults to the only integration and names the choices when there are several", () => {
-  const a = { repo: "/w/a", branch: "swarm/integration", baseSha: H1, updatedAt: "t" }, b = { ...a, repo: "/w/b" };
+  const a = { gitDir: "/w/a/.git", repo: "/w/a", branch: "swarm/integration", baseSha: H1, updatedAt: "t" }, b = { ...a, gitDir: "/w/b/.git", repo: "/w/b" };
   assert.equal(pickIntegration([a], undefined, "verify"), a);
   assert.throws(() => pickIntegration([a, b], undefined, "verify"), /several repositories are integrated \(\/w\/a, \/w\/b\)/);
-  assert.equal(pickIntegration([a, b], "/w/b", "verify"), b);
-  assert.throws(() => pickIntegration([a], "/w/c", "verify"), /\/w\/c has no integration branch; integrated: \/w\/a/);
+  assert.equal(pickIntegration([a, b], b, "verify"), b);
+  assert.throws(() => pickIntegration([a], { gitDir: "/w/c/.git", repo: "/w/c" }, "verify"), /\/w\/c has no integration branch; integrated: \/w\/a/);
   assert.throws(() => pickIntegration([], undefined, "verify"), /run action: "integrate" first/);
 });
 
