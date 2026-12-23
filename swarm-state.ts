@@ -28,6 +28,7 @@ export type WorkerRecord = {
   brief: string;
   conversationId: number;
   submissionId: number;
+  batch?: string;
   status: "working" | "waiting" | "stopped" | "failed";
   joined?: number;
   pending?: number[];

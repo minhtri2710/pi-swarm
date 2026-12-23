@@ -411,7 +411,7 @@ export async function appendMessage(runtime: DurableRuntime, workerId: string, t
     }
     // Briefs have their own idempotent admission. Parked waits own their held posts until wake or cancellation.
     if (!requestId?.startsWith("brief:")) {
-      const recipients = state.workers.filter((worker) => worker.status !== "stopped" && worker.id !== author?.id && reaches(message, worker));
+      const recipients = state.workers.filter((worker) => !worker.batch && worker.status !== "stopped" && worker.id !== author?.id && reaches(message, worker));
       for (const worker of recipients) if (!woken.has(worker.name.toLowerCase())) worker.pending = [...worker.pending ?? [], message.seq];
       workers = detached(recipients);
     }

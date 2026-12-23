@@ -3867,3 +3867,25 @@ test("parallel board waits by one worker return a post only once", async (t) => 
   const messages = (await conversation.context(BACKGROUND_CONTEXT)).messages;
   assert.equal(JSON.stringify(messages).match(/single-delivery-marker/g)?.length, 1);
 });
+
+test("recovery does not start the recorded members of an incomplete batch", async (t) => {
+  const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  const { refFor } = await import("./board.ts");
+  const { snapshot, Swarm } = await import("./swarm-state.ts");
+  const s = await swarmOn();
+  t.after(() => s.shutdown());
+  let turns = 0;
+  s.faux.setResponses([() => { turns++; return fauxAssistantMessage("started"); }]);
+  await assert.rejects(s.swarmCall({ action: "stop", name: "missing" }), /worker/i);
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm"), ref = refFor(s.ctx);
+  const model = s.faux.getModel();
+  await runtime.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id } }, init: async (tx, conversationId) => {
+    (await tx.doc(Swarm)).workers.push({ id: "partial", batch: "uncommitted", name: "first", brief: "do not start", thinking: "off", model: s.spec, conversationId, submissionId: 0, status: "working" });
+  } }, BACKGROUND_CONTEXT);
+  await s.on.session_start({}, s.ctx);
+  for (const end = Date.now() + 2000; !ref.monitor && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 10));
+  // Recovery has either marked it stopped or admitted it. Neither the brief nor a live worker may escape.
+  for (const end = Date.now() + 2000; (await snapshot(runtime)).workers[0]!.status === "working" && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 10));
+  const state = await snapshot(runtime);
+  assert.deepEqual([state.workers[0]?.status, state.messages.length, turns], ["stopped", 0, 0]);
+});

@@ -140,6 +140,7 @@ async function addWorker(
   name: string,
   brief: string,
   state: readonly WorkerRecord[],
+  batch: string,
   signal?: AbortSignal
 ) {
   const { modelSpec, model, thinking } = workerModel(ctx, params);
@@ -147,6 +148,7 @@ async function addWorker(
     record: WorkerRecord = {
       id,
       name,
+      batch,
       ...(params.blind ? { blind: true as const } : {}),
       model: modelSpec,
       thinking,
@@ -275,9 +277,13 @@ export async function startBatch(runtime: DurableRuntime, ctx: ExtensionContext,
     }
   }
   const resolved = await Promise.all(items.map(async (item) => ({ ...item, tools: item.params.tools ? await selectWorkerTools(item.params.tools, getAgentDir()) : undefined })));
+  const batchId = randomUUID();
   const started: { record: WorkerRecord; tree?: Awaited<ReturnType<typeof createWorktree>> | Awaited<ReturnType<typeof createDetachedWorktree>> }[] = [];
   try {
-    for (const item of resolved) started.push(await addWorker(runtime, ctx, settings.compaction, settings.codemode, { ...item.params, tools: item.tools }, item.name, item.brief, state.workers, signal));
+    for (const item of resolved) started.push(await addWorker(runtime, ctx, settings.compaction, settings.codemode, { ...item.params, tools: item.tools }, item.name, item.brief, state.workers, batchId, signal));
+    await runtime.harness.commit(async (tx) => {
+      for (const worker of (await tx.doc(Swarm)).workers) if (worker.batch === batchId) delete worker.batch;
+    }, BACKGROUND_CONTEXT);
     for (const { record } of started) await admitBrief(runtime, record);
   } catch (error) {
     for (const done of started) {
@@ -384,7 +390,7 @@ export async function stopWorker(runtime: DurableRuntime, worker: WorkerRecord) 
   let nextWaiters: Waiter[] = [];
   await runtime.harness.commit(async (tx) => {
     const target = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id), parked = await tx.doc(Waiters);
-    if (target) { target.status = "stopped"; delete target.pending; }
+    if (target) { target.status = "stopped"; delete target.pending; delete target.batch; }
     parked.waiters = parked.waiters.filter((waiter) => !(waiter.returned && waiter.conversationId === worker.conversationId)).map((waiter) => ({ ...waiter }));
     nextWaiters = detached(parked.waiters);
   }, BACKGROUND_CONTEXT);

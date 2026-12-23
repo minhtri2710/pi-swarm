@@ -337,6 +337,11 @@ async function recoverWorkers(ctx: ExtensionContext, ref: RuntimeRef) {
   for (const item of state.workers.filter((worker) => worker.status !== "stopped")) {
     const worker = { ...item };
     void (async () => {
+      if (worker.batch) {
+        await stopWorker(runtime, worker);
+        await removeWorktree(runtime, worker, false);
+        return;
+      }
       if (worker.status === "working") { await admitBrief(runtime, worker); void settleWorker(runtime, worker); }
       if (worker.pending?.length) await deliverPending(runtime, worker);
     })().catch(() => {});
