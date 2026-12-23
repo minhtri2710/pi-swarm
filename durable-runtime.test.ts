@@ -3463,6 +3463,24 @@ test("finish refuses with every unmet condition and, once all hold, posts [done]
     assert.match((await finishSwarm(ref, runtime) as { reasons: string[] }).reasons.join(), /is failed/);
     // A pass whose checks the runtime ran; now it finishes.
     await verifyCommit(runtime, { verifier: "judge", home: root, args: { sha: git("rev-parse", "HEAD"), verdict: "pass", summary: "checked", checks: ["test -f f.txt"] } });
+    const { Waiters } = await import("./swarm-state.ts");
+    const waiting = { taskId: 100, cursor: 0, conversationId: worker.conversationId, name: worker.name };
+    await runtime.harness.commit(async (tx) => {
+      const doc = await tx.doc(Swarm), parked = await tx.doc(Waiters);
+      const seq = ++doc.sequence;
+      doc.messages.push({ seq, id: "outstanding", workerId: "coordinator", text: "@coder follow up", mentions: ["coder"], timestamp: "" });
+      doc.workers[0]!.pending = [seq];
+      parked.waiters = [waiting];
+    }, BACKGROUND_CONTEXT);
+    assert.deepEqual(await finishSwarm(ref, runtime), { finished: false, reasons: ["still working: coder"] });
+    await runtime.harness.commit(async (tx) => {
+      const doc = await tx.doc(Swarm), parked = await tx.doc(Waiters);
+      delete doc.workers[0]!.pending;
+      doc.workers[0]!.status = "working";
+      parked.waiters = [{ ...waiting, held: [doc.sequence] }];
+    }, BACKGROUND_CONTEXT);
+    assert.deepEqual(await finishSwarm(ref, runtime), { finished: false, reasons: ["still working: coder"] });
+    await runtime.harness.commit(async (tx) => { (await tx.doc(Waiters)).waiters = [waiting]; }, BACKGROUND_CONTEXT);
     const done = await finishSwarm(ref, runtime);
     assert.equal(done.finished, true);
     const state = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!;

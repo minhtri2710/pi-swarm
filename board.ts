@@ -210,8 +210,11 @@ export async function finishSwarm(ref: RuntimeRef, runtime: DurableRuntime, sign
         7)}`).join(", ") : "no integration"}; ${state.tasks?.filter((task) => task.required).length ?? 0} required tasks done.`;
     }, undefined, undefined, {
       check: (state, parked) => {
-        const waiting = new Set(parked.waiters.filter((waiter) => !waiter.returned && waiter.name).map((waiter) => waiter.name!.toLowerCase()));
-        const working = state.workers.filter((worker) => worker.status === "working" && !waiting.has(worker.name.toLowerCase())).map((worker) => worker.name);
+        const parkedIds = new Set(parked.waiters.filter((waiter) => !waiter.returned).map((waiter) => waiter.conversationId));
+        const holding = new Set(parked.waiters.filter((waiter) => !waiter.returned && waiter.held?.length).map((waiter) => waiter.conversationId));
+        const working = state.workers.filter((worker) => worker.status !== "stopped" && (
+          worker.pending?.length || holding.has(worker.conversationId) || (worker.status === "working" && !parkedIds.has(worker.conversationId))
+        )).map((worker) => worker.name);
         const now = (state.integrations ?? []).map((item) => verificationStatus(item, heads.get(`${item.repo}\0${item.branch}`), state.verifications));
         const reasons = [...working.length ? [`still working: ${working.join(", ")}`] : [], ...unfinishedWork({ tasks: state.tasks, verification: now })];
         if (reasons.length) throw new FinishRefused(reasons);
