@@ -3631,3 +3631,17 @@ test("integrate merges a source branch rather than its same-named tag", () => in
   assert.equal(result.headSha, head);
   assert.equal(git("rev-parse", "refs/heads/swarm/integration"), head);
 }));
+
+test("integrate commits all sources even when branch config requests squash", () => integrationRepo(async (repo, git, runtime) => {
+  const { integrateBranch } = await import("./workers.ts");
+  const { writeFile } = await import("node:fs/promises");
+  git("config", "branch.swarm/integration.mergeOptions", "--squash");
+  git("switch", "-qc", "feature");
+  await writeFile(agentJoin(repo, "feature.txt"), "feature\n");
+  git("add", "feature.txt"); git("commit", "-qm", "feature");
+  const feature = git("rev-parse", "HEAD");
+  git("switch", "-q", "main");
+  const result = await integrateBranch(runtime, repo, undefined, ["feature"]);
+  git("merge-base", "--is-ancestor", feature, result.headSha);
+  assert.equal(git("-C", result.worktree!, "status", "--porcelain"), "");
+}));
