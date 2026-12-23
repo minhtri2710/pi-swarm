@@ -44,7 +44,7 @@ You talk to the coordinator in plain words ("add a worker for the docs", "stop e
 
 Without the interactive screen, `/swarm board` prints the workers by state and the last 30 posts.
 
-After `/swarm <goal>`, the coordinator cannot add workers until you approve a plan. This holds after a cancelled plan too. Without a screen no plan can be shown, so a plan is refused there and workers can be added directly.
+After `/swarm <goal>`, the coordinator cannot add workers until you approve a plan. This holds even if you cancel the plan or reopen the session before the approval dialog. Without a screen no plan can be shown, so a plan is refused there and workers can be added directly.
 
 The coordinator reaches its swarm tools through code mode or tool search, Pi tools that are both off by default. Turn one on with `"defaultTools": ["+codemode"]` or `"+tool_search"` in Pi's settings. Pi also turns code mode on by itself for some MCP servers.
 

@@ -2184,13 +2184,28 @@ test("intra-batch checkGroupClash rejects ambiguous base and <base>-k names in t
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });
 
+test("a first UI goal still requires a plan after quitting before the approval dialog", async (t) => {
+  const { default: swarm } = await import("./index.ts");
+  const entries: unknown[] = [], tools: Record<string, any> = {}, commands: Record<string, any> = {}, on: Record<string, Function> = {};
+  const ctx = context(crypto.randomUUID());
+  ctx.hasUI = true;
+  ctx.ui = { setStatus() {}, setWidget() {} };
+  ctx.sessionManager.getEntries = () => entries;
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: (name: string, command: any) => { commands[name] = command; }, registerShortcut() {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendUserMessage() {}, appendEntry: (customType: string, data: unknown) => entries.push({ type: "custom", customType, data }) } as any);
+  t.after(() => on.session_shutdown({ reason: "quit" }, ctx));
+  await commands.swarm.handler("ship", ctx);
+  await on.session_shutdown({ reason: "quit" }, ctx);
+  on.session_start({}, ctx);
+  await assert.rejects(tools.swarm.execute("id", { action: "add", name: "w", brief: "ship" }, undefined, undefined, ctx), /plan must be approved first/);
+});
+
 test("4.3 & 4.4 plan gate blocks add after /swarm <goal> in UI sessions without opening runtime, persists on cancel, clears on start, bypasses without UI, and View a brief notifies without mutating", async () => {
   const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts"); const { refFor } = await import("./board.ts");
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
   const tools: Record<string, any> = {}, commands: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: (name: string, cmd: any) => { commands[name] = cmd; }, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {}, sendUserMessage: (text: string) => { sent.push(text); } } as any);
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: (name: string, cmd: any) => { commands[name] = cmd; }, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {}, sendUserMessage: (text: string) => { sent.push(text); }, appendEntry() {} } as any);
   const registry = { getAll: () => [model], getAvailable: async () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const answers: (string | undefined)[] = [], notes: string[] = [];
   const ui = { setStatus: () => {}, setWidget: () => {}, notify: (msg: string) => { notes.push(msg); }, select: async () => answers.shift(), editor: async () => undefined };
@@ -2202,6 +2217,9 @@ test("4.3 & 4.4 plan gate blocks add after /swarm <goal> in UI sessions without 
     assert.equal(await hasDurableRuntime(ctx, "pi-swarm"), false);
     assert.match(sent[0]!, /do not edit repository code yourself/);
     assert.match(sent[0]!, /builders report to @coordinator and must not reply to @verifier with their reasoning/);
+    await tools.swarm.execute("id", { action: "overview", goal: "ship" }, undefined, undefined, ctx);
+    const opened = await getDurableRuntime(ctx, "pi-swarm");
+    assert.equal((await opened.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.planPending, true);
     // add is blocked while plan is pending in UI mode.
     await assert.rejects(tools.swarm.execute("id", { action: "add", name: "rogue", brief: "b", model: spec }, undefined, undefined, ctx), /plan must be approved first/);
     // Cancelling plan persists doc.planPending = true across simulated restart (clearing ref.planPending).
