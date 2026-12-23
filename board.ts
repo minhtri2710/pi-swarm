@@ -579,6 +579,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
       own.status = args.taskStatus;
       return detached(own);
     }, context);
+    if (task.required && task.status !== "done") ensureMonitor(ref);
     return { output: `Task ${taskLine(task)}` };
   }
   if (args.action === "verify") {

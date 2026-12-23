@@ -750,6 +750,7 @@ export default function (pi: ExtensionAPI) {
             delivered.push(...await deliver(runtime, workers, message, woken));
           }
           const latest = await snapshot(runtime), open = openRequiredTasks(latest).length;
+          if (open) ensureMonitor(ref);
           return {
             content: [
               {

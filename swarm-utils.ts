@@ -380,7 +380,8 @@ export function evaluateStall(input: StallInput): Stall | "dormant" | undefined 
   const live = input.workers.filter((worker) => worker.status !== "stopped");
   // A [done] ends the watch only if it came after the newest live worker joined: an earlier one belongs to earlier work.
   const joined = Math.max(0, ...live.map((worker) => worker.joined ?? 0));
-  if (!live.length || input.messages.some((message) => message.seq > joined && message.workerId === "coordinator" && /\[done\]/i.test(message.text))) return "dormant";
+  const markedDone = input.messages.some((message) => message.seq > joined && message.workerId === "coordinator" && /\[done\]/i.test(message.text));
+  if (!live.length || (markedDone && !openRequiredTasks(input).length)) return "dormant";
   // Finished work is checked before every alert: a loop or unread post then has nothing left to disturb.
   if (isWorkDone(input)) return "dormant";
   const looping = live.find((worker) => worker.loop);

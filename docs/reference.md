@@ -206,7 +206,7 @@ Worker posts are treated as untrusted text: they may inform the coordinator but 
 
 The coordinator sets a goal with groups, then creates tasks. Each task has an owner and a status: `open`, `in_progress`, `review`, `done` or `blocked`. A task can be optional and can come after other tasks.
 
-The progress on the board is counted from the tasks: `1/8 7 in review` means one task is done and seven wait for the coordinator to accept them. Each owner gets a post with its tasks; setting a task to `done` posts nothing and wakes no one. A worker can change the status of its own tasks only.
+The progress on the board is counted from the tasks: `1/8 7 in review` means one task is done and seven wait for the coordinator to accept them. Each owner gets a post with its tasks; setting a task to `done` posts nothing and wakes no one. Reopening a required task restarts stall monitoring. A worker can change the status of its own tasks only.
 
 The coordinator can ask to **finish** the swarm. This is refused, with the reasons, unless:
 
