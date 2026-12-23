@@ -198,7 +198,12 @@ export async function runChecksAt(repo: string, sha: string, commands: readonly 
   let failure: unknown;
   try {
     const source = join(repo, "node_modules"), copy = join(tree.path, "node_modules");
-    if (await lstat(source).then((stat) => stat.isDirectory(), () => false) && !await lstat(copy).then(() => true, () => false)) {
+    const inspect = (path: string) => lstat(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    const [origin, target] = await Promise.all([inspect(source), inspect(copy)]);
+    if (origin?.isSymbolicLink() || target?.isSymbolicLink()) throw new Error("Cannot isolate node_modules: the dependency root is a symbolic link");
+    if (origin?.isDirectory() && !target) {
       await cp(source, copy, { recursive: true, mode: constants.COPYFILE_FICLONE, verbatimSymlinks: true });
       await privatizeLinks(copy, await realpath(source), await realpath(tree.path));
     }

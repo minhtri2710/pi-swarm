@@ -3720,3 +3720,15 @@ test("verify resolves a hex prefix as an object even when a tag uses the same na
   const tree = await createDetachedWorktree(repo, "prefix-test", prefix);
   assert.deepEqual([await resolveCommit(repo, prefix), tree.sha, git("-C", tree.path, "rev-parse", "HEAD")], [head, head, head]);
 }));
+
+test("verify refuses a symlinked dependency root before running checks", () => integrationRepo(async (repo, git) => {
+  const { runChecksAt } = await import("./swarm-git.ts");
+  const { mkdir, readFile, symlink, writeFile } = await import("node:fs/promises");
+  const deps = agentJoin(repo, "deps"), file = agentJoin(deps, "keep");
+  await mkdir(deps); await writeFile(file, "original");
+  await symlink(deps, agentJoin(repo, "node_modules"));
+  git("add", "node_modules"); git("commit", "-qm", "track dependency root");
+  const sha = git("rev-parse", "HEAD");
+  await assert.rejects(runChecksAt(repo, sha, ["echo changed > node_modules/keep"]), /node_modules.*symbolic link/);
+  assert.equal(await readFile(file, "utf8"), "original");
+}));
