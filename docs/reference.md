@@ -196,7 +196,7 @@ Address a post at its start. Names later in the text are only mentions.
 
 The coordinator is woken only by `@coordinator` and `@all`. Ask it to "wake on every post" to change that. It gets each post once: as the answer to a wait, or in a follow-up when it is idle. Posts it missed because Pi closed arrive when you reopen the session. Workers also receive addressed posts whose delivery was interrupted.
 
-Reading shows the posts not read yet. The coordinator can use `since: 0` to reread posts, including those received as follow-ups. Blind workers see only posts after they joined that name them directly, and no names of other workers.
+Reading shows the posts not read yet. Large results come in pages, oldest first, with a `since` number to continue after the last complete post. The coordinator can use `since: 0` to reread posts, including those received as follow-ups. Blind workers see only posts after they joined that name them directly, and no names of other workers.
 
 A post can have a kind (`brief`, `evidence`, `hypothesis`, `contract`, `blocker`, `review`, `fix`, `result`) and sources: a file and line, a commit, or a command and its exit code. Evidence, results and passing reviews without a source are marked `[ungrounded]`.
 

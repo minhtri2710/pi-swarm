@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { Type, type Static } from "typebox";
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead, truncateTail, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { configure, ConversationBusy, InboxDoc, defineExtension, defineTool, type Conversation, type ConversationId, type SubmissionId, type TaskId, type ToolExecutionApi, type ToolPark } from "@earendil-works/pi-durable";
 import { processState } from "@minhtri2710/pi-durable-shared/process-state";
@@ -222,10 +222,10 @@ export async function nextBoardRows(ref: RuntimeRef, runtime: DurableRuntime, cu
   await runtime.harness.commit(async (tx) => { await tx.doc(Swarm); }, BACKGROUND_CONTEXT);
   const watch = await runtime.harness.watchDoc(Swarm, BACKGROUND_CONTEXT);
   if (!watch) throw new Error("Swarm board is missing");
-  return await new Promise<BoardMessage[]>((resolve) => {
+  return await new Promise<ReturnType<typeof boardPage>>((resolve) => {
     let done = false;
     const wait = { cursor, unseen, mentionsOnly, take: (rows: BoardMessage[]) => finish(rows) };
-    const finish = (rows: BoardMessage[]) => { if (done) return; done = true; ref.waits?.delete(wait); markSeen(ref, rows); clearTimeout(timer); signal?.removeEventListener("abort", stop); void watch.stop(); resolve(rows); };
+    const finish = (rows: BoardMessage[]) => { if (done) return; done = true; ref.waits?.delete(wait); const page = boardPage(rows); markSeen(ref, page.rows); clearTimeout(timer); signal?.removeEventListener("abort", stop); void watch.stop(); resolve(page); };
     (ref.waits ??= new Set()).add(wait);
     const stop = () => finish([]);
     const timer = setTimeout(stop, timeoutMs);
@@ -393,14 +393,22 @@ export async function deliver(runtime: DurableRuntime, recipients: readonly Work
   return delivered;
 }
 type BoardResult = { output: string };
-export const formatRows = (rows: readonly BoardMessage[]) => rows.map(boardRow).join("\n");
-/** Caps board output to the built-in 50KB / 2000-line tool budget from the tail (newest posts kept), noting how to page with `since`. */
-export function capBoardOutput(text: string, rows: readonly BoardMessage[], options?: { maxLines?: number; maxBytes?: number }): string {
-  const truncated = truncateTail(text, { maxLines: options?.maxLines ?? DEFAULT_MAX_LINES, maxBytes: options?.maxBytes ?? DEFAULT_MAX_BYTES });
-  if (!truncated.truncated) return truncated.content;
-  const first = rows[0]?.seq, last = rows.at(-1)?.seq;
-  const range = first !== undefined && last !== undefined ? ` Posts #${first}-#${last}; use since (for example since: ${first}) or narrow with kinds/mentionsOnly.` : " Use since or narrow with kinds/mentionsOnly.";
-  return `[Board output truncated: showing last ${truncated.outputLines} of ${truncated.totalLines} lines (${formatSize(truncated.outputBytes)} of ${formatSize(truncated.totalBytes)}).${range}]\n${truncated.content}`;
+/** A whole-post page within Pi's tool limits. Keep room for the continuation line; since advances only forwards. */
+export function boardPage(messages: readonly BoardMessage[]) {
+  const text: string[] = [];
+  let bytes = 0, lines = 0;
+  for (const message of messages) {
+    let row = boardRow(message), count = row.split("\n").length;
+    // An 8000-character post always fits the byte budget but may exceed the line budget by itself.
+    if (count >= DEFAULT_MAX_LINES) { row = row.replaceAll("\n", "\\n"); count = 1; }
+    bytes += Buffer.byteLength(row) + 1;
+    lines += count;
+    if (bytes > DEFAULT_MAX_BYTES - 100 || lines >= DEFAULT_MAX_LINES) break;
+    text.push(row);
+  }
+  const rows = messages.slice(0, text.length);
+  if (rows.length < messages.length) text.push(`[Board output truncated: continue with read since: ${rows.at(-1)!.seq}]`);
+  return { rows, output: text.join("\n") };
 }
 /** Caps transcript output to the built-in 50KB / 2000-line tool budget from the head, noting how to page with `limit` / `beforeEntryId` / `entryId`. */
 export function capTranscriptOutput(text: string, hint: string, options?: { maxLines?: number; maxBytes?: number }): string {
@@ -514,46 +522,57 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
   // Without `since`, a read returns what this worker has not read since joining; since: 0 is the whole board (still floored at joined for blind workers).
   const since = args.since ?? worker?.lastReadSeq ?? worker?.joined ?? 0;
   if (args.action === "read") {
-    const rows = selectMessages(state.messages, since, undefined, view);
+    const { rows, output } = boardPage(selectMessages(state.messages, since, undefined, view));
     await markRead(rows);
-    return { output: rows.length ? capBoardOutput(formatRows(rows), rows) : "No new board messages." };
+    return { output: output || "No new board messages." };
   }
   if (api.wake) {
     const { cursor } = api.checkpoint as WaitCheckpoint;
     // Leaves the waiters and reads the board in one commit: a post either finds the waiter and is told it woke it, or
     // lands after and is on the board read here; without it, a post between the read and the drop would be lost.
-    const { messages, nextWaiters } = await api.commit(async (tx) => {
+    const { output, nextWaiters, overflow } = await api.commit(async (tx) => {
       const parked = await tx.doc(Waiters), own = parked.waiters.find((waiter) => waiter.taskId === api.taskId);
       if (own) own.returned = true;
-      const rows = selectMessages((await tx.doc(Swarm)).messages, cursor, worker?.name, view);
-      const current = worker && (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id), newest = Math.max(0, ...rows.map((row) => row.seq));
-      if (current && rows.length) { received(current, rows); current.lastReadSeq = Math.max(current.lastReadSeq ?? 0, newest); }
-      return { messages: detached(rows), nextWaiters: detached(parked.waiters) };
+      const doc = await tx.doc(Swarm), current = doc.workers.find((item) => item.conversationId === caller);
+      const messages = selectMessages(doc.messages, cursor, worker?.name, view), page = boardPage(messages);
+      const last = page.rows.at(-1)?.seq;
+      if (current && last) {
+        received(current, page.rows);
+        current.lastReadSeq = Math.max(current.lastReadSeq ?? 0, last);
+      }
+      // A burst can exceed a page. Hand mentions the wait could not return back to normal delivery.
+      const overflow = current && own && last && page.rows.length < messages.length
+        ? messages.slice(page.rows.length).filter((row) => reaches(row, current)).map((row) => row.seq) : [];
+      if (current && own && last && overflow.length) {
+        own.held = own.held?.filter((seq) => seq <= last) ?? [];
+        current.pending = [...new Set([...current.pending ?? [], ...overflow])];
+      }
+      return { output: page.output, nextWaiters: detached(parked.waiters), overflow };
     }, context);
     applyWaiters(ref, nextWaiters);
-    return { output: messages.length ? capBoardOutput(formatRows(messages), messages) : (isPark ? "Wait ended." : "Wait timed out.") };
+    if (worker) for (const seq of overflow) await deliverPending(runtime, worker, seq);
+    return { output: output || (isPark ? "Wait ended." : "Wait timed out.") };
   }
   const cursor = args.since ?? state.sequence;
   const reason = args.reason?.trim() || undefined;
   // Check and register in one commit, so a post either lands before the check or finds the waiter.
   const { ready, nextWaiters, queued } = await api.commit(async (tx) => {
-    const doc = await tx.doc(Swarm), messages = selectMessages(doc.messages, cursor, worker?.name, view);
-    if (messages.length) {
-      const current = worker && doc.workers.find((item) => item.id === worker.id), newest = Math.max(...messages.map((row) => row.seq));
-      if (current) { received(current, messages); current.lastReadSeq = Math.max(current.lastReadSeq ?? 0, newest); }
-      return { ready: detached(messages), nextWaiters: undefined };
+    const doc = await tx.doc(Swarm), current = doc.workers.find((item) => item.conversationId === caller);
+    const { rows, output } = boardPage(selectMessages(doc.messages, cursor, worker?.name, view));
+    if (rows.length) {
+      if (current) { received(current, rows); current.lastReadSeq = Math.max(current.lastReadSeq ?? 0, rows.at(-1)!.seq); }
+      return { ready: output };
     }
     // Pi places steers at the tool boundary. Sleeping here would block the very input that should wake us.
-    const current = doc.workers.find((item) => item.conversationId === caller);
     if (current?.pending?.length || (await tx.doc(InboxDoc, caller)).items.some((item) => item.mode === "steer")) return { queued: true as const };
     const parked = await tx.doc(Waiters);
     // This worker's earlier wait, which returned, is done with: one entry per worker.
     parked.waiters = parked.waiters.filter((waiter) => !(waiter.returned && waiter.conversationId === worker?.conversationId));
     if (!parked.waiters.some((waiter) => waiter.taskId === api.taskId)) parked.waiters.push({ taskId: api.taskId, cursor, ...(worker ? { name: worker.name, conversationId: worker.conversationId } : {}), ...(effectiveMentionsOnly && worker ? { mentionsOnly: true as const } : {}), ...(isPark ? { indefinite: true as const } : {}), ...(reason ? { reason } : {}) });
-    return { ready: [] as BoardMessage[], nextWaiters: detached(parked.waiters) };
+    return { nextWaiters: detached(parked.waiters) };
   }, context);
   if (queued) return { output: "New input queued; ending the wait to receive it." };
-  if (ready.length) return { output: capBoardOutput(formatRows(ready), ready) };
+  if (ready) return { output: ready };
   if (nextWaiters) applyWaiters(ref, nextWaiters);
   if (isPark) return { kind: "sleep", checkpoint: { cursor }, signals: [BoardPosted.key("board")] };
   return { kind: "sleep", checkpoint: { cursor }, signals: [BoardPosted.key("board")], until: api.now() + waitMs(args.timeoutMs) };

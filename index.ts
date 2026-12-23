@@ -21,7 +21,7 @@ import { BRIEF_DISCIPLINE, PEER_PREFIX, POST_KINDS, boardRow, expandBatch, model
 import { MAX_BRIEF, MAX_POST_LENGTH, MAX_WORKERS, type RuntimeRef, SHA_RE, Swarm, Waiters, type WorkerRecord, detached, mentionsOnly, postKindSchema, postSourceSchema, shaSchema, snapshot, stringEnum, verdictSchema, waitMs } from "./swarm-state.ts";
 import { openSwarmPane } from "./pane.ts";
 import { paneSource, openTriage, parkedOf, statusView, stopSwarmStatus, syncWidget, transcriptEntries, transcriptLine, usageLines, usageOf, workerStatus } from "./swarm-view.ts";
-import { admitBrief, appendMessage, capBoardOutput, capTranscriptOutput, deliver, ensureMonitor, flushToCoordinator, formatRows, isSeen, markSeen, nextBoardRows, noteRead, parkedReasonsMap, deliverPending, reclaimWaiter, refFor, refs, settleWorker, submitToWorker, finishSwarm, verifyCommit, withParkedReason } from "./board.ts";
+import { admitBrief, appendMessage, boardPage, capTranscriptOutput, deliver, ensureMonitor, flushToCoordinator, isSeen, markSeen, nextBoardRows, noteRead, parkedReasonsMap, deliverPending, reclaimWaiter, refFor, refs, settleWorker, submitToWorker, finishSwarm, verifyCommit, withParkedReason } from "./board.ts";
 import { integrationHeads, resolveRepoDir, verificationSummaries } from "./swarm-git.ts";
 import { type AddParams, type BatchItem, checkBatch, integrateBranch, verifyTargets, removeWorktree, startBatch, stopWorker, workerModel } from "./workers.ts";
 
@@ -321,19 +321,19 @@ export default function (pi: ExtensionAPI) {
           return { content: [{ type: "text", text: `Posted swarm message #${message.seq}; notified ${delivered.join(", ") || "no workers"}.` }], details: verification ? { ...message, verification } : message };
         }
         case "read": {
-          const rows = selectMessages(state.messages, params.since ?? state.coordinatorLastReadSeq, undefined, { mentionsOf: params.mentionsOnly ? "coordinator" : undefined, ...(params.kinds?.length ? { kinds: params.kinds } : {}) })
-            .filter((row) => params.since !== undefined || !isSeen(ref, state, row.seq));
+          const { rows, output } = boardPage(selectMessages(state.messages, params.since ?? state.coordinatorLastReadSeq, undefined, { mentionsOf: params.mentionsOnly ? "coordinator" : undefined, ...(params.kinds?.length ? { kinds: params.kinds } : {}) })
+            .filter((row) => params.since !== undefined || !isSeen(ref, state, row.seq)));
           markSeen(ref, rows);
           await noteRead(runtime, rows);
-          return { content: [{ type: "text", text: rows.length ? capBoardOutput(plain(formatRows(rows)), rows) : "No new board messages." }], details: { rows } };
+          return { content: [{ type: "text", text: plain(output) || "No new board messages." }], details: { rows } };
         }
         case "wait": {
           // Without `since`, a wait starts at the oldest worker post the coordinator has not seen (so one the wake filter passed over is returned), not at now: a post landing between
           // two waits is returned by the next one instead of reaching the coordinator later as a stale follow-up turn.
           const ref = live(ctx);
-          const rows = await nextBoardRows(ref, runtime, params.since ?? state.coordinatorLastReadSeq, params.since === undefined, params.mentionsOnly === true, waitMs(params.timeoutMs), signal);
+          const { rows, output } = await nextBoardRows(ref, runtime, params.since ?? state.coordinatorLastReadSeq, params.since === undefined, params.mentionsOnly === true, waitMs(params.timeoutMs), signal);
           await noteRead(runtime, rows);
-          return { content: [{ type: "text", text: rows.length ? capBoardOutput(plain(formatRows(rows)), rows) : "Wait timed out or was cancelled." }], details: { rows } };
+          return { content: [{ type: "text", text: plain(output) || "Wait timed out or was cancelled." }], details: { rows } };
         }
         case "wake": {
           if (!params.wake) throw new Error("wake requires wake: mentions or all");
