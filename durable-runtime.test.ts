@@ -1564,6 +1564,7 @@ test("cleanup keeps unreferenced detached commits, tracks the tree root, and acc
     await lost({ verifySha: git("rev-parse", "HEAD") }, leave(git("rev-parse", "HEAD")));
     await lost({ worktree: true }, leave("@{-1}"));
     await lost({ verifySha: git("rev-parse", "HEAD") }, (cwd, tip) => { git("-C", cwd, "update-ref", "refs/worktree/keep", tip); });
+    await lost({ verifySha: git("rev-parse", "HEAD") }, (cwd) => { git("-C", cwd, "reset", "--hard", "HEAD^"); });
     // An amended commit was replaced, not left behind.
     const { cwd, branch } = await add({ worktree: true });
     git("-C", cwd, "commit", "--allow-empty", "-qm", "draft");
