@@ -80,7 +80,7 @@ export async function integrateBranch(runtime: DurableRuntime, cwd: string, bran
   const baseSha = prev?.baseSha ?? startSha;
   for (const { src, sha } of sources) {
     try {
-      await gitAt(wtPath, "merge", "--no-squash", "--commit", "--no-edit", sha);
+      await gitAt(wtPath, "merge", "--no-overwrite-ignore", "--no-squash", "--commit", "--no-edit", sha);
       const unfinished = await gitAt(wtPath, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").then(() => true, (error) => {
         if (error.code === 1) return false;
         throw error;

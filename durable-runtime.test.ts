@@ -3829,3 +3829,20 @@ test("a failed checkout hook leaves neither an integration branch nor a worktree
   await assert.rejects(integrateBranch(runtime, repo, undefined, ["feature"]));
   assert.deepEqual([afterDetached, git("worktree", "list", "--porcelain"), git("branch", "--list", "swarm/integration")], [before, before, ""]);
 }));
+
+test("integration refuses to overwrite an ignored local file", () => integrationRepo(async (repo, git, runtime) => {
+  const { readFile, writeFile } = await import("node:fs/promises");
+  const { integrateBranch } = await import("./workers.ts");
+  await writeFile(agentJoin(repo, ".git", "info", "exclude"), "cache.txt\n");
+  git("branch", "seed");
+  git("switch", "-qc", "feature");
+  await writeFile(agentJoin(repo, "cache.txt"), "tracked upstream\n");
+  git("add", "-f", "cache.txt"); git("commit", "-qm", "track cache");
+  git("switch", "-q", "main");
+  const { worktree, headSha } = await integrateBranch(runtime, repo, undefined, ["seed"]);
+  const local = agentJoin(worktree!, "cache.txt");
+  await writeFile(local, "local data\n");
+  await assert.rejects(integrateBranch(runtime, repo, undefined, ["feature"]), /cache\.txt/);
+  assert.equal(await readFile(local, "utf8"), "local data\n");
+  assert.equal(git("rev-parse", "swarm/integration"), headSha);
+}));
