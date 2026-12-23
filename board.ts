@@ -426,6 +426,21 @@ function received(worker: WorkerRecord, rows: readonly BoardMessage[]) {
   worker.pending = worker.pending.filter((seq) => !taken.has(seq));
   if (!worker.pending.length) delete worker.pending;
 }
+/** Record the page without moving past any earlier visible post that the page did not show. */
+function recordWorkerRead(doc: SwarmState, worker: WorkerRecord, rows: readonly BoardMessage[]) {
+  if (!rows.length) return;
+  received(worker, rows);
+  const seen = new Set([...worker.readAhead ?? [], ...rows.map((row) => row.seq)]);
+  let cursor = Math.max(worker.lastReadSeq ?? worker.joined ?? 0, (doc.messages[0]?.seq ?? 1) - 1);
+  for (const row of selectMessages(doc.messages, cursor, undefined, boardView(worker))) {
+    if (!seen.has(row.seq)) break;
+    cursor = row.seq;
+  }
+  if (cursor > (worker.lastReadSeq ?? worker.joined ?? 0)) worker.lastReadSeq = cursor;
+  const ahead = [...seen].filter((seq) => seq > cursor);
+  if (ahead.length) worker.readAhead = ahead;
+  else delete worker.readAhead;
+}
 /**
  * Automatic delivery, recovery and triage claim pending posts inside the admission commit. A run being aborted has
  * withdrawn its queue and takes no more: a steer admitted now would stay queued with no run to read it. Those posts stay
@@ -578,15 +593,6 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
   const effectiveMentionsOnly = isPark ? args.mentionsOnly !== false : args.mentionsOnly;
   // What this worker may see: the whole board; with mentionsOnly, only what names it, its @group or @all; a blind one only what names it.
   const view = boardView(worker, effectiveMentionsOnly, args.action === "read" ? args.kinds : undefined);
-  const markRead = async (rows: readonly BoardMessage[]) => {
-    const newest = Math.max(0, ...rows.map((row) => row.seq));
-    if (worker && rows.length) await runtime.harness.commit(async (tx) => {
-      const current = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id);
-      if (!current) return;
-      received(current, rows);
-      if (!args.kinds?.length) current.lastReadSeq = Math.max(current.lastReadSeq ?? 0, newest);
-    }, BACKGROUND_CONTEXT);
-  };
   if (args.action === "status") {
     if (!worker) throw new Error("Only swarm workers can read their status");
     const parkedMap = worker.blind ? undefined : parkedReasonsMap((await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT))?.waiters);
@@ -607,8 +613,14 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
   // Without `since`, a read returns what this worker has not read since joining; since: 0 is the whole board (still floored at joined for blind workers).
   const since = args.since ?? worker?.lastReadSeq ?? worker?.joined ?? 0;
   if (args.action === "read") {
-    const { rows, output } = boardPage(selectMessages(state.messages, since, undefined, view));
-    await markRead(rows);
+    const output = await api.commit(async (tx) => {
+      const doc = await tx.doc(Swarm), current = doc.workers.find((item) => item.conversationId === caller);
+      const cursor = args.since ?? current?.lastReadSeq ?? current?.joined ?? since;
+      const seen = new Set(args.since === undefined ? current?.readAhead : []);
+      const page = boardPage(selectMessages(doc.messages, cursor, undefined, view).filter((row) => !seen.has(row.seq)));
+      if (current) recordWorkerRead(doc, current, page.rows);
+      return page.output;
+    }, context);
     return { output: output || "No new board messages." };
   }
   if (api.wake) {
@@ -622,10 +634,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
       // A burst can exceed a page. Hand mentions the wait could not return back to normal delivery.
       const page = boardPage(selectMessages(doc.messages, cursor, worker?.name, view), (row) => Boolean(own && current && reaches(row, current)));
       const last = page.rows.at(-1)?.seq;
-      if (current && last) {
-        received(current, page.rows);
-        current.lastReadSeq = Math.max(current.lastReadSeq ?? 0, last);
-      }
+      if (current) recordWorkerRead(doc, current, page.rows);
       const overflow = page.following.map((row) => row.seq);
       if (current && own && last && overflow.length) {
         own.held = own.held?.filter((seq) => seq <= last) ?? [];
@@ -644,7 +653,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
     const doc = await tx.doc(Swarm), current = doc.workers.find((item) => item.conversationId === caller);
     const { rows, output } = boardPage(selectMessages(doc.messages, cursor, worker?.name, view));
     if (rows.length) {
-      if (current) { received(current, rows); current.lastReadSeq = Math.max(current.lastReadSeq ?? 0, rows.at(-1)!.seq); }
+      if (current) recordWorkerRead(doc, current, rows);
       return { ready: output };
     }
     // Pi places steers at the tool boundary. Sleeping here would block the very input that should wake us.

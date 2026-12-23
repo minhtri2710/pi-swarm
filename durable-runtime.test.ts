@@ -651,7 +651,7 @@ test("a worker's board read in one session does not show another session's board
   // The other session uses swarm last; session a's worker then reads its board.
   await second.tools.swarm.execute("id", { action: "post", text: "secret of b" }, undefined, undefined, b);
   const tool = runtime.registry.snapshot().extension("swarm")!.tools![0] as any;
-  const read = await tool.execute({ action: "read" }, { conversationId: 777, taskId: -1 }, BACKGROUND_CONTEXT);
+  const read = await tool.execute({ action: "read" }, { conversationId: 777, taskId: -1, commit: runtime.harness.commit.bind(runtime.harness) }, BACKGROUND_CONTEXT);
   assert.match(read.output[0].text, /plan for a/);
   assert.doesNotMatch(read.output[0].text, /secret of b/);
   await first.on.session_shutdown({ reason: "quit" }, a);
@@ -3014,6 +3014,9 @@ test("a wait returns a bounded first page and hands its remaining mentions to th
   const current = async () => (await snapshot(runtime)).workers[0]!;
   for (const end = Date.now() + 3000; Date.now() < end && (await current()).status === "working";) await new Promise((r) => setTimeout(r, 10));
   const { conversationId } = await current();
+  const board = runtime.registry.snapshot().extension("swarm")!;
+  const api = { taskId: 100, conversationId, commit: harness.commit.bind(harness) };
+  await (board.tools![0] as any).execute({ action: "read" }, api, BACKGROUND_CONTEXT);
   // Eight mentions landed before the signalled wait got its turn to return.
   await harness.commit(async (tx) => {
     const doc = await tx.doc(Swarm), held: number[] = [];
@@ -3024,9 +3027,7 @@ test("a wait returns a bounded first page and hands its remaining mentions to th
     }
     (await tx.doc(Waiters)).waiters.push({ taskId: 100, cursor: 1, name: "early", conversationId, held });
   }, BACKGROUND_CONTEXT);
-  const board = runtime.registry.snapshot().extension("swarm")!;
-  const api = { taskId: 100, conversationId, wake: { reason: "signal" }, checkpoint: { cursor: 1 }, commit: harness.commit.bind(harness) };
-  const response = await (board.tools![0] as any).execute({ action: "park" }, api, BACKGROUND_CONTEXT);
+  const response = await (board.tools![0] as any).execute({ action: "park" }, { ...api, wake: { reason: "signal" }, checkpoint: { cursor: 1 } }, BACKGROUND_CONTEXT);
   const page = response.structuredOutput.result;
   assert.ok(Buffer.byteLength(page) <= 50 * 1024);
   assert.match(page, /the 2 later posts follow in a message\]$/, "a since number would have the worker read them twice");
@@ -3085,7 +3086,7 @@ test("board and transcript tool outputs are truncated to 50KB/2000 lines with pa
     assert.match(workerText, /since: 6/);
     assert.ok(Buffer.byteLength(workerText) <= 50 * 1024);
     assert.equal(workerText, coordRead);
-    const rest = await (board.tools![0] as any).execute({ action: "read" }, { conversationId: worker.id, taskId: -1 }, BACKGROUND_CONTEXT);
+    const rest = await (board.tools![0] as any).execute({ action: "read" }, { conversationId: worker.id, taskId: -1, commit: runtime.harness.commit.bind(runtime.harness) }, BACKGROUND_CONTEXT);
     assert.equal(rest.structuredOutput.result, second.content[0].text);
     assert.match(rest.structuredOutput.result, /post-10 /);
 
@@ -3750,3 +3751,38 @@ test("verify refuses a symlinked dependency root before running checks", () => i
   await assert.rejects(runChecksAt(repo, sha, ["echo changed > node_modules/keep"]), /node_modules.*symbolic link/);
   assert.equal(await readFile(file, "utf8"), "original");
 }));
+
+test("worker reads and waits leave filtered-out posts unread without repeating shown posts", async (t) => {
+  const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  const { appendMessage } = await import("./board.ts");
+  const { snapshot, Swarm, Waiters } = await import("./swarm-state.ts");
+  const s = await swarmOn();
+  t.after(() => s.shutdown());
+  s.faux.setResponses([fauxAssistantMessage("idle")]);
+  await s.swarmCall({ action: "add", name: "early", brief: "start" });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm"), { harness } = runtime;
+  const { conversationId } = (await snapshot(runtime)).workers[0]!;
+  const tool = runtime.registry.snapshot().extension("swarm")!.tools![0] as any;
+  const api = { taskId: 100, conversationId, commit: harness.commit.bind(harness) };
+  const call = async (action: string, args = {}, wake = {}) => (await tool.execute({ action, ...args }, { ...api, ...wake }, BACKGROUND_CONTEXT)).structuredOutput.result as string;
+  await call("read");
+  for (const mode of ["read", "wait", "wake"] as const) {
+    const hidden = await appendMessage(runtime, "coordinator", "unaddressed-" + mode);
+    const shown = await harness.commit(async (tx) => {
+      const doc = await tx.doc(Swarm);
+      const seq = ++doc.sequence;
+      doc.messages.push({ seq, id: mode, workerId: "coordinator", text: "@early addressed-" + mode, mentions: ["early"], timestamp: "" });
+      return seq;
+    }, BACKGROUND_CONTEXT);
+    if (mode === "wake") await harness.commit(async (tx) => {
+      (await tx.doc(Waiters)).waiters = [{ taskId: 100, conversationId, name: "early", cursor: hidden.message.seq - 1, mentionsOnly: true, held: [shown] }];
+    }, BACKGROUND_CONTEXT);
+    const filtered = await call(mode === "wake" ? "park" : mode, { mentionsOnly: true, ...(mode === "wait" ? { since: hidden.message.seq - 1 } : {}) }, mode === "wake" ? { wake: { reason: "signal" }, checkpoint: { cursor: hidden.message.seq - 1 } } : {});
+    assert.match(filtered, new RegExp("@early addressed-" + mode));
+    assert.doesNotMatch(filtered, /unaddressed-/);
+    const all = await call("read");
+    assert.match(all, new RegExp("unaddressed-" + mode));
+    assert.doesNotMatch(all, /@early addressed-/);
+    assert.equal(await call("read"), "No new board messages.");
+  }
+});

@@ -12,7 +12,8 @@ import { type TriageView } from "./triage-pane.ts";
 /** The swarm and waiter documents, the board tool's schemas, and the per-session runtime reference shape. */
 /**
  * `joined`: the board's sequence when it was added; earlier posts under its name are a predecessor's.  `lastReadSeq`,
- * `lastPostSeq`: the newest post it read and wrote; `lastError`: why its last run failed (quota, auth or other), until it works again.
+ * `lastPostSeq`: the contiguous read cursor and the newest post it wrote; `readAhead` holds reads beyond a gap.
+ * `lastError`: why its last run failed (quota, auth or other), until it works again.
  * `pending`: addressed post sequences awaiting delivery, removed with the admission or board read that takes them.
  * `repo`: the checkout its worktree or verify belongs to; `gitDir`: that repository's git common dir, for a cleanup once that checkout is gone.
  * `blind`: a verifier reached only by posts naming it itself (see `reaches`), never forked from or into.
@@ -31,6 +32,7 @@ export type WorkerRecord = {
   joined?: number;
   pending?: number[];
   lastReadSeq?: number;
+  readAhead?: number[];
   lastPostSeq?: number;
   lastError?: string;
   startedAt?: string;
