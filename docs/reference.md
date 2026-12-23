@@ -238,7 +238,7 @@ If you open Pi in a folder that holds several repositories, the coordinator name
 
 Stopping a worker keeps its folder and branch. Stopping it with cleanup removes them, unless:
 
-- it has uncommitted files: both are kept;
+- it has uncommitted or ignored files: both are kept;
 - it has a new detached commit not saved on any branch or other ref, even one it has since checked out something else over: the folder stays;
 - its branch is not merged: the folder goes, the branch stays.
 

@@ -1582,6 +1582,16 @@ test("cleanup keeps unreferenced detached commits, tracks the tree root, and acc
     git("config", "--unset", "status.showUntrackedFiles");
     await s.swarmCall({ action: "stop", name: "scout", cleanup: true, force: true });
   });
+  await t.test("ignored local files", async () => {
+    writeFileSync(agentJoin(repo, ".git", "info", "exclude"), "*.local\n");
+    const { cwd } = await add({ worktree: true });
+    const local = agentJoin(cwd, "important.local");
+    writeFileSync(local, "keep me");
+    assert.match((await stop()).content[0].text, /Kept .*important\.local/);
+    assert.ok(existsSync(local));
+    await s.swarmCall({ action: "stop", name: "scout", cleanup: true, force: true });
+    assert.ok(!existsSync(local));
+  });
   await t.test("checkout it was started from is gone", async () => {
     const linked = agentJoin(pkg, "linked");
     git("worktree", "add", "-q", "--detach", linked);

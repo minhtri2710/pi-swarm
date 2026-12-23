@@ -329,6 +329,11 @@ export async function removeWorktree(runtime: DurableRuntime, worker: WorkerReco
         if (!force) {
           const dirty = (await at(top, "status", "--porcelain", "--untracked-files=normal")).split("\n").filter(Boolean).length;
           if (dirty) return `Kept ${top} and ${branch ?? "worktree"}: ${dirty} uncommitted file${dirty === 1 ? "" : "s"} (stop with force: true to discard).`;
+          const ignored = (await at(top, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z")).split("\0").filter(Boolean);
+          if (ignored.length) {
+            const sample = ignored.slice(0, 5).map((path) => JSON.stringify(path)).join(", ");
+            return `Kept ${top}: ignored files: ${sample}${ignored.length > 5 ? ` and ${ignored.length - 5} more` : ""} (stop with force: true to discard).`;
+          }
           const log = await at(top, "reflog", "show", "--format=%H%x09%gs", "HEAD");
           if (!log) return `Kept ${top}: its HEAD reflog is missing or disabled (stop with force: true to discard).`;
           const entries = log.split("\n");
