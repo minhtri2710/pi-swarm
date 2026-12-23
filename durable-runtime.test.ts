@@ -3645,3 +3645,16 @@ test("integrate commits all sources even when branch config requests squash", ()
   git("merge-base", "--is-ancestor", feature, result.headSha);
   assert.equal(git("-C", result.worktree!, "status", "--porcelain"), "");
 }));
+
+test("integrate refuses the session checkout even when repo selects a nested worktree", () => integrationRepo(async (repo, git, runtime) => {
+  const { integrateBranch } = await import("./workers.ts");
+  const { writeFile } = await import("node:fs/promises");
+  await writeFile(agentJoin(repo, ".git", "info", "exclude"), "/nested/\n");
+  const session = agentJoin(repo, "session");
+  git("worktree", "add", "-qb", "session", session);
+  git("worktree", "add", "-qb", "nested", agentJoin(session, "nested"));
+  git("switch", "-qc", "feature"); git("commit", "-q", "--allow-empty", "-m", "feature"); git("switch", "-q", "main");
+  const before = git("-C", session, "rev-parse", "HEAD");
+  await assert.rejects(integrateBranch(runtime, session, "session", ["feature"], undefined, "nested"), /primary or session working copy/);
+  assert.equal(git("-C", session, "rev-parse", "HEAD"), before);
+}));

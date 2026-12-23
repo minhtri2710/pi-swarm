@@ -13,7 +13,7 @@ import { createWorktree, worktreesDir } from "@minhtri2710/pi-durable-shared/wor
 import { projectRulesBlock, workerAgentOptions } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { checkWorkerName, coordinatorDigest, groupOf, pickIntegration, workerInstructions, type IntegrationState } from "./swarm-utils.ts";
-import { branchExists, checkBranchName, createDetachedWorktree, findWorktreeForBranch, gitDirOf, integrationHeads, resolveRepoDir, runGit, runGitWith } from "./swarm-git.ts";
+import { branchExists, checkBranchName, createDetachedWorktree, findWorktreeForBranch, gitDirOf, integrationHeads, repoTopOf, resolveRepoDir, runGit, runGitWith } from "./swarm-git.ts";
 import { MAX_WORKERS, SHA_RE, Swarm, type Waiter, Waiters, type WorkerRecord, detached, snapshot } from "./swarm-state.ts";
 import { admitBrief, appendMessage, applyWaiters, ensureMonitor, refFor, refs, settleWorker } from "./board.ts";
 
@@ -57,7 +57,9 @@ export async function integrateBranch(runtime: DurableRuntime, cwd: string, bran
     await gitAt(repoTop, "worktree", "prune");
     existingWt = await findWorktreeForBranch(repoTop, branch, signal);
   }
-  if (existingWt && (existingWt.primary || await realpath(existingWt.path) === await realpath(repoTop))) {
+  const sessionTop = existingWt && await repoTopOf(cwd, signal);
+  const existingPath = existingWt && await realpath(existingWt.path);
+  if (existingWt && (existingWt.primary || existingPath === await realpath(repoTop) || (sessionTop && existingPath === await realpath(sessionTop)))) {
     throw new Error(`Integration branch ${branch} is checked out in the primary or session working copy; use another branch name`);
   }
   let wtPath = existingWt?.path, createdWt = false;
