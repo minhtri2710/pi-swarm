@@ -80,8 +80,13 @@ export async function verificationSummaries(state: Pick<SwarmState, "integration
 export async function resolveCommit(repo: string, sha: string, signal?: AbortSignal): Promise<string> {
   if (!SHA_RE.test(sha)) throw new Error(`Invalid commit SHA: ${JSON.stringify(sha)}`);
   const matches = (await runGitWith(repo, ["rev-parse", `--disambiguate=${sha}`], { signal })).split("\n").filter(Boolean);
-  if (matches.length > 1) throw new Error(`Commit ${sha} is ambiguous in ${repo}: give more of its SHA`);
-  if (matches.length && await runGitWith(repo, ["cat-file", "-t", matches[0]!], { signal }) === "commit") return matches[0]!;
+  let commit: string | undefined;
+  for (const match of matches) {
+    if (await runGitWith(repo, ["cat-file", "-t", match], { signal }) !== "commit") continue;
+    if (commit) throw new Error(`Commit ${sha} is ambiguous in ${repo}: give more of its SHA`);
+    commit = match;
+  }
+  if (commit) return commit;
   throw new Error(`Commit ${sha} not found in ${repo}`);
 }
 /** Creates a clean detached worktree at `sha`, among the swarm's worktrees, for independent verification. */

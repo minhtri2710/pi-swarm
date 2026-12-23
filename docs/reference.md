@@ -257,7 +257,7 @@ After manual removal, ask the coordinator to stop the worker with cleanup to rel
 
 **Verify** records pass or fail for one exact commit. The commands named as checks are run by pi-swarm itself, not by the worker that reports them:
 
-- in a clean checkout of that commit, with a copy of your `node_modules`. A top-level dependency directory that is a symbolic link is refused (swarm-git.ts:200–209).
+- in a clean checkout of that commit, with a copy of your `node_modules`. A top-level dependency directory that is a symbolic link is refused (swarm-git.ts:205–214).
 - one after the other, up to eight, ten minutes each;
 - stopping at the first that fails.
 

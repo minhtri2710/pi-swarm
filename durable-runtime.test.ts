@@ -3744,6 +3744,19 @@ test("integrate preserves hidden edits on a refused merge and a multi-source con
   assert.equal(await readFile(hidden, "utf8"), "local edit");
 }));
 
+test("only commits compete for a verification prefix", () => integrationRepo(async (repo, git) => {
+  const { resolveCommit } = await import("./swarm-git.ts");
+  const { execFileSync } = await import("node:child_process");
+  const hash = (type: string, input: string) => execFileSync("git", ["hash-object", "-w", "-t", type, "--stdin"], { cwd: repo, input, encoding: "utf8" }).trim();
+  const commit = (n: number) => hash("commit", `tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor T <t@t> 1000000000 +0000\ncommitter T <t@t> 1000000000 +0000\n\n${n}\n`);
+  const head = commit(10602);
+  hash("blob", "10236");
+  assert.equal(git("rev-parse", "--disambiguate=c83f350").split("\n").length, 2);
+  assert.equal(await resolveCommit(repo, "c83f350"), head);
+  commit(13102); commit(18270);
+  await assert.rejects(resolveCommit(repo, "9303597"), /ambiguous/);
+}));
+
 test("verify resolves a hex prefix as an object even when a tag uses the same name", () => integrationRepo(async (repo, git) => {
   const { createDetachedWorktree, resolveCommit } = await import("./swarm-git.ts");
   const base = git("rev-parse", "HEAD");
