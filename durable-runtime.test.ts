@@ -3847,27 +3847,6 @@ test("integration refuses to overwrite an ignored local file", () => integration
   assert.equal(git("rev-parse", "swarm/integration"), headSha);
 }));
 
-test("parallel board waits by one worker return a post only once", async (t) => {
-  const { fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
-  const { snapshot, Waiters } = await import("./swarm-state.ts");
-  const s = await swarmOn();
-  t.after(() => s.shutdown());
-  s.faux.setResponses([fauxAssistantMessage([
-    fauxToolCall("swarm", { action: "wait", timeoutMs: 1000 }), fauxToolCall("swarm", { action: "wait", timeoutMs: 1000 }),
-  ], { stopReason: "toolUse" }), fauxAssistantMessage("done")]);
-  await s.swarmCall({ action: "add", name: "scout", brief: "wait" });
-  const runtime = await getDurableRuntime(s.ctx, "pi-swarm"), { harness } = runtime;
-  const parked = async () => (await harness.snapshot(Waiters, BACKGROUND_CONTEXT))?.waiters.filter((item) => !item.returned).length ?? 0;
-  for (const end = Date.now() + 750; !await parked() && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 5));
-  assert.ok(await parked());
-  await s.swarmCall({ action: "post", text: "@scout single-delivery-marker" });
-  const { conversationId, submissionId } = (await snapshot(runtime)).workers[0]!;
-  await (await harness.submission(submissionId as never, BACKGROUND_CONTEXT))!.wait(BACKGROUND_CONTEXT);
-  const conversation = (await harness.conversation(conversationId as never, BACKGROUND_CONTEXT))!;
-  const messages = (await conversation.context(BACKGROUND_CONTEXT)).messages;
-  assert.equal(JSON.stringify(messages).match(/single-delivery-marker/g)?.length, 1);
-});
-
 test("recovery does not start the recorded members of an incomplete batch", async (t) => {
   const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
   const { refFor } = await import("./board.ts");
@@ -3888,4 +3867,54 @@ test("recovery does not start the recorded members of an incomplete batch", asyn
   for (const end = Date.now() + 2000; (await snapshot(runtime)).workers[0]!.status === "working" && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 10));
   const state = await snapshot(runtime);
   assert.deepEqual([state.workers[0]?.status, state.messages.length, turns], ["stopped", 0, 0]);
+});
+
+test("a committed task assignment still reaches its owner after an interrupted delivery", async (t) => {
+  const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  const { snapshot } = await import("./swarm-state.ts");
+  const s = await swarmOn();
+  t.after(() => s.shutdown());
+  s.faux.setResponses([fauxAssistantMessage("idle"), fauxAssistantMessage("received")]);
+  await s.swarmCall({ action: "add", name: "owner", brief: "idle" });
+  await s.swarmCall({ action: "overview", goal: "Goal", groups: [{ id: "g", title: "Group" }] });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm"), { harness } = runtime;
+  for (const end = Date.now() + 2000; (await snapshot(runtime)).workers[0]!.status !== "waiting" && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 10));
+  const commit = harness.commit.bind(harness);
+  harness.commit = async (fn, ctx) => {
+    if ((await snapshot(runtime)).tasks?.length) throw new Error("interrupted after the task commit");
+    return commit(fn, ctx);
+  };
+  try {
+    await assert.rejects(s.swarmCall({ action: "task", items: [{ id: "T1", title: "Assignment to recover", owner: "owner", group: "g" }] }), /interrupted/);
+  } finally { harness.commit = commit; }
+  await s.on.session_start({}, s.ctx);
+  const report = () => snapshot(runtime).then((state) => state.messages.filter((message) => message.text.includes("Assignment to recover")));
+  for (const end = Date.now() + 2000; !(await report()).length && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal((await report()).length, 1);
+  const worker = (await snapshot(runtime)).workers[0]!;
+  const conversation = (await harness.conversation(worker.conversationId as never, BACKGROUND_CONTEXT))!;
+  const received = async () => JSON.stringify((await conversation.context(BACKGROUND_CONTEXT)).messages).match(/Assignment to recover/g)?.length;
+  for (const end = Date.now() + 2000; !await received() && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(await received(), 1);
+});
+
+test("parallel board waits by one worker return a post only once", async (t) => {
+  const { fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const { snapshot, Waiters } = await import("./swarm-state.ts");
+  const s = await swarmOn();
+  t.after(() => s.shutdown());
+  s.faux.setResponses([fauxAssistantMessage([
+    fauxToolCall("swarm", { action: "wait", timeoutMs: 1000 }), fauxToolCall("swarm", { action: "wait", timeoutMs: 1000 }),
+  ], { stopReason: "toolUse" }), fauxAssistantMessage("done")]);
+  await s.swarmCall({ action: "add", name: "scout", brief: "wait" });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm"), { harness } = runtime;
+  const parked = async () => (await harness.snapshot(Waiters, BACKGROUND_CONTEXT))?.waiters.filter((item) => !item.returned).length ?? 0;
+  for (const end = Date.now() + 750; !await parked() && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(await parked());
+  await s.swarmCall({ action: "post", text: "@scout single-delivery-marker" });
+  const { conversationId, submissionId } = (await snapshot(runtime)).workers[0]!;
+  await (await harness.submission(submissionId as never, BACKGROUND_CONTEXT))!.wait(BACKGROUND_CONTEXT);
+  const conversation = (await harness.conversation(conversationId as never, BACKGROUND_CONTEXT))!;
+  const messages = (await conversation.context(BACKGROUND_CONTEXT)).messages;
+  assert.equal(JSON.stringify(messages).match(/single-delivery-marker/g)?.length, 1);
 });

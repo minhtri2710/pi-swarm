@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { Type } from "typebox";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -68,6 +69,7 @@ import {
   boardPage,
   capTranscriptOutput,
   deliver,
+  deliverTaskNotices,
   ensureMonitor,
   flushToCoordinator,
   isSeen,
@@ -332,6 +334,7 @@ type CodemodeSettings = Parameters<typeof codemodeOf>[0];
 async function recoverWorkers(ctx: ExtensionContext, ref: RuntimeRef) {
   if (!(await hasDurableRuntime(ctx, "pi-swarm"))) return;
   const runtime = await ensureRuntime(ctx, ref);
+  await deliverTaskNotices(runtime);
   const state = await snapshot(runtime), parked = await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT);
   // Copies: admitBrief records the submission on the worker it is given, and a snapshot's values are read-only.
   for (const item of state.workers.filter((worker) => worker.status !== "stopped")) {
@@ -738,7 +741,7 @@ export default function (pi: ExtensionAPI) {
           return { content: [{ type: "text", text: `Overview set: ${next.goal} · ${done} of ${total} tasks done in ${next.groups.length} groups` }], details: { overview: shown } };
         }
         case "task": {
-          const { changed, posts } = await runtime.harness.commit(async (tx) => {
+          const changed = await runtime.harness.commit(async (tx) => {
             const doc = await tx.doc(Swarm);
             if (!doc.overview) throw new Error("task requires an overview: set the groups with overview first");
             const result = applyTaskItems(doc.tasks ?? [], params.items, new Set(doc.overview.groups.map((group) => group.id)), doc.workers.filter((item) => item.status !== "stopped").map((item) => item.name));
@@ -746,14 +749,10 @@ export default function (pi: ExtensionAPI) {
             // A task set to done asks nothing of its owner, so it posts nothing and wakes no one; the board shows the count.
             const posts = taskPosts(result.changed.filter((task) => task.status !== "done"), MAX_POST_LENGTH);
             doc.tasks = result.tasks;
-            return { changed: detached(result.changed), posts };
+            if (posts.length) doc.taskNotices = [...detached(doc.taskNotices ?? []), ...posts.map(({ text }) => ({ id: randomUUID(), text }))];
+            return detached(result.changed);
           }, BACKGROUND_CONTEXT);
-          // Each owner is told its unfinished tasks as one board post, which wakes it and shows every peer who owns what.
-          const delivered: string[] = [];
-          for (const post of posts) {
-            const { message, woken, workers } = await appendMessage(runtime, "coordinator", post.text);
-            delivered.push(...await deliver(runtime, workers, message, woken));
-          }
+          const delivered = await deliverTaskNotices(runtime);
           const latest = await snapshot(runtime), open = openRequiredTasks(latest).length;
           if (open) ensureMonitor(ref);
           return {

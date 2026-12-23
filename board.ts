@@ -474,6 +474,20 @@ export async function deliverPending(runtime: DurableRuntime, worker: WorkerReco
   void settleWorker(runtime, submitted.worker);
   return submitted.count;
 }
+/** A task notification becomes a board post and leaves the outbox in one commit. */
+export async function deliverTaskNotices(runtime: DurableRuntime) {
+  const delivered: string[] = [];
+  for (const notice of (await snapshot(runtime)).taskNotices ?? []) {
+    const posted = await appendMessage(runtime, "coordinator", notice.text, notice.id, undefined, {
+      check: (state) => { if (!state.taskNotices?.some((item) => item.id === notice.id)) throw new TaskNoticeGone(); },
+      apply: (state) => { state.taskNotices = state.taskNotices!.filter((item) => item.id !== notice.id).map((item) => ({ ...item })); },
+    }).catch((error) => { if (!(error instanceof TaskNoticeGone)) throw error; });
+    if (posted) delivered.push(...await deliver(runtime, posted.workers, posted.message, posted.woken));
+  }
+  return delivered;
+}
+class TaskNoticeGone extends Error {}
+
 export async function deliver(runtime: DurableRuntime, recipients: readonly WorkerRecord[], message: BoardMessage, woken: ReadonlySet<string>) {
   const delivered: string[] = [];
   for (const recipient of recipients) {

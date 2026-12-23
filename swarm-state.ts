@@ -62,6 +62,7 @@ export type SwarmState = {
   title?: string;
   overview?: OverviewSpec;
   tasks?: SwarmTask[];
+  taskNotices?: { id: string; text: string }[];
   planPending?: boolean;
   integrations?: IntegrationState[];
   verifications?: VerificationRecord[];
