@@ -121,6 +121,7 @@ async function addWorker(runtime: DurableRuntime, ctx: ExtensionContext, compact
     : undefined;
   const detached = targetSha ? await createDetachedWorktree(ctx.cwd, `verify-${name}-${id}`, targetSha, signal, verifyRepo) : undefined;
   const tree = detached ?? (params.worktree ? await createWorktree(resolvedRepo!.targetDir, "swarm", `${name}-${id}`) : undefined);
+  if (tree) record.treePath = tree.path;
   if (tree?.branch) record.branch = tree.branch;
   const repoRoot = resolvedRepo?.repoTop ?? detached?.repoTop;
   if (repoRoot) record.repo = repoRoot;
@@ -224,7 +225,7 @@ export async function startBatch(runtime: DurableRuntime, ctx: ExtensionContext,
     for (const done of started) {
       await stopWorker(runtime, done.record).catch(() => {}); await done.tree?.undo();
       // The worktree is gone, so the stopped record must not point at it.
-      if (done.tree) await runtime.harness.commit(async (tx) => { const target = (await tx.doc(Swarm)).workers.find((item) => item.id === done.record.id); if (target) { delete target.cwd; delete target.repo; delete target.branch; delete target.verifiedSha; } }, BACKGROUND_CONTEXT).catch(() => {});
+      if (done.tree) await runtime.harness.commit(async (tx) => { const target = (await tx.doc(Swarm)).workers.find((item) => item.id === done.record.id); if (target) { delete target.cwd; delete target.treePath; delete target.repo; delete target.branch; delete target.verifiedSha; } }, BACKGROUND_CONTEXT).catch(() => {});
     }
     throw error;
   }
@@ -238,36 +239,48 @@ export async function startBatch(runtime: DurableRuntime, ctx: ExtensionContext,
  * branch, unless `force`; says what it did, as nothing here is undone.
  */
 /** Whether `worker` still has a checkout of its own to clean up: a branch, or a detached verification worktree; a worker that runs in a repository it was given does not. */
-export const ownsCheckout = (worker: Pick<WorkerRecord, "cwd" | "branch" | "verifiedSha">) => Boolean(worker.branch || (worker.verifiedSha && worker.cwd));
-export async function removeWorktree(runtime: DurableRuntime, worker: WorkerRecord, force: boolean, home: string, signal?: AbortSignal) {
+export const ownsCheckout = (worker: Pick<WorkerRecord, "treePath" | "branch">) => Boolean(worker.branch || worker.treePath);
+export async function removeWorktree(runtime: DurableRuntime, worker: WorkerRecord, force: boolean, signal?: AbortSignal) {
   const branch = worker.branch;
   if (!ownsCheckout(worker)) return `${worker.name} has no worktree.`;
   const at = (dir: string, ...args: string[]) => runGitWith(dir, args, { signal });
   // What is gone leaves the record, so a later cleanup deletes a kept branch instead of failing in a removed directory.
   const forget = async (key: "cwd" | "branch") => {
-    await runtime.harness.commit(async (tx) => { const target = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id); if (target) delete target[key]; }, BACKGROUND_CONTEXT);
+    await runtime.harness.commit(async (tx) => {
+      const target = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id);
+      if (!target) return;
+      delete target[key];
+      if (key === "cwd") delete target.treePath;
+    }, BACKGROUND_CONTEXT);
   };
   try {
-    let repo = worker.repo ?? home, removed: string | undefined;
-    if (worker.cwd && (branch || worker.verifiedSha)) {
-      let cwdExists = true;
-      try { await stat(worker.cwd); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") cwdExists = false; else throw error; }
-      if (cwdExists) {
-        const top = await at(worker.cwd, "rev-parse", "--show-toplevel");
-        repo = dirname(await at(top, "rev-parse", "--path-format=absolute", "--git-common-dir"));
-        const dirty = (await at(top, "status", "--porcelain")).split("\n").filter(Boolean).length;
-        if (dirty && !force) return `Kept ${top} and ${branch ?? "worktree"}: ${dirty} uncommitted file${dirty === 1 ? "" : "s"} (stop with force: true to discard).`;
+    const { repo, treePath: top } = worker;
+    if (!repo) throw new Error("Missing worktree repository");
+    let removed: string | undefined;
+    if (top) {
+      const exists = await stat(top).then(() => true, (error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return false; throw error; });
+      if (exists) {
+        if (!force) {
+          const dirty = (await at(top, "status", "--porcelain")).split("\n").filter(Boolean).length;
+          if (dirty) return `Kept ${top} and ${branch ?? "worktree"}: ${dirty} uncommitted file${dirty === 1 ? "" : "s"} (stop with force: true to discard).`;
+          const head = await at(top, "rev-parse", "HEAD");
+          if (head !== worker.verifiedSha && !await at(top, "for-each-ref", "--contains", head, "--count=1", "--format=%(refname)")) {
+            return `Kept ${top}: commit ${head} has no ref. Save it on a branch or stop with force: true to discard.`;
+          }
+        }
         await at(repo, "worktree", "remove", ...(force ? ["--force"] : []), top);
-        await at(repo, "worktree", "prune").catch(() => {});
-        await forget("cwd");
         removed = `Removed ${top}`;
       } else {
-        await at(repo, "worktree", "prune").catch(() => {});
-        await forget("cwd");
+        await at(repo, "worktree", "prune");
         removed = `Pruned missing worktree ${worker.name}`;
       }
+      await forget("cwd");
     }
-    if (!branch) return `${removed ?? `${worker.name} worktree cleaned`}.`;
+    if (!branch) return `${removed}.`;
+    if (!await branchExists(repo, branch, signal)) {
+      await forget("branch");
+      return `${removed ? `${removed}; ` : ""}branch ${branch} is already gone.`;
+    }
     try { await at(repo, "branch", force ? "-D" : "-d", branch); await forget("branch"); return `${removed ? `${removed} and branch` : "Removed branch"} ${branch}.`; }
     catch { return `${removed ? `${removed}; kept` : "Kept"} branch ${branch}, which ${force ? "could not be deleted" : "is not merged (force: true deletes it)"}.`; }
   } catch (error) { return `Could not clean up ${worker.name}'s worktree: ${error instanceof Error ? error.message : String(error)}`; }

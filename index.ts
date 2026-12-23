@@ -283,7 +283,7 @@ export default function (pi: ExtensionAPI) {
         case "stop": {
           if (!worker) throw new Error("stop requires an existing worker name");
           await stopWorker(runtime, worker);
-          const cleaned = params.cleanup ? await removeWorktree(runtime, worker, params.force === true, ctx.cwd, signal) : undefined;
+          const cleaned = params.cleanup ? await removeWorktree(runtime, worker, params.force === true, signal) : undefined;
           let tail = "";
           if (cleaned) tail = ` ${cleaned}`; else if (worker.branch) tail = ` Its worktree and branch ${worker.branch} are kept.`; else if (worker.verifiedSha && worker.cwd) tail = ` Its detached worktree at ${worker.verifiedSha?.slice(0, 7) ?? worker.cwd} is kept.`;
           return { content: [{ type: "text", text: `Stopped ${worker.name} (${worker.id}).${tail}` }], details: { worker: worker.id } };

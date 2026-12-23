@@ -1458,6 +1458,48 @@ async function swarmOn(session = `memory-${crypto.randomUUID()}`, cwd = process.
   return { faux, spec, tools, on, sent, ctx, swarmCall, shutdown: () => on.session_shutdown({ reason: "quit" }, ctx) };
 }
 
+test("cleanup keeps unreferenced detached commits, tracks the tree root, and accepts manual cleanup", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  const root = mkAgentDir(agentJoin(agentTmp(), "swarm-clean-")), repo = agentJoin(root, "repo"), pkg = agentJoin(repo, "pkg");
+  mkdirSync(pkg, { recursive: true });
+  writeFileSync(agentJoin(pkg, "keep"), "file");
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...args], { cwd: repo, encoding: "utf8" }).trim();
+  git("init", "-q"); git("add", "."); git("commit", "-qm", "initial");
+  const s = await swarmOn(undefined, pkg);
+  t.after(async () => { await s.shutdown(); rmAgentDir(root, { recursive: true, force: true }); });
+  s.faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("ok")));
+  const add = async (options: object) => (await s.swarmCall({ action: "add", name: "scout", brief: "check", ...options })).details;
+  const stop = (cleanup = true) => s.swarmCall({ action: "stop", name: "scout", cleanup });
+  await t.test("manually removed branch", async () => {
+    const { cwd, branch } = await add({ worktree: true });
+    await stop(false);
+    git("worktree", "remove", git("-C", cwd, "rev-parse", "--show-toplevel")); git("branch", "-d", branch);
+    await stop();
+    await add({});
+    await stop(false);
+  });
+  await t.test("detached commit", async () => {
+    const { cwd } = await add({ verifySha: git("rev-parse", "HEAD") });
+    git("-C", cwd, "commit", "--allow-empty", "-qm", "fix");
+    const tip = git("-C", cwd, "rev-parse", "HEAD");
+    await stop();
+    assert.ok(git("worktree", "list", "--porcelain").includes(tip));
+    git("branch", "saved", tip);
+    await stop();
+    assert.ok(!git("worktree", "list", "--porcelain").includes(tip));
+  });
+  await t.test("renamed package", async () => {
+    const { cwd, branch } = await add({ worktree: true });
+    const top = git("-C", cwd, "rev-parse", "--show-toplevel");
+    git("-C", top, "mv", "pkg", "new-pkg"); git("-C", top, "commit", "-qm", "rename");
+    await s.swarmCall({ action: "stop", name: "scout", cleanup: true, force: true });
+    assert.ok(!git("worktree", "list", "--porcelain").includes(top));
+    assert.equal(git("branch", "--list", branch), "");
+  });
+});
+
 test("integrating from a linked checkout protects both user copies and counts its verifier's pass", async (t) => {
   const { execFileSync } = await import("node:child_process");
   const { fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");

@@ -23,8 +23,8 @@ export function checkBranchName(branch: string) {
   }
 }
 export async function branchExists(repoTop: string, branch: string, signal?: AbortSignal): Promise<boolean> {
-  try { await runGitWith(repoTop, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], { signal }); return true; }
-  catch { return false; }
+  try { await runGitWith(repoTop, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], { signal }); return true; }
+  catch (error) { if ((error as { code?: number }).code === 1) return false; throw error; }
 }
 /** Git lists the primary checkout first, even when invoked in a linked one. */
 export async function findWorktreeForBranch(repoTop: string, branch: string, signal?: AbortSignal) {
