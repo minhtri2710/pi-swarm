@@ -134,6 +134,7 @@ async function addWorker(runtime: DurableRuntime, ctx: ExtensionContext, compact
   const instructions = detached ? `${baseInstructions}\nYour working directory is a clean detached git worktree at commit ${detached.sha}.` : baseInstructions;
   // Everything after the worktree exists undoes it on failure, so a refused add leaves no checkout behind.
   try {
+    if (repoRoot) record.gitDir = await gitDirOf(repoRoot, signal);
     const agent = await workerAgentOptions(runtime, { model, thinkingLevel: thinking, cwd, agentDir: getAgentDir(), compaction, codemode, ...(params.tools ? { tools: params.tools, extraTools: refFor(ctx).board!.tools! } : {}), instructions });
     const options = { ownership: { kind: "ownerless" as const }, agent, init: async (tx: Tx, conversationId: number) => {
       const doc = await tx.doc(Swarm);
@@ -226,7 +227,7 @@ export async function startBatch(runtime: DurableRuntime, ctx: ExtensionContext,
     for (const done of started) {
       await stopWorker(runtime, done.record).catch(() => {}); await done.tree?.undo();
       // The worktree is gone, so the stopped record must not point at it.
-      if (done.tree) await runtime.harness.commit(async (tx) => { const target = (await tx.doc(Swarm)).workers.find((item) => item.id === done.record.id); if (target) { delete target.cwd; delete target.treePath; delete target.repo; delete target.branch; delete target.verifiedSha; } }, BACKGROUND_CONTEXT).catch(() => {});
+      if (done.tree) await runtime.harness.commit(async (tx) => { const target = (await tx.doc(Swarm)).workers.find((item) => item.id === done.record.id); if (target) { delete target.cwd; delete target.treePath; delete target.repo; delete target.gitDir; delete target.branch; delete target.verifiedSha; } }, BACKGROUND_CONTEXT).catch(() => {});
     }
     throw error;
   }
@@ -255,7 +256,9 @@ export async function removeWorktree(runtime: DurableRuntime, worker: WorkerReco
     }, BACKGROUND_CONTEXT);
   };
   try {
-    const { repo, treePath: top } = worker;
+    const { treePath: top } = worker;
+    // The checkout it was started from may be a linked one that is gone; the repository is still there.
+    const repo = worker.repo && await stat(worker.repo).then(() => worker.repo, () => worker.gitDir);
     if (!repo) throw new Error("Missing worktree repository");
     let removed: string | undefined;
     if (top) {

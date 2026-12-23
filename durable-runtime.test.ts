@@ -1581,6 +1581,18 @@ test("cleanup keeps unreferenced detached commits, tracks the tree root, and acc
     git("config", "--unset", "status.showUntrackedFiles");
     await s.swarmCall({ action: "stop", name: "scout", cleanup: true, force: true });
   });
+  await t.test("checkout it was started from is gone", async () => {
+    const linked = agentJoin(pkg, "linked");
+    git("worktree", "add", "-q", "--detach", linked);
+    const { cwd, branch } = await add({ worktree: true, repo: "linked" });
+    await stop(false);
+    git("worktree", "remove", linked);
+    await s.swarmCall({ action: "stop", name: "scout", cleanup: true, force: true });
+    assert.ok(!existsSync(cwd));
+    assert.equal(git("branch", "--list", branch), "");
+    await add({});
+    await stop(false);
+  });
   await t.test("renamed package", async () => {
     const { cwd, branch } = await add({ worktree: true });
     const top = git("-C", cwd, "rev-parse", "--show-toplevel");

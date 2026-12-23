@@ -14,10 +14,11 @@ import { type TriageView } from "./triage-pane.ts";
  * `joined`: the board's sequence when it was added; earlier posts under its name are a predecessor's.  `lastReadSeq`,
  * `lastPostSeq`: the newest post it read and wrote; `lastError`: why its last run failed (quota, auth or other), until it works again.
  * `pending`: addressed post sequences awaiting delivery, removed with the admission or board read that takes them.
+ * `repo`: the checkout its worktree or verify belongs to; `gitDir`: that repository's git common dir, for a cleanup once that checkout is gone.
  * `blind`: a verifier reached only by posts naming it itself (see `reaches`), never forked from or into.
  * `attemptedModels`: the models its runs failed on with a transient error since its last answer, each left for the next one.
  */
-export type WorkerRecord = { id: string; name: string; blind?: true; model: string; thinking: string; brief: string; conversationId: number; submissionId: number; status: "working" | "waiting" | "stopped" | "failed"; joined?: number; pending?: number[]; lastReadSeq?: number; lastPostSeq?: number; lastError?: string; startedAt?: string; cwd?: string; treePath?: string; repo?: string; branch?: string; verifiedSha?: string; attemptedModels?: string[] };
+export type WorkerRecord = { id: string; name: string; blind?: true; model: string; thinking: string; brief: string; conversationId: number; submissionId: number; status: "working" | "waiting" | "stopped" | "failed"; joined?: number; pending?: number[]; lastReadSeq?: number; lastPostSeq?: number; lastError?: string; startedAt?: string; cwd?: string; treePath?: string; repo?: string; gitDir?: string; branch?: string; verifiedSha?: string; attemptedModels?: string[] };
 /**
  * `delivered`: every worker post up to it was handed to the coordinator, by a follow-up turn or a read or wait before one;
  * with `coordinatorWake` `mentions`, a post that names neither it nor @all is passed over, left to a read or the stall
