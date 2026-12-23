@@ -2941,6 +2941,43 @@ test("swarm-git honors AbortSignal and timeout bounds", async () => {
   await assert.rejects(runGitWith(process.cwd(), ["status"], { signal: controller.signal }), (error: any) => error?.name === "AbortError" || error?.code === "ABORT_ERR");
 });
 
+test("a post held by a wait that never returns survives a cut-off delivery and an aborted run, and arrives once", async (t) => {
+  const { fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const { Swarm, Waiters, snapshot } = await import("./swarm-state.ts");
+  const s = await swarmOn();
+  t.after(() => s.shutdown());
+  s.faux.setResponses([fauxAssistantMessage(fauxToolCall("swarm", { action: "park" }), { stopReason: "toolUse" }), ...Array.from({ length: 6 }, () => fauxAssistantMessage("ok"))]);
+  await s.swarmCall({ action: "add", name: "early", brief: "b" });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm"), { harness } = runtime;
+  const until = async (done: () => Promise<unknown>) => { for (const end = Date.now() + 3000; Date.now() < end && !await done();) await new Promise((r) => setTimeout(r, 10)); };
+  const waiters = async () => (await harness.snapshot(Waiters, BACKGROUND_CONTEXT))?.waiters ?? [];
+  await until(async () => (await waiters()).length);
+  const { conversationId } = (await snapshot(runtime)).workers[0]!, open = harness.conversation.bind(harness);
+  const conversation = (await open(conversationId as never, BACKGROUND_CONTEXT))!;
+  const copies = async (text: string) => JSON.stringify((await conversation.context(BACKGROUND_CONTEXT)).messages).split(text).length - 1;
+  /** A post whose wait took it over, stored without waking the wait: what is on disk just before the wake. */
+  const hold = (text: string, taskId?: number) => harness.commit(async (tx) => {
+    const doc = await tx.doc(Swarm), parked = await tx.doc(Waiters), seq = ++doc.sequence;
+    doc.messages.push({ seq, id: text, workerId: "coordinator", text: `@early ${text}`, mentions: ["early"], timestamp: "" });
+    if (taskId) parked.waiters.push({ taskId, cursor: seq - 1, name: "early", conversationId, held: [seq] });
+    else parked.waiters[0]!.held = [seq];
+  }, BACKGROUND_CONTEXT);
+  const settled = async (text: string) => { await until(async () => await copies(text) && (await snapshot(runtime)).workers[0]!.status === "waiting"); return [await copies(text), (await snapshot(runtime)).workers[0]!.status]; };
+
+  await hold("aborted-run");
+  await conversation.abort(BACKGROUND_CONTEXT);
+  assert.deepEqual(await settled("aborted-run"), [1, "waiting"]);
+
+  // Its task ended before it parked; Pi stops once the wait is gone and before the post is handed over.
+  await hold("cut-off", 999999);
+  (harness as any).conversation = async () => { throw new Error("stopped here"); };
+  await s.on.session_start({}, s.ctx);
+  await until(async () => !(await waiters()).length);
+  (harness as any).conversation = open;
+  await s.on.session_start({}, s.ctx);
+  assert.deepEqual(await settled("cut-off"), [1, "waiting"]);
+});
+
 test("a wait returns a bounded first page and hands its remaining mentions to the worker once", async (t) => {
   const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
   const { Swarm, Waiters, snapshot } = await import("./swarm-state.ts");

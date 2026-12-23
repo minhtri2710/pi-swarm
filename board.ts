@@ -3,7 +3,7 @@ import { realpath } from "node:fs/promises";
 import { Type, type Static } from "typebox";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { configure, ConversationBusy, InboxDoc, defineExtension, defineTool, type Conversation, type ConversationId, type SubmissionId, type TaskId, type ToolExecutionApi, type ToolPark } from "@earendil-works/pi-durable";
+import { configure, ConversationBusy, InboxDoc, LiveDoc, defineExtension, defineTool, type Conversation, type ConversationId, type SubmissionId, type TaskId, type ToolExecutionApi, type ToolPark } from "@earendil-works/pi-durable";
 import { processState } from "@minhtri2710/pi-durable-shared/process-state";
 import { fallbackModel, isTransientModelError, readLevels, reportModelFallback, TASK_LEVELS } from "@minhtri2710/pi-durable-shared/levels";
 import { codemodeSection as codemodeSectionFor } from "@minhtri2710/pi-durable-shared/worker-prompts";
@@ -363,7 +363,11 @@ function received(worker: WorkerRecord, rows: readonly BoardMessage[]) {
   worker.pending = worker.pending.filter((seq) => !taken.has(seq));
   if (!worker.pending.length) delete worker.pending;
 }
-/** Automatic delivery, recovery and triage claim pending posts inside the admission commit. */
+/**
+ * Automatic delivery, recovery and triage claim pending posts inside the admission commit. A run being aborted has
+ * withdrawn its queue and takes no more: a steer admitted now would stay queued with no run to read it. Those posts stay
+ * pending until that run has ended; not awaited, as the abort may be waiting for this very call.
+ */
 export async function deliverPending(runtime: DurableRuntime, worker: WorkerRecord, seq?: number) {
   const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
   if (!conversation) return 0;
@@ -377,11 +381,17 @@ export async function deliverPending(runtime: DurableRuntime, worker: WorkerReco
       return row?.seq === id ? [row] : [];
     });
     if (!rows.length) return;
+    const run = (await tx.doc(LiveDoc, conversation.id)).run;
+    if (run && (await tx.task(run.taskId))?.abortRequested) return "ending" as const;
     const id = await conversation.admit(tx, { type: "input", content: boardBatch(rows), whenBusy: "steer" });
     received(current, rows);
     setWorkerSubmission(current, id);
     return { worker: detached(current), count: rows.length };
   }, BACKGROUND_CONTEXT);
+  if (submitted === "ending") {
+    void conversation.waitForIdle(BACKGROUND_CONTEXT).then(() => deliverPending(runtime, worker, seq)).catch(() => {});
+    return 0;
+  }
   if (!submitted) return 0;
   void settleWorker(runtime, submitted.worker);
   return submitted.count;
@@ -421,19 +431,27 @@ export function capTranscriptOutput(text: string, hint: string, options?: { maxL
   const notice = `[Transcript output truncated: showing ${truncated.outputLines} of ${truncated.totalLines} lines (${formatSize(truncated.outputBytes)} of ${formatSize(truncated.totalBytes)}). ${hint}]`;
   return truncated.content ? `${truncated.content}\n\n${notice}` : notice;
 }
+/** In the commit that removes `waiter`: the posts it held become its worker's pending ones, so a crash before their delivery loses none. */
+function releaseHeld(doc: SwarmState, waiter: Waiter | undefined): WorkerRecord | undefined {
+  const worker = waiter?.held?.length ? doc.workers.find((item) => item.conversationId === waiter.conversationId && item.status !== "stopped") : undefined;
+  if (!worker) return undefined;
+  const held = doc.messages.filter((message) => waiter!.held!.includes(message.seq) && reaches(message, worker)).map((message) => message.seq);
+  worker.pending = [...new Set([...worker.pending ?? [], ...held])];
+  return detached(worker);
+}
 /**
  * Ends a wait cancelled before it returned: the posts it took over from a steer go to its worker as one, unless the
  * worker was stopped, so a cancelled wait loses no message mentioning it.
  */
 async function dropWaiter(ref: RuntimeRef, api: ToolExecutionApi, context: Context) {
-  const { held, next } = await api.commit(async (tx) => {
+  const { worker, next } = await api.commit(async (tx) => {
     const parked = await tx.doc(Waiters), own = parked.waiters.find((waiter) => waiter.taskId === api.taskId);
+    const worker = releaseHeld(await tx.doc(Swarm), own);
     parked.waiters = parked.waiters.filter((waiter) => waiter !== own);
-    return { held: [...own?.held ?? []], next: detached(parked.waiters) };
+    return { worker, next: detached(parked.waiters) };
   }, context);
   applyWaiters(ref, next);
-  const runtime = ref.value;
-  if (runtime) await deliverHeld(runtime, held, (worker) => worker.conversationId === api.conversationId);
+  if (ref.value && worker) await deliverPending(ref.value, worker);
 }
 /**
  * After a restart: a wait cut off before its park was stored ends without its cancel, so its entry stays with the
@@ -442,25 +460,15 @@ async function dropWaiter(ref: RuntimeRef, api: ToolExecutionApi, context: Conte
 export async function reclaimWaiter(runtime: DurableRuntime, taskId: number) {
   try { await runtime.harness.waitForTask(taskId as TaskId, BACKGROUND_CONTEXT); }
   catch (error) { if (await runtime.harness.getTask(taskId as TaskId, BACKGROUND_CONTEXT)) throw error; }
-  const { stranded, next } = await runtime.harness.commit(async (tx) => {
+  const { worker, next } = await runtime.harness.commit(async (tx) => {
     const parked = await tx.doc(Waiters), own = parked.waiters.find((waiter) => waiter.taskId === taskId && !waiter.returned);
-    if (!own) return { stranded: undefined, next: undefined };
+    if (!own) return { worker: undefined, next: undefined };
+    const worker = releaseHeld(await tx.doc(Swarm), own);
     parked.waiters = parked.waiters.filter((waiter) => waiter !== own);
-    return { stranded: { name: own.name, conversationId: own.conversationId, held: [...own.held ?? []] }, next: detached(parked.waiters) };
+    return { worker, next: detached(parked.waiters) };
   }, BACKGROUND_CONTEXT);
   if (next) applyWaiters([...refs.values()].find((item) => item.value === runtime), next);
-  if (stranded?.name && stranded.held.length) await deliverHeld(runtime, stranded.held, (worker) => worker.conversationId === stranded.conversationId);
-}
-async function deliverHeld(runtime: DurableRuntime, held: readonly number[], owns: (worker: WorkerRecord) => boolean) {
-  if (!held.length) return;
-  const state = await snapshot(runtime), worker = state.workers.find(owns);
-  if (!worker || worker.status === "stopped") return;
-  const missed = state.messages.filter((message) => held.includes(message.seq) && reaches(message, worker));
-  const conversation = missed.length ? await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT) : undefined;
-  if (!conversation) return;
-  try {
-    void settleWorker(runtime, await submitToWorker(conversation, worker, boardBatch(missed)));
-  } catch { /* Worker may have stopped concurrently. */ }
+  if (worker) await deliverPending(runtime, worker);
 }
 async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<typeof stateSchema>, context: Context): Promise<BoardResult | ToolPark> {
   const runtime = requireRuntime(ref), caller = api.conversationId;
