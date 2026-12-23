@@ -45,9 +45,11 @@ export async function integrateBranch(runtime: DurableRuntime, cwd: string, bran
     const posted = await appendMessage(runtime, "coordinator", `Integration branch ${branch} of ${repoTop} at ${headSha}`, undefined, { kind: "contract", sha: headSha });
     return { integration, headSha, message: posted.message };
   }
+  const sources = [];
   for (const src of list) {
     checkBranchName(src);
-    await gitAt(repoTop, "rev-parse", "--verify", `${src}^{commit}`).catch(() => { throw new Error(`Branch not found: ${src}`); });
+    const sha = await gitAt(repoTop, "rev-parse", "--verify", `refs/heads/${src}^{commit}`).catch(() => { throw new Error(`Branch not found: ${src}`); });
+    sources.push({ src, sha });
   }
   let existingWt = await findWorktreeForBranch(repoTop, branch, signal);
   if (existingWt && !await stat(existingWt.path).then(() => true, () => false)) {
@@ -69,9 +71,9 @@ export async function integrateBranch(runtime: DurableRuntime, cwd: string, bran
   if (dirty) throw new Error(`Integration worktree ${wtPath} has ${dirty} uncommitted file${dirty === 1 ? "" : "s"}`);
   const startSha = await gitAt(wtPath, "rev-parse", "HEAD");
   const baseSha = prev?.baseSha ?? startSha;
-  for (const src of list) {
+  for (const { src, sha } of sources) {
     try {
-      await gitAt(wtPath, "merge", "--no-edit", src);
+      await gitAt(wtPath, "merge", "--no-edit", sha);
     } catch (error) {
       await runGit(wtPath, "merge", "--abort").catch(() => {});
       await runGit(wtPath, "reset", "--hard", startSha).catch(() => {});

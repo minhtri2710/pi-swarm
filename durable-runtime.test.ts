@@ -3601,3 +3601,33 @@ test("verify keeps HEAD at the commit, gives the checkout private copies of link
     await rm(root, { recursive: true, force: true });
   }
 });
+
+async function integrationRepo(run: (repo: string, git: (...args: string[]) => string, runtime: Awaited<ReturnType<typeof getDurableRuntime>>) => Promise<void>) {
+  const { execFileSync } = await import("node:child_process");
+  const { mkdtemp, realpath, rm } = await import("node:fs/promises");
+  const repo = await realpath(await mkdtemp(agentJoin(agentTmp(), "pi-swarm-integration-")));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  const ctx = context("memory-" + crypto.randomUUID());
+  const runtime = await getDurableRuntime(ctx, "pi-swarm");
+  try {
+    git("init", "-q", "-b", "main");
+    git("config", "user.name", "test"); git("config", "user.email", "test@example.test"); git("config", "core.hooksPath", "/dev/null");
+    git("commit", "-q", "--allow-empty", "-m", "base");
+    await run(repo, git, runtime);
+  } finally {
+    await closeDurableRuntime(ctx, "pi-swarm");
+    await rm(repo, { recursive: true, force: true });
+  }
+}
+
+test("integrate merges a source branch rather than its same-named tag", () => integrationRepo(async (repo, git, runtime) => {
+  const { integrateBranch } = await import("./workers.ts");
+  git("tag", "feature");
+  git("switch", "-qc", "feature");
+  git("commit", "-q", "--allow-empty", "-m", "feature");
+  const head = git("rev-parse", "HEAD");
+  git("switch", "-q", "main");
+  const result = await integrateBranch(runtime, repo, undefined, ["feature"]);
+  assert.equal(result.headSha, head);
+  assert.equal(git("rev-parse", "refs/heads/swarm/integration"), head);
+}));
