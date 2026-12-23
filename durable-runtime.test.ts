@@ -3658,3 +3658,25 @@ test("integrate refuses the session checkout even when repo selects a nested wor
   await assert.rejects(integrateBranch(runtime, session, "session", ["feature"], undefined, "nested"), /primary or session working copy/);
   assert.equal(git("-C", session, "rev-parse", "HEAD"), before);
 }));
+
+test("integrate preserves hidden edits on a refused merge and a multi-source conflict", () => integrationRepo(async (repo, git, runtime) => {
+  const { integrateBranch } = await import("./workers.ts");
+  const { readFile, writeFile } = await import("node:fs/promises");
+  const commit = async (file: string, text: string) => { await writeFile(agentJoin(repo, file), text); git("add", file); git("commit", "-qm", text); };
+  await commit("hidden.txt", "base"); await commit("conflict.txt", "base");
+  git("switch", "-qc", "seed"); await commit("conflict.txt", "seed");
+  git("switch", "-qc", "refused"); await commit("hidden.txt", "refused");
+  git("switch", "-q", "main"); git("switch", "-qc", "conflict"); await commit("conflict.txt", "conflict");
+  git("switch", "-q", "main"); git("switch", "-qc", "earlier"); await commit("earlier.txt", "earlier");
+  git("switch", "-q", "main");
+  const { worktree, headSha } = await integrateBranch(runtime, repo, undefined, ["seed"]);
+  const hidden = agentJoin(worktree!, "hidden.txt");
+  git("-C", worktree!, "update-index", "--assume-unchanged", "hidden.txt");
+  await writeFile(hidden, "local edit");
+  await assert.rejects(integrateBranch(runtime, repo, undefined, ["refused"]), /Merge conflict integrating refused/);
+  assert.equal(await readFile(hidden, "utf8"), "local edit");
+  await assert.rejects(integrateBranch(runtime, repo, undefined, ["earlier", "conflict"]), /Merge conflict integrating conflict/);
+  assert.equal(git("-C", worktree!, "rev-parse", "HEAD"), headSha);
+  assert.equal(git("-C", worktree!, "status", "--porcelain"), "");
+  assert.equal(await readFile(hidden, "utf8"), "local edit");
+}));

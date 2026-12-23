@@ -84,7 +84,8 @@ export async function integrateBranch(runtime: DurableRuntime, cwd: string, bran
       await gitAt(wtPath, "merge-base", "--is-ancestor", sha, "HEAD");
     } catch (error) {
       await runGit(wtPath, "merge", "--abort").catch(() => {});
-      await runGit(wtPath, "reset", "--hard", startSha).catch(() => {});
+      // Unlike --hard, --merge leaves unrelated local changes alone and refuses to overwrite them.
+      await runGit(wtPath, "reset", "--merge", startSha).catch(() => {});
       if (createdWt) {
         await runGit(repoTop, "worktree", "remove", "--force", wtPath).catch(() => {});
         await runGit(repoTop, "worktree", "prune").catch(() => {});
