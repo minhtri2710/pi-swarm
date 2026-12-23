@@ -3,7 +3,7 @@ import { realpath } from "node:fs/promises";
 import { Type, type Static } from "typebox";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead, truncateTail, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { configure, ConversationBusy, defineExtension, defineTool, type Conversation, type ConversationId, type SubmissionId, type TaskId, type ToolExecutionApi, type ToolPark } from "@earendil-works/pi-durable";
+import { configure, ConversationBusy, InboxDoc, defineExtension, defineTool, type Conversation, type ConversationId, type SubmissionId, type TaskId, type ToolExecutionApi, type ToolPark } from "@earendil-works/pi-durable";
 import { processState } from "@minhtri2710/pi-durable-shared/process-state";
 import { fallbackModel, isTransientModelError, readLevels, reportModelFallback, TASK_LEVELS } from "@minhtri2710/pi-durable-shared/levels";
 import { codemodeSection as codemodeSectionFor } from "@minhtri2710/pi-durable-shared/worker-prompts";
@@ -509,19 +509,22 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
   const cursor = args.since ?? state.sequence;
   const reason = args.reason?.trim() || undefined;
   // Check and register in one commit, so a post either lands before the check or finds the waiter.
-  const { ready, nextWaiters } = await api.commit(async (tx) => {
+  const { ready, nextWaiters, queued } = await api.commit(async (tx) => {
     const doc = await tx.doc(Swarm), messages = selectMessages(doc.messages, cursor, worker?.name, view);
     if (messages.length) {
       const current = worker && doc.workers.find((item) => item.id === worker.id), newest = Math.max(...messages.map((row) => row.seq));
       if (current && newest > (current.lastReadSeq ?? 0)) current.lastReadSeq = newest;
       return { ready: detached(messages), nextWaiters: undefined };
     }
+    // Pi places steers at the tool boundary. Sleeping here would block the very input that should wake us.
+    if ((await tx.doc(InboxDoc, caller)).items.some((item) => item.mode === "steer")) return { queued: true as const };
     const parked = await tx.doc(Waiters);
     // This worker's earlier wait, which returned, is done with: one entry per worker.
     parked.waiters = parked.waiters.filter((waiter) => !(waiter.returned && waiter.conversationId === worker?.conversationId));
     if (!parked.waiters.some((waiter) => waiter.taskId === api.taskId)) parked.waiters.push({ taskId: api.taskId, cursor, ...(worker ? { name: worker.name, conversationId: worker.conversationId } : {}), ...(effectiveMentionsOnly && worker ? { mentionsOnly: true as const } : {}), ...(isPark ? { indefinite: true as const } : {}), ...(reason ? { reason } : {}) });
     return { ready: [] as BoardMessage[], nextWaiters: detached(parked.waiters) };
   }, context);
+  if (queued) return { output: "New input queued; ending the wait to receive it." };
   if (ready.length) return { output: capBoardOutput(formatRows(ready), ready) };
   if (nextWaiters) applyWaiters(ref, nextWaiters);
   if (isPark) return { kind: "sleep", checkpoint: { cursor }, signals: [BoardPosted.key("board")] };

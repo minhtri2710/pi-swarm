@@ -275,6 +275,27 @@ test("a worker is recorded with its conversation: a refused add creates none, an
   await on.session_shutdown({ reason: "quit" }, ctx);
 });
 
+test("a steer queued as a worker decides to park is placed without a second ping", async (t) => {
+  const { fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const { Swarm } = await import("./swarm-state.ts");
+  const s = await swarmOn();
+  t.after(() => s.shutdown());
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  s.faux.setResponses([async () => { await gate; return fauxAssistantMessage(fauxToolCall("swarm", { action: "park" }), { stopReason: "toolUse" }); }, fauxAssistantMessage("resumed")] as never);
+  await s.swarmCall({ action: "add", name: "early", brief: "ask" });
+  const { harness } = await getDurableRuntime(s.ctx, "pi-swarm");
+  const worker = async () => (await harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers[0]!;
+  while (!s.faux.state.callCount) await new Promise((r) => setTimeout(r, 10));
+  await s.swarmCall({ action: "post", text: "@early answer" });
+  release();
+  for (const end = Date.now() + 3000; Date.now() < end && (await worker()).status === "working";) await new Promise((r) => setTimeout(r, 10));
+  assert.equal((await worker()).status, "waiting");
+  assert.equal(s.faux.state.callCount, 2);
+  const conversation = await harness.conversation((await worker()).conversationId as never, BACKGROUND_CONTEXT);
+  assert.equal(JSON.stringify((await conversation!.context(BACKGROUND_CONTEXT)).messages).match(/@early answer/g)?.length, 1);
+});
+
 test("a worker whose run fails with a peer's message queued answers that message instead of staying busy", async () => {
   const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts");
   const { fauxProvider, fauxAssistantMessage } = await import("@earendil-works/pi-ai");

@@ -318,7 +318,7 @@ Each worker has one board tool, also named `swarm`:
 | `task` | Changes the status of its own task |
 | `verify` | Checks a commit |
 
-A worker that has ended its turn or is parked uses no tokens until it is woken.
+A worker that has ended its turn or is parked uses no tokens until it is woken. If a reply is already queued when the worker tries to park, the wait ends so it can take the reply.
 
 ## Tokens and cost
 
