@@ -150,8 +150,7 @@ const CHECK_TAIL = 2_000;
 /**
  * Runs `command` through `/bin/sh -c` in `cwd`, in a process group of its own, and reports its exit code, duration
  * and the end of its combined output. A run the timeout or `signal` ended is a failure whatever the shell returned
- * (`exitCode` null). When the shell ends, for any reason, its whole group is killed, so nothing it started in the
- * background outlives the check.
+ * (`exitCode` null). When the shell ends, for any reason, its process group is killed; detached processes are not contained.
  */
 export function runCheck(cwd: string, command: string, signal?: AbortSignal, timeoutMs = CHECK_TIMEOUT_MS): Promise<CheckRun> {
   const started = Date.now();
