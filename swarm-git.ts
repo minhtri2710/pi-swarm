@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { constants } from "node:fs";
-import { cp, lstat, readdir, realpath, rm } from "node:fs/promises";
+import { cp, lstat, mkdir, readdir, realpath, rm } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -89,6 +89,21 @@ export async function resolveCommit(repo: string, sha: string, signal?: AbortSig
   if (commit) return commit;
   throw new Error(`Commit ${sha} not found in ${repo}`);
 }
+/** Claim the path before Git can leave a partially registered checkout behind. */
+export async function addWorktree(top: string, path: string, args: readonly string[], signal?: AbortSignal, newBranch?: { name: string; head: string }) {
+  await mkdir(path);
+  try {
+    await runGitWith(top, ["worktree", "add", ...args], { signal });
+  } catch (error) {
+    await runGit(top, "worktree", "remove", "--force", "--force", path).catch(() => {});
+    await rm(path, { recursive: true, force: true });
+    if (newBranch && !await findWorktreeForBranch(top, newBranch.name)) {
+      // Only delete the ref if it is still the head this checkout was asked to create.
+      await runGit(top, "update-ref", "-d", 'refs/heads/' + newBranch.name, newBranch.head).catch(() => {});
+    }
+    throw error;
+  }
+}
 /** Creates a clean detached worktree at `sha`, among the swarm's worktrees, for independent verification. */
 export async function createDetachedWorktree(cwd: string, name: string, sha: string, signal?: AbortSignal, repo?: string) {
   if (!SHA_RE.test(sha)) throw new Error(`Invalid commit SHA: ${JSON.stringify(sha)}`);
@@ -99,7 +114,7 @@ export async function createDetachedWorktree(cwd: string, name: string, sha: str
   const path = join(base, name);
   const inside = relative(base, path);
   if (!inside || inside.startsWith("..") || isAbsolute(inside)) throw new Error(`worktree path leaves ${base}: ${path}`);
-  await runGitWith(top, ["worktree", "add", "--detach", path, fullSha], { signal });
+  await addWorktree(top, path, ["--detach", path, fullSha], signal);
   return {
     cwd: join(path, relative(top, here)),
     path,

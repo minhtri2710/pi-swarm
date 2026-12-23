@@ -3813,3 +3813,19 @@ test("worker reads and waits leave filtered-out posts unread without repeating s
     assert.equal(await call("read"), "No new board messages.");
   }
 });
+
+test("a failed checkout hook leaves neither an integration branch nor a worktree", () => integrationRepo(async (repo, git, runtime) => {
+  const { mkdir, writeFile } = await import("node:fs/promises");
+  const { integrateBranch } = await import("./workers.ts");
+  const { createDetachedWorktree } = await import("./swarm-git.ts");
+  const hooks = agentJoin(repo, ".git", "test-hooks");
+  await mkdir(hooks);
+  await writeFile(agentJoin(hooks, "post-checkout"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  git("-c", "core.hooksPath=/dev/null", "branch", "feature");
+  git("config", "core.hooksPath", hooks);
+  const before = git("worktree", "list", "--porcelain"), head = git("rev-parse", "HEAD");
+  await assert.rejects(createDetachedWorktree(repo, "hook-failure", head));
+  const afterDetached = git("worktree", "list", "--porcelain");
+  await assert.rejects(integrateBranch(runtime, repo, undefined, ["feature"]));
+  assert.deepEqual([afterDetached, git("worktree", "list", "--porcelain"), git("branch", "--list", "swarm/integration")], [before, before, ""]);
+}));

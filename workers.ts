@@ -13,7 +13,7 @@ import { createWorktree, worktreesDir } from "@minhtri2710/pi-durable-shared/wor
 import { projectRulesBlock, workerAgentOptions } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { checkWorkerName, coordinatorDigest, groupOf, pickIntegration, workerInstructions, type IntegrationState } from "./swarm-utils.ts";
-import { branchExists, checkBranchName, createDetachedWorktree, findWorktreeForBranch, git, gitDirOf, integrationHeads, repoTopOf, resolveCommit, resolveRepoDir, runGit, runGitWith } from "./swarm-git.ts";
+import { addWorktree, branchExists, checkBranchName, createDetachedWorktree, findWorktreeForBranch, git, gitDirOf, integrationHeads, repoTopOf, resolveCommit, resolveRepoDir, runGit, runGitWith } from "./swarm-git.ts";
 import { MAX_WORKERS, SHA_RE, Swarm, type Waiter, Waiters, type WorkerRecord, detached, snapshot } from "./swarm-state.ts";
 import { admitBrief, appendMessage, applyWaiters, ensureMonitor, refFor, refs, settleWorker } from "./board.ts";
 
@@ -67,8 +67,11 @@ export async function integrateBranch(runtime: DurableRuntime, cwd: string, bran
   let wtPath = existingWt?.path, createdWt = false;
   if (!wtPath) {
     wtPath = join(await worktreesDir(repoTop, "swarm", signal), `integration-${randomUUID().slice(0, 8)}`);
-    if (exists) await gitAt(repoTop, "worktree", "add", wtPath, branch);
-    else await gitAt(repoTop, "worktree", "add", "-b", branch, wtPath, "HEAD");
+    if (exists) await addWorktree(repoTop, wtPath, [wtPath, branch], signal);
+    else {
+      const head = await gitAt(repoTop, "rev-parse", "HEAD");
+      await addWorktree(repoTop, wtPath, ["-b", branch, wtPath, head], signal, { name: branch, head });
+    }
     createdWt = true;
   }
   const dirty = (await gitAt(wtPath, "status", "--porcelain")).split("\n").filter(Boolean).length;
