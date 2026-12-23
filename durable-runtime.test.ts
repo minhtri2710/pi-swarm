@@ -1516,7 +1516,7 @@ async function swarmOn(session = `memory-${crypto.randomUUID()}`, cwd = process.
 
 test("cleanup keeps unreferenced detached commits, tracks the tree root, and accepts manual cleanup", async (t) => {
   const { execFileSync } = await import("node:child_process");
-  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const { existsSync, mkdirSync, writeFileSync } = await import("node:fs");
   const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
   const root = mkAgentDir(agentJoin(agentTmp(), "swarm-clean-")), repo = agentJoin(root, "repo"), pkg = agentJoin(repo, "pkg");
   mkdirSync(pkg, { recursive: true });
@@ -1525,7 +1525,7 @@ test("cleanup keeps unreferenced detached commits, tracks the tree root, and acc
   git("init", "-q"); git("add", "."); git("commit", "-qm", "initial");
   const s = await swarmOn(undefined, pkg);
   t.after(async () => { await s.shutdown(); rmAgentDir(root, { recursive: true, force: true }); });
-  s.faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("ok")));
+  s.faux.setResponses(Array.from({ length: 12 }, () => fauxAssistantMessage("ok")));
   const add = async (options: object) => (await s.swarmCall({ action: "add", name: "scout", brief: "check", ...options })).details;
   const stop = (cleanup = true) => s.swarmCall({ action: "stop", name: "scout", cleanup });
   await t.test("manually removed branch", async () => {
@@ -1545,6 +1545,15 @@ test("cleanup keeps unreferenced detached commits, tracks the tree root, and acc
     git("branch", "saved", tip);
     await stop();
     assert.ok(!git("worktree", "list", "--porcelain").includes(tip));
+  });
+  await t.test("untracked files git status is set to hide", async () => {
+    const { cwd } = await add({ worktree: true });
+    git("config", "status.showUntrackedFiles", "no");
+    writeFileSync(agentJoin(cwd, "new"), "work");
+    await stop();
+    assert.ok(existsSync(agentJoin(cwd, "new")));
+    git("config", "--unset", "status.showUntrackedFiles");
+    await s.swarmCall({ action: "stop", name: "scout", cleanup: true, force: true });
   });
   await t.test("renamed package", async () => {
     const { cwd, branch } = await add({ worktree: true });

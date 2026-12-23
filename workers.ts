@@ -261,7 +261,7 @@ export async function removeWorktree(runtime: DurableRuntime, worker: WorkerReco
       const exists = await stat(top).then(() => true, (error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return false; throw error; });
       if (exists) {
         if (!force) {
-          const dirty = (await at(top, "status", "--porcelain")).split("\n").filter(Boolean).length;
+          const dirty = (await at(top, "status", "--porcelain", "--untracked-files=normal")).split("\n").filter(Boolean).length;
           if (dirty) return `Kept ${top} and ${branch ?? "worktree"}: ${dirty} uncommitted file${dirty === 1 ? "" : "s"} (stop with force: true to discard).`;
           const head = await at(top, "rev-parse", "HEAD");
           if (head !== worker.verifiedSha && !await at(top, "for-each-ref", "--contains", head, "--count=1", "--format=%(refname)")) {
