@@ -1604,6 +1604,20 @@ test("cleanup keeps unreferenced detached commits, tracks the tree root, and acc
     await add({});
     await stop(false);
   });
+  await t.test("replacement repository at the recorded checkout path", async () => {
+    const linked = agentJoin(pkg, "replaced");
+    git("worktree", "add", "-q", "--detach", linked);
+    const { cwd, branch } = await add({ worktree: true, repo: "replaced" });
+    await stop(false);
+    git("worktree", "remove", linked);
+    git("init", "-qb", "main", linked);
+    git("-C", linked, "commit", "-q", "--allow-empty", "-m", "replacement");
+    git("-C", linked, "branch", branch);
+    await s.swarmCall({ action: "stop", name: "scout", cleanup: true, force: true });
+    assert.equal(git("-C", linked, "branch", "--list", branch).trim(), branch);
+    assert.equal(git("branch", "--list", branch), "");
+    assert.ok(!existsSync(cwd));
+  });
   await t.test("renamed package", async () => {
     const { cwd, branch } = await add({ worktree: true });
     const top = git("-C", cwd, "rev-parse", "--show-toplevel");

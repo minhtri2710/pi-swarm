@@ -319,13 +319,15 @@ export async function removeWorktree(runtime: DurableRuntime, worker: WorkerReco
   };
   try {
     const { treePath: top } = worker;
-    // The checkout it was started from may be a linked one that is gone; the repository is still there.
-    const repo = worker.repo && await stat(worker.repo).then(() => worker.repo, () => worker.gitDir);
-    if (!repo) throw new Error("Missing worktree repository");
+    // Run cleanup from the recorded common directory, not a checkout path that could have been reused.
+    if (!worker.gitDir) throw new Error("Missing worktree repository");
+    const repo = await realpath(worker.gitDir);
+    if (repo !== worker.gitDir || await realpath(await gitDirOf(repo, signal)) !== repo) throw new Error("Worktree repository no longer matches the recorded Git directory");
     let removed: string | undefined;
     if (top) {
       const exists = await stat(top).then(() => true, (error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return false; throw error; });
       if (exists) {
+        if (await realpath(await gitDirOf(top, signal)) !== repo) throw new Error("Worktree checkout belongs to another repository");
         if (!force) {
           const dirty = (await at(top, "status", "--porcelain", "--untracked-files=normal")).split("\n").filter(Boolean).length;
           if (dirty) return `Kept ${top} and ${branch ?? "worktree"}: ${dirty} uncommitted file${dirty === 1 ? "" : "s"} (stop with force: true to discard).`;
