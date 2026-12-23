@@ -13,7 +13,7 @@ import { createWorktree, worktreesDir } from "@minhtri2710/pi-durable-shared/wor
 import { projectRulesBlock, workerAgentOptions } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { checkWorkerName, coordinatorDigest, groupOf, pickIntegration, workerInstructions, type IntegrationState } from "./swarm-utils.ts";
-import { branchExists, checkBranchName, createDetachedWorktree, findWorktreeForBranch, gitDirOf, integrationHeads, repoTopOf, resolveRepoDir, runGit, runGitWith } from "./swarm-git.ts";
+import { branchExists, checkBranchName, createDetachedWorktree, findWorktreeForBranch, gitDirOf, integrationHeads, repoTopOf, resolveCommit, resolveRepoDir, runGit, runGitWith } from "./swarm-git.ts";
 import { MAX_WORKERS, SHA_RE, Swarm, type Waiter, Waiters, type WorkerRecord, detached, snapshot } from "./swarm-state.ts";
 import { admitBrief, appendMessage, applyWaiters, ensureMonitor, refFor, refs, settleWorker } from "./board.ts";
 
@@ -262,7 +262,11 @@ export async function startBatch(runtime: DurableRuntime, ctx: ExtensionContext,
     const sha = item.params.verifySha;
     if (sha) {
       const { repoTop: top } = await resolveRepoDir(ctx.cwd, item.params.repo, "verifySha", signal);
-      await runGitWith(top, ["rev-parse", "--verify", `${sha}^{commit}`], { signal }).catch(() => { throw new Error(`Commit not found for ${item.name}: ${sha}`); });
+      try { await resolveCommit(top, sha, signal); }
+      catch (error) {
+        if (error instanceof Error && error.message.includes(" not found in ")) throw new Error(`Commit not found for ${item.name}: ${sha}`);
+        throw error;
+      }
     } else if (item.params.worktree || item.params.repo) {
       await resolveRepoDir(ctx.cwd, item.params.repo, item.params.worktree ? "worktree" : "repo", signal);
     }

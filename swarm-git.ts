@@ -79,18 +79,17 @@ export async function verificationSummaries(state: Pick<SwarmState, "integration
 /** The full 40-hex commit `sha` names in `repo`; throws for a commit git does not know or a prefix of several. */
 export async function resolveCommit(repo: string, sha: string, signal?: AbortSignal): Promise<string> {
   if (!SHA_RE.test(sha)) throw new Error(`Invalid commit SHA: ${JSON.stringify(sha)}`);
-  try { return await runGitWith(repo, ["rev-parse", "--verify", "--end-of-options", `${sha}^{commit}`], { signal }); }
-  catch (error) {
-    const detail = String((error as { stderr?: string }).stderr ?? "");
-    throw new Error(/ambiguous/i.test(detail) ? `Commit ${sha} is ambiguous in ${repo}: give more of its SHA` : `Commit ${sha} not found in ${repo}`);
-  }
+  const matches = (await runGitWith(repo, ["rev-parse", `--disambiguate=${sha}`], { signal })).split("\n").filter(Boolean);
+  if (matches.length > 1) throw new Error(`Commit ${sha} is ambiguous in ${repo}: give more of its SHA`);
+  if (matches.length && await runGitWith(repo, ["cat-file", "-t", matches[0]!], { signal }) === "commit") return matches[0]!;
+  throw new Error(`Commit ${sha} not found in ${repo}`);
 }
 /** Creates a clean detached worktree at `sha`, among the swarm's worktrees, for independent verification. */
 export async function createDetachedWorktree(cwd: string, name: string, sha: string, signal?: AbortSignal, repo?: string) {
   if (!SHA_RE.test(sha)) throw new Error(`Invalid commit SHA: ${JSON.stringify(sha)}`);
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) || name.includes("..") || /[.]$|[.]lock$/.test(name)) throw new Error(`worktree name must be one path segment of letters, digits, ., _ or -: ${JSON.stringify(name)}`);
   const { targetDir: here, repoTop: top } = await resolveRepoDir(cwd, repo, "verifySha", signal);
-  const fullSha = await runGitWith(top, ["rev-parse", "--verify", `${sha}^{commit}`], { signal });
+  const fullSha = await resolveCommit(top, sha, signal);
   const base = await worktreesDir(top, "swarm", signal);
   const path = join(base, name);
   const inside = relative(base, path);

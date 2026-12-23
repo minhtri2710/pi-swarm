@@ -3710,3 +3710,13 @@ test("integrate preserves hidden edits on a refused merge and a multi-source con
   assert.equal(git("-C", worktree!, "status", "--porcelain"), "");
   assert.equal(await readFile(hidden, "utf8"), "local edit");
 }));
+
+test("verify resolves a hex prefix as an object even when a tag uses the same name", () => integrationRepo(async (repo, git) => {
+  const { createDetachedWorktree, resolveCommit } = await import("./swarm-git.ts");
+  const base = git("rev-parse", "HEAD");
+  git("commit", "-q", "--allow-empty", "-m", "verify this");
+  const head = git("rev-parse", "HEAD"), prefix = head.slice(0, 12);
+  git("tag", prefix, base);
+  const tree = await createDetachedWorktree(repo, "prefix-test", prefix);
+  assert.deepEqual([await resolveCommit(repo, prefix), tree.sha, git("-C", tree.path, "rev-parse", "HEAD")], [head, head, head]);
+}));
