@@ -280,7 +280,7 @@ A verifier can also start in a clean checkout of a commit, or of the integration
 
 Unless you limit them, workers can read, write and edit files, run commands, and search with `grep` and `find`. They also get tools that other extensions offer to workers. The board tool is always there. Workers have code mode when Pi's `defaultTools` setting turns it on.
 
-**MCP servers.** Workers use the servers in `~/.pi/agent/mcp.json`, not those in a project's `.pi/mcp.json`. Set `"workers": false` on a server to keep it away from workers, or `"enabled": false` to turn it off everywhere. A server that needs a sign-in is skipped until you run `pi mcp login <server>`. `swarm_read` status lists the skipped servers and why.
+**MCP servers.** Workers use the servers in `~/.pi/agent/mcp.json`. If you trust the project, they also use those in its `.pi/mcp.json`, which can add servers, replace one of the same name, or switch one on or off. Set `"workers": false` on a server to keep it away from workers, or `"enabled": false` to turn it off everywhere. A server that needs a sign-in is skipped until you run `pi mcp login <server>`. `swarm_read` status lists the skipped servers and why.
 
 In a server's `env` and `headers`, `$NAME` reads an environment variable; an empty or missing one makes that server fail.
 
