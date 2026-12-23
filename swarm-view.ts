@@ -7,11 +7,11 @@ import { guards, type ParkedCall } from "@minhtri2710/pi-durable-shared/guards-h
 import { stopStatus } from "@minhtri2710/pi-durable-shared/status";
 import { entryText } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
-import { overviewOf, boardBatch, boardView, displayStatus, evaluateStall, stallRules, unreadByCoordinator, waitEdges, waitersOn, isStoppable, selectMessages, statusBar, widgetLines, sumUsage, usageText, type WidgetKind, type WorkerUsage } from "./swarm-utils.ts";
+import { overviewOf, displayStatus, evaluateStall, stallRules, unreadByCoordinator, waitEdges, waitersOn, isStoppable, statusBar, widgetLines, sumUsage, usageText, type WidgetKind, type WorkerUsage } from "./swarm-utils.ts";
 import { liveActivity, type PaneSource, type PaneView } from "./pane.ts";
 import { openTriagePane, type TriageMember, type TriageSource, type TriageView } from "./triage-pane.ts";
 import { type RuntimeRef, Swarm, type SwarmState, type Waiter, Waiters, type WorkerRecord, snapshot } from "./swarm-state.ts";
-import { applyWaiters, boardPost, ensureMonitor, markSeen, noteRead, noteStall, parkedReasonsMap, refFor, settleWorker, stallInput, submitToWorker, withParkedReason } from "./board.ts";
+import { applyWaiters, boardPost, ensureMonitor, markSeen, noteRead, noteStall, parkedReasonsMap, refFor, deliverPending, stallInput, withParkedReason } from "./board.ts";
 import { verificationSummaries } from "./swarm-git.ts";
 import { stopWorker } from "./workers.ts";
 
@@ -334,11 +334,11 @@ export function triageSource(runtime: DurableRuntime, ctx: ExtensionContext): Tr
         stall: ref.openStall,
         members: [coordinator, ...live.map((worker): TriageMember => {
           const parkedReason = worker.status === "working" ? parkedMap.get(worker.conversationId) : undefined;
-          return { key: worker.id, name: worker.name, status: displayStatus(parkedReason ? { ...worker, parkedReason } : worker), active: true, rules: rules.get(worker.name.toLowerCase()) ?? [], waiters: waitersOn(worker.name, edges), usage: usage[worker.id], lastReadSeq: worker.lastReadSeq ?? worker.joined ?? 0, unread: selectMessages(state.messages, worker.lastReadSeq ?? worker.joined ?? 0, worker.name, boardView(worker, true)).length, lastPost: lastPost(worker.name, worker.joined), ...(parkedReason ? { parkedReason } : {}) };
+          return { key: worker.id, name: worker.name, status: displayStatus(parkedReason ? { ...worker, parkedReason } : worker), active: true, rules: rules.get(worker.name.toLowerCase()) ?? [], waiters: waitersOn(worker.name, edges), usage: usage[worker.id], lastReadSeq: worker.lastReadSeq ?? worker.joined ?? 0, unread: worker.pending?.length ?? 0, lastPost: lastPost(worker.name, worker.joined), ...(parkedReason ? { parkedReason } : {}) };
         })],
       };
     },
-    // Unread posts go as one input: to the coordinator as a follow-up, to a worker as a steer, moving its read cursor past them.
+    // Unread posts go as one input: to the coordinator as a follow-up, to a worker as a steer.
     async deliver(key) {
       if (key === "coordinator") {
         let result = "nothing unread", failure: unknown;
@@ -361,15 +361,8 @@ export function triageSource(runtime: DurableRuntime, ctx: ExtensionContext): Tr
         if (failure !== undefined) throw failure;
         return result;
       }
-      const state = await snapshot(runtime);
-      const worker = await activeWorker(runtime, key), rows = selectMessages(state.messages, worker.lastReadSeq ?? worker.joined ?? 0, worker.name, boardView(worker, true));
-      if (!rows.length) return "nothing unread";
-      const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
-      if (!conversation) throw new Error(`Worker ${worker.name} conversation is missing`);
-      void settleWorker(runtime, await submitToWorker(conversation, worker, boardBatch(rows)));
-      const newest = rows.at(-1)!.seq;
-      await runtime.harness.commit(async (tx) => { const current = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id); if (current) current.lastReadSeq = Math.max(current.lastReadSeq ?? 0, newest); }, BACKGROUND_CONTEXT);
-      return `${rows.length} posts`;
+      const count = await deliverPending(runtime, await activeWorker(runtime, key));
+      return count ? `${count} posts` : "nothing unread";
     },
   };
 }

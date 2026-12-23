@@ -292,7 +292,7 @@ export async function stopWorker(runtime: DurableRuntime, worker: WorkerRecord) 
   let nextWaiters: Waiter[] = [];
   await runtime.harness.commit(async (tx) => {
     const target = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id), parked = await tx.doc(Waiters);
-    if (target) target.status = "stopped";
+    if (target) { target.status = "stopped"; delete target.pending; }
     parked.waiters = parked.waiters.filter((waiter) => !(waiter.returned && waiter.conversationId === worker.conversationId)).map((waiter) => ({ ...waiter }));
     nextWaiters = detached(parked.waiters);
   }, BACKGROUND_CONTEXT);

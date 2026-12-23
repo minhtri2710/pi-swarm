@@ -85,7 +85,7 @@ export async function stallTick(ref: RuntimeRef) {
 export async function boardPost(ref: RuntimeRef, runtime: DurableRuntime, author: "monitor" | "user", text: string) {
   const { message, woken, workers } = await appendMessage(runtime, author, text);
   if (author === "user" || message.mentions.includes("coordinator")) toCoordinator(ref, message);
-  await deliver(runtime, recipientsOf(workers, message), message, woken, author);
+  await deliver(runtime, workers, message, woken);
   return message;
 }
 /** Keeps the open stall for the status bar, widget and triage, with when it began to name its member, and redraws them. */
@@ -341,33 +341,56 @@ export async function appendMessage(runtime: DurableRuntime, workerId: string, t
     const author = state.workers.find((item) => item.status !== "stopped" && item.name.toLowerCase() === workerId.toLowerCase());
     if (author) { author.lastPostSeq = message.seq; }
     inCommit?.apply?.(state, message);
-    if (state.messages.length > MAX_MESSAGES) state.messages.splice(0, state.messages.length - MAX_MESSAGES);
-    workers = detached(state.workers);
+    if (state.messages.length > MAX_MESSAGES) {
+      const expired = state.messages.splice(0, state.messages.length - MAX_MESSAGES);
+      for (const worker of state.workers) if (worker.pending?.length) received(worker, expired);
+    }
+    // Briefs have their own idempotent admission. Parked waits own their held posts until wake or cancellation.
+    if (!requestId?.startsWith("brief:")) {
+      const recipients = state.workers.filter((worker) => worker.status !== "stopped" && worker.id !== author?.id && reaches(message, worker));
+      for (const worker of recipients) if (!woken.has(worker.name.toLowerCase())) worker.pending = [...worker.pending ?? [], message.seq];
+      workers = detached(recipients);
+    }
   }, BACKGROUND_CONTEXT);
   if (nextWaiters) applyWaiters([...refs.values()].find((item) => item.value === runtime), nextWaiters);
   return { message, woken, workers, verification };
 }
-/**
- * Delivers `message` as a steer to each recipient whose wait it did not already answer, so a mentioned worker that
- * is waiting gets it once, as its wait's result. Returns the names it reached.
- */
-export async function deliver(runtime: DurableRuntime, recipients: readonly WorkerRecord[], message: BoardMessage, woken: ReadonlySet<string>, author: string) {
+/** Remove only the posts actually handed over. A concurrent read or triage cannot claim them a second time. */
+function received(worker: WorkerRecord, rows: readonly BoardMessage[]) {
+  if (!worker.pending?.length) return;
+  const taken = new Set(rows.map((row) => row.seq));
+  worker.pending = worker.pending.filter((seq) => !taken.has(seq));
+  if (!worker.pending.length) delete worker.pending;
+}
+/** Automatic delivery, recovery and triage claim pending posts inside the admission commit. */
+export async function deliverPending(runtime: DurableRuntime, worker: WorkerRecord, seq?: number) {
+  const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
+  if (!conversation) return 0;
+  const submitted = await conversation.commit(async (tx) => {
+    const doc = await tx.doc(Swarm), current = doc.workers.find((item) => item.id === worker.id);
+    if (!current?.pending?.length || current.status === "stopped") return;
+    const rows = current.pending.flatMap((id) => {
+      if (seq !== undefined && seq !== id) return [];
+      // The retained posts are contiguous, ending at sequence.
+      const row = doc.messages.at(id - doc.sequence - 1);
+      return row?.seq === id ? [row] : [];
+    });
+    if (!rows.length) return;
+    const id = await conversation.admit(tx, { type: "input", content: boardBatch(rows), whenBusy: "steer" });
+    received(current, rows);
+    setWorkerSubmission(current, id);
+    return { worker: detached(current), count: rows.length };
+  }, BACKGROUND_CONTEXT);
+  if (!submitted) return 0;
+  void settleWorker(runtime, submitted.worker);
+  return submitted.count;
+}
+export async function deliver(runtime: DurableRuntime, recipients: readonly WorkerRecord[], message: BoardMessage, woken: ReadonlySet<string>) {
   const delivered: string[] = [];
   for (const recipient of recipients) {
-    if (woken.has(recipient.name.toLowerCase())) { delivered.push(recipient.name); continue; }
-    const conversation = await runtime.harness.conversation(recipient.conversationId as ConversationId, BACKGROUND_CONTEXT);
-    if (!conversation) continue;
-    try {
-      const submitted = await submitToWorker(conversation, recipient, boardLine({ ...message, workerId: author }));
-      delivered.push(recipient.name);
-      void settleWorker(runtime, submitted);
-    } catch { /* Worker may have stopped concurrently. */ }
+    if (woken.has(recipient.name.toLowerCase()) || await deliverPending(runtime, recipient, message.seq)) delivered.push(recipient.name);
   }
   return delivered;
-}
-/** The active workers `message` reaches (by name, @group or @all; a blind one by name only), leaving out its author. */
-export function recipientsOf(workers: readonly WorkerRecord[], message: BoardMessage, author?: number) {
-  return workers.filter((item) => item.status !== "stopped" && item.conversationId !== author && reaches(message, item));
 }
 type BoardResult = { output: string };
 export const formatRows = (rows: readonly BoardMessage[]) => rows.map(boardRow).join("\n");
@@ -438,7 +461,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
     const author = worker.name;
     const { message, woken, workers } = await appendMessage(runtime, author, args.text ?? "", undefined, { kind: args.kind, sources: args.sources, sha: args.sha, verdict: args.verdict });
     toCoordinator(ref, message);
-    await deliver(runtime, recipientsOf(workers, message, caller), message, woken, author);
+    await deliver(runtime, workers, message, woken);
     return { output: `Posted swarm message #${message.seq}.` };
   }
   if (args.action === "task") {
@@ -462,7 +485,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
     if (!ref.cwd) throw new Error("verify needs the coordinator's cwd");
     const done = await verifyCommit(runtime, { verifier: worker.name, home: ref.cwd, cwd: worker.repo, args, signal: context.abortSignal });
     toCoordinator(ref, done.message);
-    await deliver(runtime, recipientsOf(done.workers, done.message, caller), done.message, done.woken, worker.name);
+    await deliver(runtime, done.workers, done.message, done.woken);
     return { output: done.output };
   }
   const isPark = args.action === "park";
@@ -470,9 +493,13 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
   // What this worker may see: the whole board; with mentionsOnly, only what names it, its @group or @all; a blind one only what names it.
   const view = boardView(worker, effectiveMentionsOnly, args.action === "read" ? args.kinds : undefined);
   const markRead = async (rows: readonly BoardMessage[]) => {
-    if (args.action === "read" && args.kinds?.length) return;
     const newest = Math.max(0, ...rows.map((row) => row.seq));
-    if (worker && newest > (worker.lastReadSeq ?? 0)) await runtime.harness.commit(async (tx) => { const current = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id); if (current) current.lastReadSeq = Math.max(current.lastReadSeq ?? 0, newest); }, BACKGROUND_CONTEXT);
+    if (worker && rows.length) await runtime.harness.commit(async (tx) => {
+      const current = (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id);
+      if (!current) return;
+      received(current, rows);
+      if (!args.kinds?.length) current.lastReadSeq = Math.max(current.lastReadSeq ?? 0, newest);
+    }, BACKGROUND_CONTEXT);
   };
   if (args.action === "status") {
     if (!worker) throw new Error("Only swarm workers can read their status");
@@ -500,7 +527,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
       if (own) own.returned = true;
       const rows = selectMessages((await tx.doc(Swarm)).messages, cursor, worker?.name, view);
       const current = worker && (await tx.doc(Swarm)).workers.find((item) => item.id === worker.id), newest = Math.max(0, ...rows.map((row) => row.seq));
-      if (current && newest > (current.lastReadSeq ?? 0)) current.lastReadSeq = newest;
+      if (current && rows.length) { received(current, rows); current.lastReadSeq = Math.max(current.lastReadSeq ?? 0, newest); }
       return { messages: detached(rows), nextWaiters: detached(parked.waiters) };
     }, context);
     applyWaiters(ref, nextWaiters);
@@ -513,11 +540,12 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
     const doc = await tx.doc(Swarm), messages = selectMessages(doc.messages, cursor, worker?.name, view);
     if (messages.length) {
       const current = worker && doc.workers.find((item) => item.id === worker.id), newest = Math.max(...messages.map((row) => row.seq));
-      if (current && newest > (current.lastReadSeq ?? 0)) current.lastReadSeq = newest;
+      if (current) { received(current, messages); current.lastReadSeq = Math.max(current.lastReadSeq ?? 0, newest); }
       return { ready: detached(messages), nextWaiters: undefined };
     }
     // Pi places steers at the tool boundary. Sleeping here would block the very input that should wake us.
-    if ((await tx.doc(InboxDoc, caller)).items.some((item) => item.mode === "steer")) return { queued: true as const };
+    const current = doc.workers.find((item) => item.conversationId === caller);
+    if (current?.pending?.length || (await tx.doc(InboxDoc, caller)).items.some((item) => item.mode === "steer")) return { queued: true as const };
     const parked = await tx.doc(Waiters);
     // This worker's earlier wait, which returned, is done with: one entry per worker.
     parked.waiters = parked.waiters.filter((waiter) => !(waiter.returned && waiter.conversationId === worker?.conversationId));

@@ -155,7 +155,7 @@ The stall view lists the stuck member first, with the reason and who waits for i
 | Key | Effect |
 | --- | --- |
 | `↑` `↓` | Select a member |
-| `u` | Hand the member its unread posts |
+| `u` | Hand the member its outstanding posts. Workers do not get their briefs or previously delivered messages again. |
 | `n`, `c`, `t`, `x` then `y` | As on the board |
 | `pageUp`, `pageDown` | Scroll the list or the conversation |
 
@@ -194,7 +194,7 @@ Address a post at its start. Names later in the text are only mentions.
 | `@coordinator` | The coordinator |
 | No name | Nobody; it can still be read |
 
-The coordinator is woken only by `@coordinator` and `@all`. Ask it to "wake on every post" to change that. It gets each post once: as the answer to a wait, or in a follow-up when it is idle. Posts it missed because Pi closed arrive when you reopen the session.
+The coordinator is woken only by `@coordinator` and `@all`. Ask it to "wake on every post" to change that. It gets each post once: as the answer to a wait, or in a follow-up when it is idle. Posts it missed because Pi closed arrive when you reopen the session. Workers also receive addressed posts whose delivery was interrupted.
 
 Reading shows the posts not read yet. Blind workers see only posts after they joined that name them directly, and no names of other workers.
 

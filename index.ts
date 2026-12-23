@@ -21,7 +21,7 @@ import { BRIEF_DISCIPLINE, PEER_PREFIX, POST_KINDS, boardRow, expandBatch, model
 import { MAX_BRIEF, MAX_POST_LENGTH, MAX_WORKERS, type RuntimeRef, SHA_RE, Swarm, Waiters, type WorkerRecord, detached, mentionsOnly, postKindSchema, postSourceSchema, shaSchema, snapshot, stringEnum, verdictSchema, waitMs } from "./swarm-state.ts";
 import { openSwarmPane } from "./pane.ts";
 import { paneSource, openTriage, parkedOf, statusView, stopSwarmStatus, syncWidget, transcriptEntries, transcriptLine, usageLines, usageOf, workerStatus } from "./swarm-view.ts";
-import { admitBrief, appendMessage, capBoardOutput, capTranscriptOutput, deliver, ensureMonitor, flushToCoordinator, formatRows, markSeen, nextBoardRows, noteRead, parkedReasonsMap, recipientsOf, reclaimWaiter, refFor, refs, settleWorker, submitToWorker, finishSwarm, verifyCommit, withParkedReason } from "./board.ts";
+import { admitBrief, appendMessage, capBoardOutput, capTranscriptOutput, deliver, ensureMonitor, flushToCoordinator, formatRows, markSeen, nextBoardRows, noteRead, parkedReasonsMap, deliverPending, reclaimWaiter, refFor, refs, settleWorker, submitToWorker, finishSwarm, verifyCommit, withParkedReason } from "./board.ts";
 import { integrationHeads, resolveRepoDir, verificationSummaries } from "./swarm-git.ts";
 import { type AddParams, type BatchItem, checkBatch, integrateBranch, verifyTargets, removeWorktree, startBatch, stopWorker, workerModel } from "./workers.ts";
 
@@ -79,7 +79,13 @@ async function recoverWorkers(ctx: ExtensionContext, ref: RuntimeRef) {
   const runtime = await ensureRuntime(ctx, ref);
   const state = await snapshot(runtime), parked = await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT);
   // Copies: admitBrief records the submission on the worker it is given, and a snapshot's values are read-only.
-  for (const worker of state.workers.filter((item) => item.status === "working").map((item) => ({ ...item }))) void admitBrief(runtime, worker).then(() => settleWorker(runtime, worker)).catch(() => {});
+  for (const item of state.workers.filter((worker) => worker.status !== "stopped")) {
+    const worker = { ...item };
+    void (async () => {
+      if (worker.status === "working") { await admitBrief(runtime, worker); void settleWorker(runtime, worker); }
+      if (worker.pending?.length) await deliverPending(runtime, worker);
+    })().catch(() => {});
+  }
   // A stop marks the worker before it aborts it: one cut off between the two left it running.
   for (const worker of state.workers.filter((item) => item.status === "stopped")) void runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT).then((conversation) => conversation?.abort(BACKGROUND_CONTEXT)).catch(() => {});
   for (const waiter of parked?.waiters.filter((item) => !item.returned) ?? []) void reclaimWaiter(runtime, waiter.taskId).catch(() => {});
@@ -300,7 +306,7 @@ export default function (pi: ExtensionAPI) {
         case "verify": {
           ensureMonitor(live(ctx));
           const done = await verifyCommit(runtime, { verifier: "coordinator", home: ctx.cwd, args: params, signal });
-          const delivered = await deliver(runtime, recipientsOf(done.workers, done.message), done.message, done.woken, "coordinator");
+          const delivered = await deliver(runtime, done.workers, done.message, done.woken);
           return { content: [{ type: "text", text: `${done.output} Notified ${delivered.join(", ") || "no workers"}.` }], details: { message: done.message, verification: done.verification, status: done.status } };
         }
         case "finish": {
@@ -311,7 +317,7 @@ export default function (pi: ExtensionAPI) {
         case "post": {
           ensureMonitor(live(ctx));
           const { message, woken, workers, verification } = await appendMessage(runtime, "coordinator", params.text ?? "", undefined, { kind: params.kind, sources: params.sources, sha: params.sha, verdict: params.verdict });
-          const delivered = await deliver(runtime, recipientsOf(workers, message), message, woken, "coordinator");
+          const delivered = await deliver(runtime, workers, message, woken);
           return { content: [{ type: "text", text: `Posted swarm message #${message.seq}; notified ${delivered.join(", ") || "no workers"}.` }], details: verification ? { ...message, verification } : message };
         }
         case "read": {
@@ -361,7 +367,7 @@ export default function (pi: ExtensionAPI) {
           const delivered: string[] = [];
           for (const post of posts) {
             const { message, woken, workers } = await appendMessage(runtime, "coordinator", post.text);
-            delivered.push(...await deliver(runtime, recipientsOf(workers, message), message, woken, "coordinator"));
+            delivered.push(...await deliver(runtime, workers, message, woken));
           }
           const latest = await snapshot(runtime), open = openRequiredTasks(latest).length;
           return { content: [{ type: "text", text: `Tasks updated: ${changed.map(taskLine).join("; ")}. Notified ${delivered.join(", ") || "no workers"}; ${open} required task${open === 1 ? "" : "s"} open.` }], details: { tasks: changed, open: open } };

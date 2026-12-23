@@ -275,6 +275,41 @@ test("a worker is recorded with its conversation: a refused add creates none, an
   await on.session_shutdown({ reason: "quit" }, ctx);
 });
 
+test("triage and restart deliver only outstanding mentions, not the brief or a previous steer", async (t) => {
+  const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  const { appendMessage } = await import("./board.ts");
+  const { triageSource } = await import("./swarm-view.ts");
+  const { snapshot } = await import("./swarm-state.ts");
+  const s = await swarmOn();
+  t.after(() => s.shutdown());
+  s.faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("ok")));
+  const { details: { id } } = await s.swarmCall({ action: "add", name: "early", brief: "original" });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm"), triage = triageSource(runtime, s.ctx);
+  const current = async () => (await snapshot(runtime)).workers[0]!;
+  const conversation = (await runtime.harness.conversation((await current()).conversationId as never, BACKGROUND_CONTEXT))!;
+  const transcript = async () => JSON.stringify((await conversation.context(BACKGROUND_CONTEXT)).messages);
+  const idle = async () => {
+    for (const end = Date.now() + 3000; Date.now() < end && (await current()).status !== "waiting";) await new Promise((r) => setTimeout(r, 10));
+    assert.equal((await current()).status, "waiting");
+  };
+  await idle();
+  await s.swarmCall({ action: "post", text: "@early normal" });
+  await idle();
+  assert.equal((await triage.load()).members[1]!.unread, 0);
+  assert.equal(await triage.deliver(id), "nothing unread");
+  // Interrupt after the board commit but before admission, first with manual delivery, then recovery.
+  await appendMessage(runtime, "user", "@early manual");
+  assert.equal((await triage.load()).members[1]!.unread, 1);
+  await Promise.all([triage.deliver(id), triage.deliver(id)]);
+  await idle();
+  await appendMessage(runtime, "user", "@early recovered");
+  s.on.session_start({}, s.ctx);
+  for (const end = Date.now() + 3000; Date.now() < end && !(await transcript()).includes("@early recovered");) await new Promise((r) => setTimeout(r, 10));
+  await idle();
+  assert.deepEqual((await transcript()).match(/@early (?:original|normal|manual|recovered)/g), ["@early original", "@early normal", "@early manual", "@early recovered"]);
+  assert.equal((await triage.load()).members[1]!.unread, 0);
+});
+
 test("a steer queued as a worker decides to park is placed without a second ping", async (t) => {
   const { fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
   const { Swarm } = await import("./swarm-state.ts");
