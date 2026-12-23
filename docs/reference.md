@@ -261,7 +261,7 @@ After manual removal, ask the coordinator to stop the worker with cleanup to rel
 - one after the other, up to eight, ten minutes each;
 - stopping at the first that fails.
 
-A pass needs at least one check, and every check must exit with 0. A check that changes the checkout, including ignored files outside the private dependency directories, or moves to another commit is refused. The post lists each command with its exit code and time.
+A pass needs at least one check, and every check must exit with 0. A check that changes a tracked file, adds a file that is not ignored, or moves to another commit is refused. Ignored output, such as a build directory or a test cache, is allowed, and the later checks of the same verify see it. The next verify starts from a clean checkout again. The post lists each command with its exit code and time.
 
 A pass proves only that those commands succeeded, not that they test the right thing. Read which commands ran. An isolated checkout is not a process sandbox: ending a check kills its process group, but a process that detached from the group can keep running. Run only checks you trust.
 

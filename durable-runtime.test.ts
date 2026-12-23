@@ -3946,13 +3946,12 @@ test("a wait with an older cursor does not also return a queued steer", async (t
   } finally { release(); }
 });
 
-test("verification refuses ignored output before the next check can use it", () => integrationRepo(async (repo, git) => {
+test("a check may write ignored output for the next check, but not a new file git would see", () => integrationRepo(async (repo, git) => {
   const { writeFile } = await import("node:fs/promises");
   const { runChecksAt } = await import("./swarm-git.ts");
-  await writeFile(agentJoin(repo, ".git", "info", "exclude"), "cache/\n");
+  await writeFile(agentJoin(repo, ".git", "info", "exclude"), "build/\n");
   const head = git("rev-parse", "HEAD");
-  const ran = agentJoin(repo, "second-check-ran");
-  await assert.rejects(runChecksAt(repo, head, ["mkdir cache && touch cache/result", 'test -e cache/result && touch ' + JSON.stringify(ran)]), /check modified the checkout.*cache\//);
-  const { stat } = await import("node:fs/promises");
-  await assert.rejects(stat(ran), /ENOENT/);
+  const runs = await runChecksAt(repo, head, ["mkdir build && echo built > build/result", "grep -qx built build/result"]);
+  assert.deepEqual(runs.map((run) => run.exitCode), [0, 0]);
+  await assert.rejects(runChecksAt(repo, head, ["touch new.txt"]), /check modified the checkout: touch new\.txt: new\.txt/);
 }));

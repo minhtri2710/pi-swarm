@@ -209,7 +209,7 @@ const within = (dir: string, path: string) => path === dir || path.startsWith(di
  * one and the commit does not track it, is cloned in (a copy-on-write clone where the file system has them), so checks
  * need no install and cannot change the repository's own. A check that leaves a tracked or untracked change in the
  * checkout (`node_modules` aside), or moves its HEAD off `sha`, fails the verify, as later checks would test something
- * else. Links in the copy that lead out of the checkout are replaced by copies (`privatizeLinks`). The checkout is removed
+ * else. Ignored output is left in place for the later checks of the run. Links in the copy that lead out of the checkout are replaced by copies (`privatizeLinks`). The checkout is removed
  * even when a check locked it; a removal that still fails fails the verify, naming the path left behind.
  */
 export async function runChecksAt(repo: string, sha: string, commands: readonly string[], signal?: AbortSignal, timeoutMs?: number): Promise<CheckRun[]> {
@@ -238,13 +238,12 @@ export async function runChecksAt(repo: string, sha: string, commands: readonly 
       const changed = (
         await git(
           "git",
-          ["status", "--porcelain", "-z", "--untracked-files=all", "--ignored=matching", "--", ".", ":(exclude)node_modules", ":(exclude)**/node_modules"],
+          ["status", "--porcelain", "-z", "--untracked-files=all", "--", ".", ":(exclude)node_modules", ":(exclude)**/node_modules"],
           { cwd: tree.path, signal }
       )).stdout
         .split("\0")
         .filter(Boolean)
-        .map((entry) => entry.slice(3))
-        .filter((path) => !/(?:^|\/)node_modules\/$/.test(path));
+        .map((entry) => entry.slice(3));
       if (changed.length) throw new Error(`check modified the checkout: ${command}: ${changed.join(", ")}`);
     }
     signal?.throwIfAborted();
