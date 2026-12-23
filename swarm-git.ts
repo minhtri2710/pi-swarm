@@ -238,12 +238,13 @@ export async function runChecksAt(repo: string, sha: string, commands: readonly 
       const changed = (
         await git(
           "git",
-          ["status", "--porcelain", "-z", "--untracked-files=all", "--", ".", ":(exclude)node_modules", ":(exclude)**/node_modules"],
+          ["status", "--porcelain", "-z", "--untracked-files=all", "--ignored=matching", "--", ".", ":(exclude)node_modules", ":(exclude)**/node_modules"],
           { cwd: tree.path, signal }
       )).stdout
         .split("\0")
         .filter(Boolean)
-        .map((entry) => entry.slice(3));
+        .map((entry) => entry.slice(3))
+        .filter((path) => !/(?:^|\/)node_modules\/$/.test(path));
       if (changed.length) throw new Error(`check modified the checkout: ${command}: ${changed.join(", ")}`);
     }
     signal?.throwIfAborted();

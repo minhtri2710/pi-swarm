@@ -3945,3 +3945,14 @@ test("a wait with an older cursor does not also return a queued steer", async (t
     assert.equal(JSON.stringify(messages).match(/queued-once/g)?.length, 1);
   } finally { release(); }
 });
+
+test("verification refuses ignored output before the next check can use it", () => integrationRepo(async (repo, git) => {
+  const { writeFile } = await import("node:fs/promises");
+  const { runChecksAt } = await import("./swarm-git.ts");
+  await writeFile(agentJoin(repo, ".git", "info", "exclude"), "cache/\n");
+  const head = git("rev-parse", "HEAD");
+  const ran = agentJoin(repo, "second-check-ran");
+  await assert.rejects(runChecksAt(repo, head, ["mkdir cache && touch cache/result", 'test -e cache/result && touch ' + JSON.stringify(ran)]), /check modified the checkout.*cache\//);
+  const { stat } = await import("node:fs/promises");
+  await assert.rejects(stat(ran), /ENOENT/);
+}));
