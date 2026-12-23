@@ -62,6 +62,6 @@ Choose **Start**, or edit a worker's task first. Press `alt+s` to open the board
 - **Every worker uses your model quota.** A session can have up to 16 workers. The plan's cost is an estimate, not a limit.
 - **A worker can run out of quota.** List your models in [pi-utils](https://github.com/minhtri2710/pi-utils), and the worker moves to another one by itself. When none fits, it pauses and the coordinator is told which models it tried and skipped.
 - **Work stops when Pi closes.** Open the same session again and the workers carry on.
-- **Finished work leaves folders behind.** Worker branches and their folders, next to your repository, stay until you ask the coordinator to clean them up.
+- **Finished work leaves folders behind.** Worker branches and their folders, in `.pi/worktrees` of your repository, stay until you ask the coordinator to clean them up.
 
 Everything else, from choosing models to checking merged work, is in the [reference](docs/reference.md).

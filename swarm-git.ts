@@ -1,10 +1,11 @@
 import { execFile, spawn } from "node:child_process";
 import { constants } from "node:fs";
-import { cp, lstat, mkdir, readdir, realpath, rm } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { cp, lstat, readdir, realpath, rm } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
+import { worktreesDir } from "@minhtri2710/pi-durable-shared/worktree";
 import { type CheckRun, type IntegrationState, type VerificationSummary, verificationStatus } from "./swarm-utils.ts";
 import { SHA_RE, type SwarmState } from "./swarm-state.ts";
 
@@ -84,17 +85,16 @@ export async function resolveCommit(repo: string, sha: string, signal?: AbortSig
     throw new Error(/ambiguous/i.test(detail) ? `Commit ${sha} is ambiguous in ${repo}: give more of its SHA` : `Commit ${sha} not found in ${repo}`);
   }
 }
-/** Creates a clean detached worktree at `sha` beside the repository for independent verification. */
+/** Creates a clean detached worktree at `sha`, among the swarm's worktrees, for independent verification. */
 export async function createDetachedWorktree(cwd: string, name: string, sha: string, signal?: AbortSignal, repo?: string) {
   if (!SHA_RE.test(sha)) throw new Error(`Invalid commit SHA: ${JSON.stringify(sha)}`);
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) || name.includes("..") || /[.]$|[.]lock$/.test(name)) throw new Error(`worktree name must be one path segment of letters, digits, ., _ or -: ${JSON.stringify(name)}`);
   const { targetDir: here, repoTop: top } = await resolveRepoDir(cwd, repo, "verifySha", signal);
   const fullSha = await runGitWith(top, ["rev-parse", "--verify", `${sha}^{commit}`], { signal });
-  const base = join(dirname(top), `${basename(top)}.swarm-worktrees`);
+  const base = await worktreesDir(top, "swarm", signal);
   const path = join(base, name);
   const inside = relative(base, path);
   if (!inside || inside.startsWith("..") || isAbsolute(inside)) throw new Error(`worktree path leaves ${base}: ${path}`);
-  await mkdir(base, { recursive: true });
   await runGitWith(top, ["worktree", "add", "--detach", path, fullSha], { signal });
   return {
     cwd: join(path, relative(top, here)),

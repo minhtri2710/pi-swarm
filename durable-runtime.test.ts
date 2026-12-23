@@ -721,21 +721,21 @@ test("add with worktree gives the worker its own branch and checkout, and refuse
     const ctx = ctxFor(join(repo, "pkg"));
     await assert.rejects(tools.swarm.execute("id", { action: "add", name: "plainer", brief: "b", model: spec, worktree: true }, undefined, undefined, ctxFor(plain)), /git repository/);
     // Root ignores mode bits (the sandbox guest runs as root, see pi-durable-shared's sandbox.ts), so this refusal is tested only as a regular user.
-    await t.test("a repository whose parent takes no writes: the error names the place the worktree needs", { skip: process.getuid?.() === 0 && "uid 0 ignores the read-only mode this needs; runs as a regular user" }, async () => {
+    await t.test("a repository that takes no writes: the error names the place the worktree needs", { skip: process.getuid?.() === 0 && "uid 0 ignores the read-only mode this needs; runs as a regular user" }, async () => {
       const { chmod } = await import("node:fs/promises");
       const locked = join(plain, "locked"), inner = join(locked, "repo");
       await mkdir(inner, { recursive: true });
       execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", "init", "-q"], { cwd: inner });
       execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m", "chore: init"], { cwd: inner });
-      await chmod(locked, 0o555);
-      try { await assert.rejects(tools.swarm.execute("id", { action: "add", name: "stuck", brief: "b", model: spec, worktree: true }, undefined, undefined, ctxFor(inner)), /write access beside the repository/); }
-      finally { await chmod(locked, 0o755); }
+      await chmod(inner, 0o555);
+      try { await assert.rejects(tools.swarm.execute("id", { action: "add", name: "stuck", brief: "b", model: spec, worktree: true }, undefined, undefined, ctxFor(inner)), /write access in the repository/); }
+      finally { await chmod(inner, 0o755); }
     });
     const added = await tools.swarm.execute("id", { action: "add", name: "tree", brief: "b", model: spec, worktree: true }, undefined, undefined, ctx);
     const { branch, cwd } = added.details, runtime = await getDurableRuntime(ctx, "pi-swarm");
     assert.match(branch, /^swarm\/tree-[0-9a-f]{8}$/);
     assert.ok((await stat(cwd)).isDirectory());
-    assert.equal(cwd, join(`${repo}.swarm-worktrees`, branch.slice("swarm/".length), "pkg"));
+    assert.equal(cwd, join(`${repo}/.pi/worktrees/swarm`, branch.slice("swarm/".length), "pkg"));
     const submission = await runtime.harness.submission((await snapshot(runtime)).workers[0].submissionId as never, BACKGROUND_CONTEXT);
     assert.equal((await submission!.wait(BACKGROUND_CONTEXT)).status, "done");
     assert.equal((await (await import("node:fs/promises")).readFile(join(cwd, "where.txt"), "utf8")).trim(), cwd);
@@ -793,7 +793,7 @@ test("add with worktree gives the worker its own branch and checkout, and refuse
     assert.deepEqual(switched, [spec]);
   } finally {
     await on.session_shutdown?.({ reason: "quit" }, ctxFor(join(repo, "pkg")));
-    await rm(`${repo}.swarm-worktrees`, { recursive: true, force: true });
+    await rm(`${repo}/.pi/worktrees/swarm`, { recursive: true, force: true });
     await rm(repo, { recursive: true, force: true });
     await rm(plain, { recursive: true, force: true });
   }
@@ -2548,7 +2548,7 @@ test("P1.2 integrate uses isolated worktree, aborts conflicts cleanly, checks ou
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const exec = promisify(execFile);
   const repo = await mkdtemp(join(tmpdir(), "pi-swarm-git-"));
-  const worktreesDir = `${repo}.swarm-worktrees`;
+  const worktreesDir = `${repo}/.pi/worktrees/swarm`;
   const git = async (cwd: string, ...args: string[]) => (await exec("git", args, { cwd })).stdout.trim();
   await git(repo, "init", "-b", "main");
   await git(repo, "config", "user.email", "test@example.com");
@@ -2633,7 +2633,7 @@ test("P1.2 integrate uses isolated worktree, aborts conflicts cleanly, checks ou
     assert.equal(record.branch, "swarm/integration");
     assert.deepEqual(record.checks.map((check: any) => [check.command, check.exitCode]), [["test \"$(cat app.txt)\" = from-a", 0], ["test ! -e extra.txt && pwd", 0]]);
     assert.equal(typeof record.checks[0].durationMs, "number");
-    assert.match(record.checks[1].outputTail, /\.swarm-worktrees\/check-[0-9a-f]{7}-/, "the check ran in its own checkout");
+    assert.match(record.checks[1].outputTail, /\/\.pi\/worktrees\/swarm\/check-[0-9a-f]{7}-/, "the check ran in its own checkout");
     assert.deepEqual((await git(repo, "worktree", "list", "--porcelain")).split("\n").filter((line) => line.includes("/check-")), [], "the checkout is removed after the run");
     let statusRes = await tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
     assert.equal(statusRes.details.verification[0].state, "verified");
@@ -2781,7 +2781,7 @@ test("Wave 4: startBatch rollback deletes verifiedSha on failed detached verifie
   const git = async (cwd: string, ...args: string[]) => (await exec("git", args, { cwd })).stdout.trim();
 
   const repo = await mkdtemp(join(tmpdir(), "pi-swarm-w4-"));
-  const worktreesDir = join(dirname(repo), `${basename(repo)}.swarm-worktrees`);
+  const worktreesDir = join(repo, ".pi", "worktrees", "swarm");
   await git(repo, "init", "-b", "main");
   await git(repo, "config", "user.email", "test@example.com");
   await git(repo, "config", "user.name", "Test User");
@@ -3140,9 +3140,9 @@ test("multi-repo workspace: repo option supports worktree, plan, integrate, veri
     await assert.rejects(tools.swarm.execute("id", { action: "add", name: "w0", brief: "b", model: spec, worktree: true, repo: "plain-dir" }, undefined, undefined, ctx), /is not inside a git repository/);
     await assert.rejects(tools.swarm.execute("id", { action: "add", name: "w0", brief: "b", model: spec, worktree: true, repo: outsideRepo }, undefined, undefined, ctx), /must be inside/);
 
-    // 2. add with worktree:true + repo creates worktree beside sub-a, and stop cleanup works even when ctx.cwd is not a git repo.
+    // 2. add with worktree:true + repo creates a worktree in sub-a, and stop cleanup works even when ctx.cwd is not a git repo.
     const added = await tools.swarm.execute("id", { action: "add", name: "subw", brief: "edit sub-a", model: spec, worktree: true, repo: "sub-a" }, undefined, undefined, ctx);
-    assert.ok((added.details.cwd as string).startsWith(`${subRepo}.swarm-worktrees`));
+    assert.ok((added.details.cwd as string).startsWith(`${subRepo}/.pi/worktrees/swarm`));
     assert.match(added.details.branch, /^swarm\/subw-/);
     assert.ok((await stat(added.details.cwd)).isDirectory());
     const runtime = await getDurableRuntime(ctx, "pi-swarm");
@@ -3155,7 +3155,7 @@ test("multi-repo workspace: repo option supports worktree, plan, integrate, veri
     const uiCtx = { ...ctx, hasUI: true, ui: { setStatus: () => {}, select: async () => "Start", notify: () => {} } };
     const planned = await tools.swarm.execute("id", { action: "plan", goal: "Multi-repo", members: [{ name: "planw", brief: "work in sub-a", model: spec, worktree: true, repo: "sub-a" }] }, undefined, undefined, uiCtx);
     assert.match(planned.content[0].text, /Swarm plan started: planw/);
-    assert.match(planned.content[0].text, /sub-a\.swarm-worktrees/);
+    assert.match(planned.content[0].text, /sub-a\/\.pi\/worktrees\/swarm/);
     await tools.swarm.execute("id", { action: "stop", name: "planw", cleanup: true, force: true }, undefined, undefined, uiCtx);
 
     // 4. integrate with repo merges feat-sub in sub-a and verifySha with repo checks out featSha detached.
@@ -3181,7 +3181,7 @@ test("multi-repo workspace: repo option supports worktree, plan, integrate, veri
     assert.ok((await stat(join(subRepo, "a.txt"))).isFile(), "the repository itself is never removed");
   } finally {
     await on.session_shutdown({ reason: "quit" }, ctx);
-    await rm(`${subRepo}.swarm-worktrees`, { recursive: true, force: true });
+    await rm(`${subRepo}/.pi/worktrees/swarm`, { recursive: true, force: true });
     await rm(workspace, { recursive: true, force: true });
     await rm(outsideRepo, { recursive: true, force: true });
   }
@@ -3502,7 +3502,7 @@ test("verify isolates its checks: a timeout fails even after the shell exits, ba
   git("add", "."); git("commit", "-q", "-m", "init");
   const sha = git("rev-parse", "HEAD");
   const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-  const checkouts = async () => (await readdir(`${repo}.swarm-worktrees`).catch(() => [] as string[])).filter((name) => name.startsWith("check-"));
+  const checkouts = async () => (await readdir(`${repo}/.pi/worktrees/swarm`).catch(() => [] as string[])).filter((name) => name.startsWith("check-"));
   try {
     // The shell exits 0 before the timeout fires, but its background child holds on: the timeout still fails it.
     const marker = join(root, "late.txt");
@@ -3529,7 +3529,7 @@ test("verify isolates its checks: a timeout fails even after the shell exits, ba
     assert.deepEqual(await checkouts(), [], "every checkout is removed, the locked one too");
     assert.equal(git("worktree", "list", "--porcelain").split("\n").filter((line) => line.includes("/check-")).length, 0);
   } finally {
-    await rm(`${repo}.swarm-worktrees`, { recursive: true, force: true });
+    await rm(`${repo}/.pi/worktrees/swarm`, { recursive: true, force: true });
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -3585,7 +3585,7 @@ test("verify keeps HEAD at the commit, gives the checkout private copies of link
     await symlink(join(repo, "node_modules"), join(local, "back"));
     await assert.rejects(runChecksAt(repo, first, ["true"]), /leads back into .*node_modules, a cycle/);
     await rm(join(local, "back"));
-    assert.deepEqual((await readdir(`${repo}.swarm-worktrees`)).filter((name) => name.startsWith("check-")), [], "no checkout is left behind");
+    assert.deepEqual((await readdir(`${repo}/.pi/worktrees/swarm`)).filter((name) => name.startsWith("check-")), [], "no checkout is left behind");
     // The verify post lists every check after the summary; the record keeps the summary alone.
     const verified = await verifyCommit(runtime, { verifier: "coordinator", home: repo, args: { sha: first, verdict: "pass", summary: "both pass", checks: ["true", "test -f a.txt"] } });
     assert.match(verified.message.text, /^both pass\nChecks the runtime ran:\n- `true`: exit 0, \d+ ms\n- `test -f a.txt`: exit 0, \d+ ms$/);
@@ -3597,7 +3597,7 @@ test("verify keeps HEAD at the commit, gives the checkout private copies of link
     assert.equal(textOnly.message.text.length, MAX_POST_LENGTH);
   } finally {
     await closeDurableRuntime(ctx, "pi-swarm");
-    await rm(`${repo}.swarm-worktrees`, { recursive: true, force: true });
+    await rm(`${repo}/.pi/worktrees/swarm`, { recursive: true, force: true });
     await rm(root, { recursive: true, force: true });
   }
 });

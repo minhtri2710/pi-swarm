@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, realpath, stat } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { realpath, stat } from "node:fs/promises";
+import { isAbsolute, join, relative } from "node:path";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -9,7 +9,7 @@ import { selectWorkerTools } from "@minhtri2710/pi-durable-shared/worker-tools";
 import { type WorkerCodemode } from "@minhtri2710/pi-durable-shared/worker-codemode";
 import { resolveModel } from "@minhtri2710/pi-durable-shared/model";
 import { resolveLevel, type TaskLevel } from "@minhtri2710/pi-durable-shared/levels";
-import { createWorktree } from "@minhtri2710/pi-durable-shared/worktree";
+import { createWorktree, worktreesDir } from "@minhtri2710/pi-durable-shared/worktree";
 import { projectRulesBlock, workerAgentOptions } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { checkWorkerName, coordinatorDigest, groupOf, pickIntegration, workerInstructions, type IntegrationState } from "./swarm-utils.ts";
@@ -18,7 +18,7 @@ import { MAX_WORKERS, SHA_RE, Swarm, type Waiter, Waiters, type WorkerRecord, de
 import { admitBrief, appendMessage, applyWaiters, ensureMonitor, refFor, refs, settleWorker } from "./board.ts";
 
 /** Starting, stopping and cleaning up swarm workers, and integrating their branches. */
-/** Integrates `branches` into `branch` inside an isolated worktree beside the repo so the main working copy is never dirtied. */
+/** Integrates `branches` into `branch` inside an isolated worktree so the main working copy is never dirtied. */
 export async function integrateBranch(runtime: DurableRuntime, cwd: string, branchArg?: string, branches?: readonly string[], signal?: AbortSignal, repo?: string) {
   const branch = branchArg?.trim() || "swarm/integration";
   checkBranchName(branch);
@@ -56,11 +56,7 @@ export async function integrateBranch(runtime: DurableRuntime, cwd: string, bran
   }
   let wtPath = existingWt?.path, createdWt = false;
   if (!wtPath) {
-    const wtBase = join(dirname(repoTop), `${basename(repoTop)}.swarm-worktrees`);
-    wtPath = join(wtBase, `integration-${randomUUID().slice(0, 8)}`);
-    const inside = relative(wtBase, wtPath);
-    if (!inside || inside.startsWith("..") || isAbsolute(inside)) throw new Error(`worktree path leaves ${wtBase}: ${wtPath}`);
-    await mkdir(wtBase, { recursive: true });
+    wtPath = join(await worktreesDir(repoTop, "swarm", signal), `integration-${randomUUID().slice(0, 8)}`);
     if (exists) await gitAt(repoTop, "worktree", "add", wtPath, branch);
     else await gitAt(repoTop, "worktree", "add", "-b", branch, wtPath, "HEAD");
     createdWt = true;

@@ -232,7 +232,7 @@ Changing the model of a waiting, paused or failed worker also tells it to carry 
 
 ## Branches and folders
 
-A worker with its own worktree works on branch `swarm/<name>-<id>`, in `<repository>.swarm-worktrees/<name>-<id>` next to your repository. It starts from your latest commit, so uncommitted changes are not in it. The repository needs at least one commit, and its parent folder must be writable.
+A worker with its own worktree works on branch `swarm/<name>-<id>`, in `.pi/worktrees/swarm/<name>-<id>` in your repository. It starts from your latest commit, so uncommitted changes are not in it. The repository needs at least one commit.
 
 If you open Pi in a folder that holds several repositories, the coordinator names the one to use. It must lie inside that folder.
 
