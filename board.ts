@@ -394,8 +394,11 @@ export async function deliver(runtime: DurableRuntime, recipients: readonly Work
   return delivered;
 }
 type BoardResult = { output: string };
-/** A whole-post page within Pi's tool limits. Keep room for the continuation line; since advances only forwards. */
-export function boardPage(messages: readonly BoardMessage[]) {
+/**
+ * A whole-post page within Pi's tool limits. Keep room for the continuation line; since advances only forwards.
+ * `follows`: the posts past the page that reach the reader as a message, so it is not told to read those.
+ */
+export function boardPage(messages: readonly BoardMessage[], follows: (row: BoardMessage) => boolean = () => false) {
   const text: string[] = [];
   let bytes = 0, lines = 0;
   for (const message of messages) {
@@ -404,12 +407,12 @@ export function boardPage(messages: readonly BoardMessage[]) {
     if (count >= DEFAULT_MAX_LINES) { row = row.replaceAll("\n", "\\n"); count = 1; }
     bytes += Buffer.byteLength(row) + 1;
     lines += count;
-    if (bytes > DEFAULT_MAX_BYTES - 100 || lines >= DEFAULT_MAX_LINES) break;
+    if (bytes > DEFAULT_MAX_BYTES - 150 || lines >= DEFAULT_MAX_LINES) break;
     text.push(row);
   }
-  const rows = messages.slice(0, text.length);
-  if (rows.length < messages.length) text.push(`[Board output truncated: continue with read since: ${rows.at(-1)!.seq}]`);
-  return { rows, output: text.join("\n") };
+  const rows = messages.slice(0, text.length), rest = messages.slice(text.length), following = rest.filter(follows);
+  if (rest.length) text.push(`[Board output truncated: ${following.length === rest.length ? `the ${rest.length} later posts follow in a message` : `continue with read since: ${rows.at(-1)!.seq}${following.length ? "; those naming you also follow in a message" : ""}`}]`);
+  return { rows, following, output: text.join("\n") };
 }
 /** Caps transcript output to the built-in 50KB / 2000-line tool budget from the head, noting how to page with `limit` / `beforeEntryId` / `entryId`. */
 export function capTranscriptOutput(text: string, hint: string, options?: { maxLines?: number; maxBytes?: number }): string {
@@ -535,15 +538,14 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
       const parked = await tx.doc(Waiters), own = parked.waiters.find((waiter) => waiter.taskId === api.taskId);
       if (own) own.returned = true;
       const doc = await tx.doc(Swarm), current = doc.workers.find((item) => item.conversationId === caller);
-      const messages = selectMessages(doc.messages, cursor, worker?.name, view), page = boardPage(messages);
+      // A burst can exceed a page. Hand mentions the wait could not return back to normal delivery.
+      const page = boardPage(selectMessages(doc.messages, cursor, worker?.name, view), (row) => Boolean(own && current && reaches(row, current)));
       const last = page.rows.at(-1)?.seq;
       if (current && last) {
         received(current, page.rows);
         current.lastReadSeq = Math.max(current.lastReadSeq ?? 0, last);
       }
-      // A burst can exceed a page. Hand mentions the wait could not return back to normal delivery.
-      const overflow = current && own && last && page.rows.length < messages.length
-        ? messages.slice(page.rows.length).filter((row) => reaches(row, current)).map((row) => row.seq) : [];
+      const overflow = page.following.map((row) => row.seq);
       if (current && own && last && overflow.length) {
         own.held = own.held?.filter((seq) => seq <= last) ?? [];
         current.pending = [...new Set([...current.pending ?? [], ...overflow])];

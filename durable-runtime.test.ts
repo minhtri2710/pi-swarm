@@ -2967,6 +2967,7 @@ test("a wait returns a bounded first page and hands its remaining mentions to th
   const response = await (board.tools![0] as any).execute({ action: "park" }, api, BACKGROUND_CONTEXT);
   const page = response.structuredOutput.result;
   assert.ok(Buffer.byteLength(page) <= 50 * 1024);
+  assert.match(page, /the 2 later posts follow in a message\]$/, "a since number would have the worker read them twice");
   assert.equal((await current()).lastReadSeq, 7);
   const conversation = await harness.conversation(conversationId as never, BACKGROUND_CONTEXT);
   const last = await harness.submission((await current()).submissionId as never, BACKGROUND_CONTEXT);
