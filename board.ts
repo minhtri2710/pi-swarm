@@ -193,7 +193,7 @@ export function markSeen(ref: RuntimeRef, rows: readonly BoardMessage[]) {
   for (const row of rows) seen.add(row.seq);
   for (const seq of seen) { if (seen.size <= MAX_MESSAGES) break; seen.delete(seq); }
 }
-const isSeen = (ref: RuntimeRef, state: Readonly<SwarmState>, seq: number) => ref.seen?.has(seq) === true || state.coordinatorSeen.includes(seq);
+export const isSeen = (ref: RuntimeRef, state: Readonly<SwarmState>, seq: number) => seq <= state.coordinatorLastReadSeq || ref.seen?.has(seq) === true || state.coordinatorSeen.includes(seq);
 /**
  * Records `rows` as seen by the coordinator (read, waited for or sent) and moves `coordinatorLastReadSeq` over every
  * post it has seen, its own and the monitor's notes to others, stopping before the first it has not: a post the wake

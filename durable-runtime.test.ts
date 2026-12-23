@@ -1622,6 +1622,21 @@ test("switching a worker's thinking leaves the board snapshot a caller holds as 
   assert.equal((await read()).thinking, "high", "the stored record is");
 });
 
+test("a default read skips a follow-up beyond an unread gap; explicit since replays it", async (t) => {
+  const { appendMessage } = await import("./board.ts");
+  const s = await swarmOn();
+  t.after(() => s.shutdown());
+  await s.swarmCall({ action: "read" });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm");
+  await appendMessage(runtime, "worker", "progress");
+  await appendMessage(runtime, "worker", "@coordinator done");
+  await s.on.agent_settled({}, s.ctx);
+  assert.equal(s.sent.length, 1);
+  const read = async (since?: number) => (await s.swarmCall({ action: "read", since })).details.rows.map((row: { seq: number }) => row.seq);
+  assert.deepEqual(await read(), [1]);
+  assert.deepEqual(await read(0), [1, 2]);
+});
+
 test("a follow-up whose read record fails to commit is recorded by the next flush, and not sent again", async (t) => {
   const { Swarm } = await import("./swarm-state.ts"); const { appendMessage } = await import("./board.ts");
   const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");

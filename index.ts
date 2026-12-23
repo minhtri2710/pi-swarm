@@ -21,7 +21,7 @@ import { BRIEF_DISCIPLINE, PEER_PREFIX, POST_KINDS, boardRow, expandBatch, model
 import { MAX_BRIEF, MAX_POST_LENGTH, MAX_WORKERS, type RuntimeRef, SHA_RE, Swarm, Waiters, type WorkerRecord, detached, mentionsOnly, postKindSchema, postSourceSchema, shaSchema, snapshot, stringEnum, verdictSchema, waitMs } from "./swarm-state.ts";
 import { openSwarmPane } from "./pane.ts";
 import { paneSource, openTriage, parkedOf, statusView, stopSwarmStatus, syncWidget, transcriptEntries, transcriptLine, usageLines, usageOf, workerStatus } from "./swarm-view.ts";
-import { admitBrief, appendMessage, capBoardOutput, capTranscriptOutput, deliver, ensureMonitor, flushToCoordinator, formatRows, markSeen, nextBoardRows, noteRead, parkedReasonsMap, deliverPending, reclaimWaiter, refFor, refs, settleWorker, submitToWorker, finishSwarm, verifyCommit, withParkedReason } from "./board.ts";
+import { admitBrief, appendMessage, capBoardOutput, capTranscriptOutput, deliver, ensureMonitor, flushToCoordinator, formatRows, isSeen, markSeen, nextBoardRows, noteRead, parkedReasonsMap, deliverPending, reclaimWaiter, refFor, refs, settleWorker, submitToWorker, finishSwarm, verifyCommit, withParkedReason } from "./board.ts";
 import { integrationHeads, resolveRepoDir, verificationSummaries } from "./swarm-git.ts";
 import { type AddParams, type BatchItem, checkBatch, integrateBranch, verifyTargets, removeWorktree, startBatch, stopWorker, workerModel } from "./workers.ts";
 
@@ -321,8 +321,8 @@ export default function (pi: ExtensionAPI) {
           return { content: [{ type: "text", text: `Posted swarm message #${message.seq}; notified ${delivered.join(", ") || "no workers"}.` }], details: verification ? { ...message, verification } : message };
         }
         case "read": {
-          const rows = selectMessages(state.messages, params.since ?? state.coordinatorLastReadSeq, undefined, { mentionsOf: params.mentionsOnly ? "coordinator" : undefined, ...(params.kinds?.length ? { kinds: params.kinds } : {}) });
-          const ref = live(ctx);
+          const rows = selectMessages(state.messages, params.since ?? state.coordinatorLastReadSeq, undefined, { mentionsOf: params.mentionsOnly ? "coordinator" : undefined, ...(params.kinds?.length ? { kinds: params.kinds } : {}) })
+            .filter((row) => params.since !== undefined || !isSeen(ref, state, row.seq));
           markSeen(ref, rows);
           await noteRead(runtime, rows);
           return { content: [{ type: "text", text: rows.length ? capBoardOutput(plain(formatRows(rows)), rows) : "No new board messages." }], details: { rows } };
