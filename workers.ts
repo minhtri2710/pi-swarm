@@ -45,7 +45,12 @@ export async function integrateBranch(runtime: DurableRuntime, cwd: string, bran
     checkBranchName(src);
     await gitAt(repoTop, "rev-parse", "--verify", `${src}^{commit}`).catch(() => { throw new Error(`Branch not found: ${src}`); });
   }
-  const existingWt = await findWorktreeForBranch(repoTop, branch, signal);
+  let existingWt = await findWorktreeForBranch(repoTop, branch, signal);
+  if (existingWt && !await stat(existingWt.path).then(() => true, () => false)) {
+    // A folder deleted by hand stays registered, and holds the branch, until git prunes it.
+    await gitAt(repoTop, "worktree", "prune");
+    existingWt = await findWorktreeForBranch(repoTop, branch, signal);
+  }
   if (existingWt && (existingWt.primary || await realpath(existingWt.path) === await realpath(repoTop))) {
     throw new Error(`Integration branch ${branch} is checked out in the primary or session working copy; use another branch name`);
   }

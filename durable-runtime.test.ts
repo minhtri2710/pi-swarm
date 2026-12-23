@@ -1648,6 +1648,10 @@ test("checkouts of one repository share its integration and its verdicts", async
   const runtime = await getDurableRuntime(s.ctx, "pi-swarm");
   for (const end = Date.now() + 5000; Date.now() < end && (await snapshot(runtime)).workers[0]!.status === "working";) await new Promise((r) => setTimeout(r, 10));
   assert.equal((await s.swarmCall({ action: "finish" })).details.verification[0].state, "verified");
+  // Its folder deleted by hand is still registered with git.
+  const { details: { worktree } } = await s.swarmCall({ action: "integrate", repo: "a", branches: ["topic"] });
+  rmAgentDir(worktree, { recursive: true });
+  assert.equal((await s.swarmCall({ action: "integrate", repo: "a", branches: ["topic"] })).details.headSha, headSha);
   // Integrating again from the other checkout goes on with the same integration, its verdict included.
   const again = await s.swarmCall({ action: "integrate", repo: "linked", branches: ["topic"] });
   assert.equal(again.details.verification.state, "verified");
