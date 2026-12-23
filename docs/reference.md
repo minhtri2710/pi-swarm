@@ -238,7 +238,7 @@ If you open Pi in a folder that holds several repositories, the coordinator name
 
 Stopping a worker keeps its folder and branch. Stopping it with cleanup removes them, unless:
 
-- it has uncommitted or ignored files: both are kept;
+- it has uncommitted or ignored files. Cleanup discards ignored `node_modules` directories and symlinks at any depth, but keeps an ignored parent directory (workers.ts:335–348);
 - it has a new detached commit not saved on any branch or other ref, even one it has since checked out something else over: the folder stays;
 - its branch is not merged: the folder goes, the branch stays.
 
@@ -257,7 +257,7 @@ After manual removal, ask the coordinator to stop the worker with cleanup to rel
 
 **Verify** records pass or fail for one exact commit. The commands named as checks are run by pi-swarm itself, not by the worker that reports them:
 
-- in a clean checkout of that commit, with a copy of your `node_modules`; A top-level dependency directory that is a symbolic link is refused.
+- in a clean checkout of that commit, with a copy of your `node_modules`. A top-level dependency directory that is a symbolic link is refused (swarm-git.ts:200–209).
 - one after the other, up to eight, ten minutes each;
 - stopping at the first that fails.
 

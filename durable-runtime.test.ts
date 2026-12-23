@@ -1582,6 +1582,20 @@ test("cleanup keeps unreferenced detached commits, tracks the tree root, and acc
     git("config", "--unset", "status.showUntrackedFiles");
     await s.swarmCall({ action: "stop", name: "scout", cleanup: true, force: true });
   });
+  await t.test("ignored dependency directories and links are disposable, their ignored parents are not", async () => {
+    const { symlinkSync } = await import("node:fs");
+    writeFileSync(agentJoin(repo, ".git", "info", "exclude"), "node_modules\nprivate/\n");
+    const { cwd } = await add({ worktree: true });
+    const top = git("-C", cwd, "rev-parse", "--show-toplevel");
+    mkdirSync(agentJoin(top, "node_modules"));
+    symlinkSync(pkg, agentJoin(cwd, "node_modules"));
+    mkdirSync(agentJoin(cwd, "private", "node_modules"), { recursive: true });
+    assert.match((await stop()).content[0].text, /private/);
+    rmAgentDir(agentJoin(cwd, "private"), { recursive: true });
+    const result = await stop();
+    assert.ok(!existsSync(top), result.content[0].text);
+    assert.ok(existsSync(agentJoin(pkg, "keep")));
+  });
   await t.test("ignored local files", async () => {
     writeFileSync(agentJoin(repo, ".git", "info", "exclude"), "*.local\n");
     const { cwd } = await add({ worktree: true });

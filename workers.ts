@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { realpath, stat } from "node:fs/promises";
+import { lstat, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -13,7 +13,7 @@ import { createWorktree, worktreesDir } from "@minhtri2710/pi-durable-shared/wor
 import { projectRulesBlock, workerAgentOptions } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { checkWorkerName, coordinatorDigest, groupOf, pickIntegration, workerInstructions, type IntegrationState } from "./swarm-utils.ts";
-import { branchExists, checkBranchName, createDetachedWorktree, findWorktreeForBranch, gitDirOf, integrationHeads, repoTopOf, resolveCommit, resolveRepoDir, runGit, runGitWith } from "./swarm-git.ts";
+import { branchExists, checkBranchName, createDetachedWorktree, findWorktreeForBranch, git, gitDirOf, integrationHeads, repoTopOf, resolveCommit, resolveRepoDir, runGit, runGitWith } from "./swarm-git.ts";
 import { MAX_WORKERS, SHA_RE, Swarm, type Waiter, Waiters, type WorkerRecord, detached, snapshot } from "./swarm-state.ts";
 import { admitBrief, appendMessage, applyWaiters, ensureMonitor, refFor, refs, settleWorker } from "./board.ts";
 
@@ -335,7 +335,13 @@ export async function removeWorktree(runtime: DurableRuntime, worker: WorkerReco
         if (!force) {
           const dirty = (await at(top, "status", "--porcelain", "--untracked-files=normal")).split("\n").filter(Boolean).length;
           if (dirty) return `Kept ${top} and ${branch ?? "worktree"}: ${dirty} uncommitted file${dirty === 1 ? "" : "s"} (stop with force: true to discard).`;
-          const ignored = (await at(top, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z")).split("\0").filter(Boolean);
+          const { stdout } = await git("git", ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], { cwd: top, signal });
+          const ignored: string[] = [];
+          for (const path of stdout.split("\0")) {
+            if (!path || /(?:^|\/)node_modules\/$/.test(path)) continue;
+            if (/(?:^|\/)node_modules$/.test(path) && (await lstat(join(top, path))).isSymbolicLink()) continue;
+            ignored.push(path);
+          }
           if (ignored.length) {
             const sample = ignored.slice(0, 5).map((path) => JSON.stringify(path)).join(", ");
             return `Kept ${top}: ignored files: ${sample}${ignored.length > 5 ? ` and ${ignored.length - 5} more` : ""} (stop with force: true to discard).`;
