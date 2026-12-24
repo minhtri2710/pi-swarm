@@ -15,6 +15,8 @@ import {
   boardRow,
   boardView,
   reaches,
+  judgeTask,
+  type TaskVerdict,
   describeFailure,
   displayStatus,
   evaluateStall,
@@ -475,14 +477,16 @@ export async function deliverPending(runtime: DurableRuntime, worker: WorkerReco
   return submitted.count;
 }
 /** A task notification becomes a board post and leaves the outbox in one commit. */
-export async function deliverTaskNotices(runtime: DurableRuntime) {
+export async function deliverTaskNotices(runtime: DurableRuntime, ref?: RuntimeRef) {
   const delivered: string[] = [];
   for (const notice of (await snapshot(runtime)).taskNotices ?? []) {
-    const posted = await appendMessage(runtime, "coordinator", notice.text, notice.id, undefined, {
+    const posted = await appendMessage(runtime, notice.author ?? "coordinator", notice.text, notice.id, undefined, {
       check: (state) => { if (!state.taskNotices?.some((item) => item.id === notice.id)) throw new TaskNoticeGone(); },
       apply: (state) => { state.taskNotices = state.taskNotices!.filter((item) => item.id !== notice.id).map((item) => ({ ...item })); },
     }).catch((error) => { if (!(error instanceof TaskNoticeGone)) throw error; });
-    if (posted) delivered.push(...await deliver(runtime, posted.workers, posted.message, posted.woken));
+    if (!posted) continue;
+    if (ref && notice.author) toCoordinator(ref, posted.message);
+    delivered.push(...await deliver(runtime, posted.workers, posted.message, posted.woken));
   }
   return delivered;
 }
@@ -599,7 +603,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
   if (args.action === "verify") {
     if (!worker) throw new Error("Only swarm workers can verify");
     if (!ref.cwd) throw new Error("verify needs the coordinator's cwd");
-    const done = await verifyCommit(runtime, { verifier: worker.name, home: ref.cwd, cwd: worker.repo, args, signal: context.abortSignal });
+    const done = await verifyCommit(runtime, { ref, verifier: worker.name, home: ref.cwd, cwd: worker.repo, args, signal: context.abortSignal });
     toCoordinator(ref, done.message);
     await deliver(runtime, done.workers, done.message, done.woken);
     return { output: done.output };
@@ -697,7 +701,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
   return { kind: "sleep", checkpoint: { cursor }, signals: [BoardPosted.key("board")], until: api.now() + waitMs(args.timeoutMs) };
 }
 /** What `verify` takes from either tool's arguments. */
-type VerifyArgs = { sha?: string; verdict?: "pass" | "fail"; summary?: string; text?: string; sources?: PostSource[]; repo?: string; checks?: string[] };
+type VerifyArgs = { taskId?: string; sha?: string; verdict?: "pass" | "fail"; summary?: string; text?: string; sources?: PostSource[]; repo?: string; checks?: string[] };
 /** The most check commands one verify runs. */
 const MAX_CHECKS = 8;
 /** A check's line in the verify post; `CHECK_LINE_ROOM` bounds what its exit code and duration add. */
@@ -709,9 +713,10 @@ const CHECK_LINE_ROOM = 40;
  * worker in its own worktree), else the only integrated one, else the one holding `home`. The sha resolves there to the full
  * commit. The runtime runs `checks` itself, in order, in a clean detached worktree at that commit, and records each
  * command's exit code, duration and output tail: a pass needs checks and is refused unless every one exits 0; a fail
- * may stand on its text alone. The record names the repository's integration branch when the commit is on it.
+ * may stand on its text alone. The record names the repository's integration branch when the commit is on it. With
+ * `taskId` the verdict is also stored on that task, and a refused pass is stored there as its failure.
  */
-export async function verifyCommit(runtime: DurableRuntime, input: { verifier: string; home: string; cwd?: string; args: VerifyArgs; signal?: AbortSignal; timeoutMs?: number }) {
+export async function verifyCommit(runtime: DurableRuntime, input: { ref?: RuntimeRef; verifier: string; home: string; cwd?: string; args: VerifyArgs; signal?: AbortSignal; timeoutMs?: number }) {
   const { args, signal } = input;
   const summary = (args.summary ?? args.text ?? "").trim();
   if (!summary) throw new Error("verify requires text or summary");
@@ -724,34 +729,57 @@ export async function verifyCommit(runtime: DurableRuntime, input: { verifier: s
   if (args.verdict === "pass" && !commands.length) throw new Error("A pass needs checks: the commands (test, typecheck, lint, build) the runtime runs in a clean checkout of the commit");
   if (commands.length > MAX_CHECKS) throw new Error(`verify runs at most ${MAX_CHECKS} checks (got ${commands.length})`);
   // The post lists every check after the summary; refused before anything runs when that cannot fit.
-  const room = !commands.length ? summary.length : summary.length + commands.reduce((total, command) => total + ranLine(command).length + CHECK_LINE_ROOM, "\nChecks the runtime ran:".length);
+  const about = args.taskId === undefined ? "" : `\nTask: ${args.taskId}`;
+  const room = about.length + (!commands.length ? summary.length : summary.length + commands.reduce((total, command) => total + ranLine(command).length + CHECK_LINE_ROOM, "\nChecks the runtime ran:".length));
   if (room > MAX_POST_LENGTH) throw new Error(`A verification summary and its checks exceed ${MAX_POST_LENGTH} characters (about ${room}); shorten the summary or the commands`);
   const state = await snapshot(runtime);
+  // Names no other task or owner: a blind verifier learns only about the id it gave.
+  if (args.taskId !== undefined && !state.tasks?.some((task) => task.id === args.taskId)) throw new Error(`No task ${args.taskId}`);
   const repo = await verifyRepo(state, input, signal);
   const gitDir = await gitDirOf(repo, signal), sha = await resolveCommit(repo, short, signal);
   const checks = commands.length ? await runChecksAt(repo, sha, commands, signal, input.timeoutMs) : [];
   const failed = checks.find((check) => check.exitCode !== 0);
-  if (args.verdict === "pass" && failed) throw new Error(`A pass needs every check to exit 0: ${failed.command} exited ${failed.exitCode ?? "by a signal or the timeout"} after ${failed.durationMs} ms\n${failed.outputTail}`);
+  const judged: TaskVerdict = {
+    sha, verdict: failed ? "fail" : args.verdict, verifier: input.verifier, at: new Date().toISOString(),
+    ...(failed ? { command: failed.command.slice(0, 500), exitCode: failed.exitCode, outputTail: failed.outputTail } : {}),
+    // A refused pass keeps only what the check said: its summary claims success.
+    ...(args.verdict === "fail" ? { summary: summary.slice(0, 500) } : {}),
+  };
+  // The notice enters the outbox in the commit that stores the failure, so a restart neither loses nor repeats it.
+  const judge = (doc: SwarmState) => {
+    const task = doc.tasks?.find((item) => item.id === args.taskId);
+    if (!task) throw new Error(`No task ${args.taskId}`);
+    const notice = judgeTask(task, judged);
+    if (notice) doc.taskNotices = [...detached(doc.taskNotices ?? []), { id: randomUUID(), text: notice, author: "monitor" }];
+  };
+  if (args.verdict === "pass" && failed) {
+    if (args.taskId !== undefined) {
+      await runtime.harness.commit(async (tx) => judge(await tx.doc(Swarm)), BACKGROUND_CONTEXT);
+      await deliverTaskNotices(runtime, input.ref);
+    }
+    throw new Error(`A pass needs every check to exit 0: ${failed.command} exited ${failed.exitCode ?? "by a signal or the timeout"} after ${failed.durationMs} ms${args.taskId === undefined ? "" : `; recorded as a failure of task ${args.taskId}`}\n${failed.outputTail}`);
+  }
   if (args.verdict === "pass" && checks.length < commands.length) throw new Error("A pass needs every check to run");
   // Only a commit on the integration branch counts for it; any other is kept under its repository alone.
   const integration = state.integrations?.find((item) => item.gitDir === gitDir);
   const [head] = integration ? await integrationHeads([integration], signal) : [];
   const branch = integration && head && await isAncestor(repo, sha, head, signal) ? integration.branch : undefined;
   const text = checks.length ? `${summary}\nChecks the runtime ran:${checks.map((check) => `\n${ranLine(check.command)}: ${check.exitCode === null ? "killed" : `exit ${check.exitCode}`}, ${check.durationMs} ms`).join("")}` : summary;
-  const posted = await appendMessage(runtime, input.verifier, text, undefined, {
+  const posted = await appendMessage(runtime, input.verifier, text + about, undefined, {
     kind: "review",
     sha,
     verdict: args.verdict,
     sources: args.sources,
     verification: { gitDir, repo, summary, ...(branch ? { branch } : {}), ...(checks.length ? { checks } : {}) }
-  });
+  }, args.taskId === undefined ? undefined : { apply: judge });
+  if (args.taskId !== undefined) await deliverTaskNotices(runtime, input.ref);
   const status = integration ? verificationStatus(integration, head, (await snapshot(runtime)).verifications) : undefined;
   const ran = checks.map((check) => `${check.command} (exit ${check.exitCode ?? "killed"}, ${check.durationMs} ms)`).join("; ");
   return {
     ...posted,
     status,
     output: `Recorded verification ${posted.verification?.id ?? ""} (${args.verdict}${ran ? `; ran ${ran}` : ""}) of ${
-      repoName(repo)}${branch ? ` ${branch}` : ""} at ${sha} as #${posted.message.seq}.${status ? ` ${verificationBadge(status)}` : ""}`
+      repoName(repo)}${branch ? ` ${branch}` : ""} at ${sha}${args.taskId === undefined ? "" : ` for task ${args.taskId}`} as #${posted.message.seq}.${status ? ` ${verificationBadge(status)}` : ""}`
   };
 }
 /** The repository a verify is about, as `verifyCommit` says. */

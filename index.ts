@@ -185,6 +185,8 @@ const managerSchema = Type.Object({
       description:
         "add: run the worker in its own git worktree on branch swarm/<name>-<id>; it commits there and the coordinator merges."
     })),
+  taskId: Type.Optional(
+    Type.String({ minLength: 1, maxLength: 48, description: "verify: the task the verdict is about; the verdict, and a refused pass, are stored on it, and failures on two commits since its last pass are reported once" })),
   repo: Type.Optional(
     Type.String({
       minLength: 1,
@@ -334,7 +336,7 @@ type CodemodeSettings = Parameters<typeof codemodeOf>[0];
 async function recoverWorkers(ctx: ExtensionContext, ref: RuntimeRef) {
   if (!(await hasDurableRuntime(ctx, "pi-swarm"))) return;
   const runtime = await ensureRuntime(ctx, ref);
-  await deliverTaskNotices(runtime);
+  await deliverTaskNotices(runtime, ref);
   const state = await snapshot(runtime), parked = await runtime.harness.snapshot(Waiters, BACKGROUND_CONTEXT);
   // Copies: admitBrief records the submission on the worker it is given, and a snapshot's values are read-only.
   for (const item of state.workers.filter((worker) => worker.status !== "stopped")) {
@@ -664,7 +666,7 @@ export default function (pi: ExtensionAPI) {
         }
         case "verify": {
           ensureMonitor(live(ctx));
-          const done = await verifyCommit(runtime, { verifier: "coordinator", home: ctx.cwd, args: params, signal });
+          const done = await verifyCommit(runtime, { ref, verifier: "coordinator", home: ctx.cwd, args: params, signal });
           const delivered = await deliver(runtime, done.workers, done.message, done.woken);
           return { content: [{ type: "text", text: `${done.output} Notified ${delivered.join(", ") || "no workers"}.` }], details: { message: done.message, verification: done.verification, status: done.status } };
         }
@@ -735,7 +737,7 @@ export default function (pi: ExtensionAPI) {
             if (posts.length) doc.taskNotices = [...detached(doc.taskNotices ?? []), ...posts.map(({ text }) => ({ id: randomUUID(), text }))];
             return detached(result.changed);
           }, BACKGROUND_CONTEXT);
-          const delivered = await deliverTaskNotices(runtime);
+          const delivered = await deliverTaskNotices(runtime, ref);
           const latest = await snapshot(runtime), open = openRequiredTasks(latest).length;
           if (open) ensureMonitor(ref);
           return {

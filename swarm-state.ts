@@ -62,7 +62,7 @@ export type SwarmState = {
   title?: string;
   overview?: OverviewSpec;
   tasks?: SwarmTask[];
-  taskNotices?: { id: string; text: string }[];
+  taskNotices?: { id: string; text: string; author?: "monitor" }[];
   planPending?: boolean;
   integrations?: IntegrationState[];
   verifications?: VerificationRecord[];
@@ -113,7 +113,7 @@ export const mentionsOnly = Type.Optional(Type.Boolean({ description: "read, wai
 export const stateSchema = Type.Object({
   mentionsOnly,
   action: stringEnum(["post", "read", "wait", "park", "status", "verify", "task"]),
-  taskId: Type.Optional(Type.String({ minLength: 1, maxLength: 48, description: "task: the id of one of your tasks" })),
+  taskId: Type.Optional(Type.String({ minLength: 1, maxLength: 48, description: "task: the id of one of your tasks; verify: the task the verdict is about" })),
   taskStatus: Type.Optional(stringEnum(TASK_STATUSES, { description: "task: the new status of your task" })),
   text: Type.Optional(
     Type.String({ description: "post: board message text, at most 8000 characters; split longer reports across several posts" })),

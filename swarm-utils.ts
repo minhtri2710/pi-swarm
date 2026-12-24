@@ -702,8 +702,10 @@ export type SwarmOverview = { goal: string; subtitle?: string; groups: SwarmTask
 export type OverviewSpec = { goal: string; subtitle?: string; groups: { id: string; title: string }[] };
 export const TASK_STATUSES = ["open", "in_progress", "review", "done", "blocked"] as const;
 export type TaskStatus = (typeof TASK_STATUSES)[number];
+/** A verify of a task: the commit judged and, on a failure, what failed. */
+export type TaskVerdict = { sha: string; verdict: "pass" | "fail"; verifier: string; at: string; command?: string; exitCode?: number | null; outputTail?: string; summary?: string };
 /** One unit of work in a group of the overview, owned by the worker `owner` (by name). */
-export type SwarmTask = { id: string; title: string; group: string; owner: string; status: TaskStatus; required: boolean; dependsOn?: string[] };
+export type SwarmTask = { id: string; title: string; group: string; owner: string; status: TaskStatus; required: boolean; dependsOn?: string[]; verdict?: TaskVerdict; failures?: TaskVerdict[] };
 const MAX_GROUPS = 12;
 const MAX_TASKS = 200;
 const clean = (value: unknown, name: string) => {
@@ -739,7 +741,26 @@ export function overviewOf(spec: OverviewSpec | undefined, tasks: readonly Swarm
 /** The tasks that must be done before the work is: required and not `done`, in list order. */
 export const openRequiredTasks = (state: { tasks?: readonly SwarmTask[] }): SwarmTask[] => (state.tasks ?? []).filter((task) => task.required && task.status !== "done");
 /** A task as one line: its id, group, status and owner, its title, then `optional` and the tasks it comes after. */
-export const taskLine = (task: SwarmTask) => `${task.id} · ${task.group} · ${task.status} · @${task.owner} · ${task.title}${task.required ? "" : " · optional"}${task.dependsOn?.length ? ` · after ${task.dependsOn.join(", ")}` : ""}`;
+export const taskLine = (task: SwarmTask) => `${task.id} · ${task.group} · ${task.status} · @${task.owner} · ${task.title}${task.required ? "" : " · optional"}${task.dependsOn?.length ? ` · after ${task.dependsOn.join(", ")}` : ""}${task.verdict ? ` · verify ${task.verdict.verdict} ${task.verdict.sha.slice(0, 12)} by ${task.verdict.verifier}` : ""}`;
+/**
+ * Stores a verify on its task. A pass forgets the failures; a failure on a commit not already counted is kept until
+ * there are two, and the one that makes two returns the coordinator's notice. So the notice is returned once per pass.
+ */
+export function judgeTask(task: SwarmTask, verdict: TaskVerdict): string | undefined {
+  task.verdict = verdict;
+  if (verdict.verdict === "pass") { delete task.failures; return; }
+  const counted = task.failures ?? [];
+  if (counted.length >= 2 || counted.some((failure) => failure.sha === verdict.sha)) return;
+  const failures = [...counted.map((failure) => ({ ...failure })), { ...verdict }];
+  task.failures = failures;
+  if (failures.length < 2) return;
+  const errors = failures.map((failure, index) => [
+    `${index + 1}. ${failure.sha.slice(0, 12)} by ${failure.verifier}`,
+    ...(failure.command ? [`${failure.command.slice(0, 200)}: ${failure.exitCode === null ? "killed" : `exit ${failure.exitCode}`}`, failure.outputTail?.slice(-1_500) ?? ""] : []),
+    ...(failure.summary ? [failure.summary] : []),
+  ].filter(Boolean).join("\n"));
+  return `@coordinator Task ${task.id} (@${task.owner}) failed verification on two commits since its last pass. Split the task, change its worker, or fix its brief.\n${errors.join("\n")}`;
+}
 /**
  * The task list after the coordinator's `items`: an item with a known id changes only the fields it gives; a new id needs
  * a title, a group of the overview and an owner (a worker's name, stored as the worker spells it); `status` starts as

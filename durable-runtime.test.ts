@@ -3970,3 +3970,81 @@ test("a check may write ignored output for the next check, but not a new file gi
   assert.deepEqual(runs.map((run) => run.exitCode), [0, 0]);
   await assert.rejects(runChecksAt(repo, head, ["touch new.txt"]), /check modified the checkout: touch new\.txt: new\.txt/);
 }));
+
+test("a verify of a task is stored on it, and failures on two commits since the last pass are reported to the coordinator once", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const { writeFileSync } = await import("node:fs");
+  const { verifyCommit } = await import("./board.ts");
+  const { fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const root = mkAgentDir(agentJoin(agentTmp(), "swarm-taskverify-"));
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...args], { cwd: root, encoding: "utf8" }).trim();
+  const commit = (name: string) => { writeFileSync(agentJoin(root, name), name); git("add", "."); git("commit", "-qm", name); return git("rev-parse", "HEAD"); };
+  git("init", "-q");
+  const one = commit("one"), two = commit("two"), three = commit("three"), four = commit("four");
+  // A session on disk, so reopening it reads the stored swarm.
+  const session = `disk-${crypto.randomUUID()}`, dir = agentJoin(root, ".git", "session");
+  const open = async () => { const opened = await swarmOn(session, root); opened.ctx.sessionManager.getSessionDir = () => dir; return opened; };
+  let s = await open();
+  t.after(async () => { await s.shutdown(); rmAgentDir(root, { recursive: true, force: true }); });
+  s.faux.setResponses(Array.from({ length: 12 }, () => fauxAssistantMessage("ok")));
+  await s.swarmCall({ action: "add", name: "maker", brief: "build" });
+  await s.swarmCall({ action: "overview", title: "T", goal: "g", groups: [{ id: "g", title: "G" }] });
+  await s.swarmCall({ action: "task", items: [{ id: "a", group: "g", title: "A", owner: "maker" }] });
+  const verify = (sha: string, args: object) => s.swarmCall({ action: "verify", taskId: "a", sha, summary: "looked", ...args });
+  const status = () => s.tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, s.ctx);
+  const task = async () => (await status()).details.tasks[0];
+  const notices = async () => (await s.swarmCall({ action: "read", since: 0 })).content[0].text.split("failed verification on two commits").length - 1;
+  const bad = { verdict: "pass", checks: ["echo boom-$(git rev-parse --short=7 HEAD); exit 3"] };
+
+  await assert.rejects(s.swarmCall({ action: "verify", taskId: "nope", sha: one, verdict: "fail", summary: "x" }), { message: "No task nope" });
+  await assert.rejects(verify(one, { verdict: "pass" }), /pass needs checks/);
+  const cancel = new AbortController();
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm");
+  setTimeout(() => cancel.abort(), 200);
+  await assert.rejects(verifyCommit(runtime, { verifier: "judge", home: root, signal: cancel.signal, args: { taskId: "a", sha: one, verdict: "pass", summary: "x", checks: ["sleep 30"] } }));
+  assert.equal((await task()).verdict, undefined, "an unknown task, an invalid argument and a cancelled run store nothing");
+
+  await assert.rejects(verify(one, bad), /recorded as a failure of task a\n/);
+  const refused = await task();
+  assert.deepEqual([refused.verdict.verdict, refused.verdict.sha, refused.verdict.verifier, refused.verdict.exitCode, refused.verdict.summary], ["fail", one, "coordinator", 3, undefined]);
+  assert.match(refused.verdict.outputTail, /boom-/);
+  assert.equal((await status()).details.verifications, undefined, "a refused pass leaves no verification record");
+  await assert.rejects(verify(one, bad), /exited 3/);
+  assert.equal(await notices(), 0, "the same commit failing twice is one failure");
+  // A pass forgets the failure, so the next one is the first again. A task update keeps the record.
+  await verify(two, { verdict: "pass", checks: ["true"] });
+  await s.swarmCall({ action: "task", items: [{ id: "a", status: "in_progress" }] });
+  assert.equal((await task()).verdict.verdict, "pass");
+  await verify(two, { verdict: "fail", summary: "first-reason" });
+  assert.equal(await notices(), 0);
+
+  // The count survives a restart.
+  await s.shutdown();
+  s = await open();
+  s.faux.setResponses(Array.from({ length: 12 }, () => fauxAssistantMessage("ok")));
+  await assert.rejects(verify(three, bad), /exited 3/);
+  assert.equal(await notices(), 1);
+  const board = (await s.swarmCall({ action: "read", since: 0 })).content[0].text;
+  assert.match(board, /first-reason/);
+  assert.match(board, /boom-/);
+  assert.equal(s.sent.filter((text) => /failed verification on two commits/.test(text)).length, 1, "the coordinator is woken");
+  await verify(four, { verdict: "fail", summary: "again" });
+  await s.shutdown();
+  s = await open();
+  assert.equal(await notices(), 1, "neither a third failure nor a restart repeats it");
+  assert.match((await status()).content[0].text, new RegExp(`verify fail ${four.slice(0, 12)} by coordinator`));
+
+  // A blind verifier records on the task it was given, and learns nothing about a task from a wrong id.
+  s.faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("swarm", { action: "verify", taskId: "nope", sha: four, verdict: "fail", summary: "x" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(fauxToolCall("swarm", { action: "verify", taskId: "a", sha: four, verdict: "fail", summary: "blind-finding" }), { stopReason: "toolUse" }),
+    ...Array.from({ length: 4 }, () => fauxAssistantMessage("ok"))
+  ]);
+  await s.swarmCall({ action: "add", name: "judge", brief: "verify task a", blind: true });
+  const deadline = Date.now() + 10_000;
+  while ((await task()).verdict.verifier !== "judge" && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual([(await task()).verdict.verifier, (await task()).verdict.summary], ["judge", "blind-finding"]);
+  const results = (await s.tools.swarm_read.execute("id", { action: "transcript", name: "judge" }, undefined, undefined, s.ctx)).content[0].text;
+  assert.match(results, /No task nope/);
+  assert.doesNotMatch(results, /maker/);
+});

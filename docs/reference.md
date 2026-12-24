@@ -292,6 +292,8 @@ After manual removal, ask the coordinator to stop the worker with cleanup to rel
 
 A pass needs at least one check, and every check must exit with 0. A check that changes a tracked file, adds a file that is not ignored, or moves to another commit is refused. Ignored output, such as a build directory or a test cache, is allowed, and the later checks of the same verify see it. The next verify starts from a clean checkout again. The post lists each command with its exit code and time.
 
+Pass `taskId` to record the verdict on a task; `status` then shows its latest verdict on the task line. A pass that a failing check refused is still refused, and is stored as a failure of that task. A cancelled run, an invalid argument or a checkout that could not be prepared stores nothing. After failures on two different commits since the last pass, the coordinator is told once, with both errors, and asked to split the task, change its worker or fix its brief. Nothing is split or reassigned for you. The same commit failing again does not count, and a pass resets the count. The notice obeys the board's usual delivery and survives a restart.
+
 A pass proves only that those commands succeeded, not that they test the right thing. Read which commands ran. An isolated checkout is not a process sandbox: ending a check kills its process group, but a process that detached from the group can keep running. Run only checks you trust.
 
 The board shows one of these for each integration branch:
@@ -345,7 +347,7 @@ Each worker has one board tool, also named `swarm`:
 | `park` | Waits without a time limit until a post names it |
 | `status` | Shows its tasks and the other workers |
 | `task` | Changes the status of its own task |
-| `verify` | Checks a commit |
+| `verify` | Checks a commit, and records the verdict on a task with `taskId` |
 
 A worker can have only one board wait open at a time. A worker that has ended its turn or is parked uses no tokens until it is woken. If a reply is already queued when the worker tries to wait, the wait ends so it can take the reply without showing it twice.
 
