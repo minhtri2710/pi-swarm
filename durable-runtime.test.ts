@@ -4320,3 +4320,75 @@ test("verify runs checks only for a worker that has a shell tool: not for one wi
   assert.equal(existsSync(marker), true, "a worker with bash has its checks run");
   assert.deepEqual((await verdicts()).at(-1), ["runner", "pass", 1]);
 });
+
+test("a reload keeps the workers for the next instance; when none takes the session over they are closed after the grace, and resume later", async (t) => {
+  const { RELOAD_GRACE_MS } = await import("@minhtri2710/pi-durable-shared/reload-grace");
+  const { isOpen } = await import("@minhtri2710/pi-durable-shared/durable-runtime");
+  const { snapshot } = await import("./swarm-state.ts");
+  const dir = mkAgentDir(agentJoin(agentTmp(), "swarm-reload-"));
+  const s = await swarmOn();
+  s.ctx.sessionManager.getSessionDir = () => dir;
+  t.after(async () => { t.mock.timers.reset(); await s.shutdown(); rmAgentDir(dir, { recursive: true, force: true }); });
+  let calls = 0, aborted = 0;
+  const hang = (_context: unknown, options: { signal: AbortSignal }) => new Promise((_resolve, reject) => { calls++; options.signal.addEventListener("abort", () => { aborted++; reject(new Error("aborted")); }, { once: true }); });
+  const until = async (check: () => boolean) => { for (const end = Date.now() + 5000; !check() && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 10)); };
+  s.faux.setResponses([hang, hang] as any);
+  await s.swarmCall({ action: "add", name: "w", brief: "x" });
+  await until(() => calls === 1);
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await s.on.session_shutdown({ reason: "reload" }, s.ctx);
+  await s.on.session_start({}, s.ctx);
+  t.mock.timers.tick(RELOAD_GRACE_MS);
+  assert.ok(isOpen(s.ctx, "pi-swarm", runtime), "a next instance keeps the runtime");
+  assert.equal(aborted, 0, "and its worker goes on");
+  // Pi invalidates the old ctx once the shutdown handlers are done.
+  let stale = false;
+  const retiring = { ...s.ctx, get sessionManager() { if (stale) throw new Error("stale ctx"); return s.ctx.sessionManager; } };
+  await s.on.session_shutdown({ reason: "reload" }, retiring);
+  stale = true;
+  t.mock.timers.tick(RELOAD_GRACE_MS - 1);
+  assert.ok(isOpen(s.ctx, "pi-swarm", runtime), "not before the grace is over");
+  t.mock.timers.tick(1);
+  t.mock.timers.reset();
+  await until(() => !isOpen(s.ctx, "pi-swarm", runtime) && aborted === 1);
+  assert.equal(isOpen(s.ctx, "pi-swarm", runtime), false, "no instance took the session over");
+  assert.equal(aborted, 1, "its worker stopped running");
+  // The swarm is still there for the next instance of the session.
+  await s.on.session_start({}, s.ctx);
+  await until(() => calls === 2);
+  assert.equal(calls, 2, "the worker takes its run up again");
+  assert.deepEqual((await snapshot(await getDurableRuntime(s.ctx, "pi-swarm"))).workers.map((item) => [item.name, item.status]), [["w", "working"]]);
+});
+
+test("an instance that returns after the grace waits for the close in progress", async (t) => {
+  const { RELOAD_GRACE_MS } = await import("@minhtri2710/pi-durable-shared/reload-grace");
+  const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  const { snapshot } = await import("./swarm-state.ts");
+  const dir = mkAgentDir(agentJoin(agentTmp(), "swarm-reload-"));
+  const s = await swarmOn();
+  s.ctx.sessionManager.getSessionDir = () => dir;
+  let release!: () => void, calls = 0;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  t.after(async () => { t.mock.timers.reset(); release(); await s.shutdown(); rmAgentDir(dir, { recursive: true, force: true }); });
+  // This model does not stop when it is aborted, so the close lasts until release.
+  s.faux.setResponses([async () => { calls++; await gate; return fauxAssistantMessage("ok"); }, fauxAssistantMessage("ok")] as any);
+  await s.swarmCall({ action: "add", name: "w", brief: "x" });
+  for (const end = Date.now() + 5000; calls === 0 && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 10));
+  const old = await getDurableRuntime(s.ctx, "pi-swarm");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await s.on.session_shutdown({ reason: "reload" }, s.ctx);
+  t.mock.timers.tick(RELOAD_GRACE_MS);
+  t.mock.timers.reset();
+  let answered = false;
+  const next = s.swarmCall({ action: "wake", wake: "all" }).finally(() => { answered = true; });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(answered, false, "the close is still running");
+  release();
+  await next;
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm");
+  assert.notEqual(runtime, old, "a runtime opened after the close");
+  // The close gives back the session's claim last: taken before that, the new instance's claim would go with it.
+  assert.equal((globalThis as any)[Symbol.for("pi-worker-mcp")].holders.has(`pi-swarm:${s.ctx.sessionManager.getSessionId()}`), true, "the new instance holds the worker connections");
+  assert.deepEqual((await snapshot(runtime)).workers.map((item) => item.name), ["w"]);
+});

@@ -10,6 +10,8 @@ import { closeWorkerHost, configureWorkerHost, holdWorkers, releaseWorkers } fro
 import { selectWorkerTools, WORKER_TOOLS_DESCRIPTION } from "@minhtri2710/pi-durable-shared/worker-tools";
 import { codemodeOf, workerCodemode } from "@minhtri2710/pi-durable-shared/worker-codemode";
 import { guards } from "@minhtri2710/pi-durable-shared/guards-host";
+import { processState } from "@minhtri2710/pi-durable-shared/process-state";
+import { RELOAD_GRACE_MS } from "@minhtri2710/pi-durable-shared/reload-grace";
 import { resolveModel } from "@minhtri2710/pi-durable-shared/model";
 import { modelCooldowns } from "@minhtri2710/pi-durable-shared/cooldowns";
 import { MODEL_THINKING_LEVELS, rankEntries, readLevels, reservePick, resolveLevel, TASK_LEVELS, type LevelEntry, type TaskLevel } from "@minhtri2710/pi-durable-shared/levels";
@@ -295,7 +297,19 @@ const managerSchema = Type.Object({
   force: Type.Optional(Type.Boolean({ description: "stop with cleanup: remove even with uncommitted files or an unmerged branch" }))
 });
 const PLAN_GATE = "pi-swarm-plan-pending";
+/** Per session after a /reload: the timer that closes its runtime unless a next instance takes the session over first. */
+const handoffs = processState("pi-swarm.handoffs", () => new Map<string, ReturnType<typeof setTimeout>>());
+/** Per session: the close that timer started, which an instance arriving late waits for. */
+const closings = processState("pi-swarm.closings", () => new Map<string, Promise<void>>());
+/** Drops the session's reference, so nothing reaches its runtime while it closes, and returns that runtime. */
+function dropSession(id: string) {
+  const ref = refs.get(id), runtime = ref?.value;
+  if (ref) { ref.value = undefined; refs.delete(id); }
+  if (refs.size === 0) guards()?.closed("swarm");
+  return runtime;
+}
 async function ensureRuntime(ctx: ExtensionContext, ref: RuntimeRef) {
+  await closings.get(ctx.sessionManager.getSessionId());
   ref.modelRegistry = ctx.modelRegistry;
   ref.cwd = ctx.cwd;
   // Read every call, as pi-teamwork does: guards installed by a later /reload join a runtime kept open across it. Workers
@@ -372,6 +386,9 @@ export default function (pi: ExtensionAPI) {
   // Each instance takes its session's posts, set wherever it reaches the session, so a reloaded one takes them over.
   const batchSettings = () => ({ compaction: pi.getSettings().compaction as CompactionSettings | undefined, codemode: codemodeOf(pi.getSettings() as CodemodeSettings) });
   const live = (ctx: ExtensionContext) => {
+    const id = ctx.sessionManager.getSessionId();
+    clearTimeout(handoffs.get(id));
+    handoffs.delete(id);
     const ref = refFor(ctx);
     ref.notifyCoordinator = notify;
     ref.flushUsage = () => ref.value ? flushDurableUsage(ref.value, pi, "swarm") : Promise.resolve();
@@ -857,20 +874,32 @@ export default function (pi: ExtensionAPI) {
     void recoverWorkers(ctx, ref).then(() => flushToCoordinator(ref)).catch((error) => { if (ctx.hasUI) ctx.ui.setStatus("pi-swarm", replaceControlCharacters(error instanceof Error ? error.message : String(error))); });
   });
   // The reference is dropped before closing, so nothing reaches a runtime while it closes.
+  // A reload keeps the runtime for the next instance, which `live` shows has come; with none after RELOAD_GRACE_MS it closes as on a quit.
   // The stall timer closes over this module's code: a reload stops it too, and session_start's recoverWorkers starts the new instance's.
   pi.on("session_shutdown", async (event, ctx) => {
     const id = ctx.sessionManager.getSessionId();
     const monitored = refs.get(id);
     if (monitored?.monitor) clearInterval(monitored.monitor);
     if (monitored) { monitored.monitor = undefined; monitored.notifyCoordinator = undefined; stopSwarmStatus(monitored, ctx.hasUI ? ctx.ui : undefined); }
-    const runtimeToFlush = monitored?.value;
+    clearTimeout(handoffs.get(id));
+    handoffs.delete(id);
     if (event.reason !== "reload") {
-      if (monitored) { monitored.value = undefined; refs.delete(id); }
-      if (refs.size === 0) guards()?.closed("swarm");
-      if (runtimeToFlush) await flushDurableUsage(runtimeToFlush, pi, "swarm").catch(() => {});
+      const runtime = dropSession(id);
+      await closings.get(id);
+      if (runtime) await flushDurableUsage(runtime, pi, "swarm").catch(() => {});
       await closeWorkerHost(ctx, "pi-swarm").catch(() => {});
-    } else if (runtimeToFlush) {
-      await flushDurableUsage(runtimeToFlush, pi, "swarm").catch(() => {});
+      return;
     }
+    if (monitored?.value) await flushDurableUsage(monitored.value, pi, "swarm").catch(() => {});
+    // The old ctx is stale by the time it is known that the reload turned this extension off.
+    const dir = ctx.sessionManager.getSessionDir();
+    const owner = { sessionManager: { getSessionId: () => id, getSessionDir: () => dir } } as ExtensionContext;
+    const timer = setTimeout(() => {
+      handoffs.delete(id);
+      dropSession(id);
+      closings.set(id, closeWorkerHost(owner, "pi-swarm").catch(() => {}).finally(() => { closings.delete(id); }));
+    }, RELOAD_GRACE_MS);
+    timer.unref?.();
+    handoffs.set(id, timer);
   });
 }

@@ -382,6 +382,8 @@ The total includes stopped workers.
 
 The board and the conversations are stored in a database next to the session file, readable only by your user. One Pi process at a time can use a session's swarm. With `pi --no-session` nothing is saved.
 
+`/reload` does not interrupt the workers: pi-swarm loads again and takes them over. If the reload turned pi-swarm off, or it is not loaded again within 60 seconds, the workers are closed, as when Pi exits. Nothing is lost: they carry on when pi-swarm is loaded in that session again. If that happens while they are still closing, it waits for the close to end first.
+
 ## Working on pi-swarm
 
 ```sh
