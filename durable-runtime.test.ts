@@ -4238,3 +4238,26 @@ test("with the active preset's hard models out of quota a swarm worker goes on o
     assert.equal((await worker("third")).model, "openai/gpt-5");
   }
 });
+
+test("a blind member's model is an independent one with quota; when every independent one is cooling down, the one back soonest", async (t) => {
+  const { default: swarm } = await import("./index.ts");
+  const { resetModelLoad } = await import("@minhtri2710/pi-durable-shared/levels");
+  const { clearModelCooldowns, demoteModel } = await import("@minhtri2710/pi-durable-shared/cooldowns");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  resetModelLoad(); clearModelCooldowns();
+  const models = [["anthropic", "claude-opus-4"], ["openai", "gpt-5"], ["google", "gemini-2.5-pro"]].map(([provider, id]) => ({ provider: provider!, id: id!, cost: { input: 0, output: 0 } }));
+  const unregister = registerLevelsProvider(() => ({ hard: models.map((model) => ({ model: `${model.provider}/${model.id}` })) }));
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {}, cards: string[] = [];
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  const registry = { getAll: () => models, getAvailable: async () => models, getProvider: () => undefined, find: (provider: string, id: string) => models.find((model) => model.provider === provider && model.id === id), hasConfiguredAuth: () => true };
+  const ui = { setStatus: () => {}, setWidget: () => {}, notify: () => {}, select: async (title: string) => { cards.push(title); return undefined; }, editor: async () => undefined };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: models[0], thinkingLevel: "off", hasUI: true, ui, modelRegistry: registry };
+  t.after(async () => { unregister(); resetModelLoad(); clearModelCooldowns(); await on.session_shutdown({ reason: "quit" }, ctx); });
+  const plan = () => tools.swarm.execute("id", { action: "plan", goal: "g", members: [{ name: "api", brief: "build", model: "anthropic/claude-opus-4" }, { name: "judge", brief: "check", level: "hard", blind: true }] }, undefined, undefined, ctx);
+  demoteModel("openai/gpt-5", "Resets in 1h");
+  await plan();
+  assert.match(cards.at(-1)!, /judge · google\/gemini-2\.5-pro\//);
+  demoteModel("google/gemini-2.5-pro", "Resets in 2h");
+  await plan();
+  assert.match(cards.at(-1)!, /judge · openai\/gpt-5\//);
+});

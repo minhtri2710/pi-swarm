@@ -92,7 +92,7 @@ Names, tools and the number of workers are checked before you see the plan. The 
 
 The cost comes from the coordinator's token guess and each model's price. Members without either are left out, and the plan says so.
 
-A blind verifier with no model of its own avoids the builders' providers and model families. It looks in the levels first (its own level or `hard`, then `medium`), then at any model you are signed in to. If none fits, the plan warns you.
+A blind verifier with no model of its own avoids the builders' providers and model families. It looks in the levels first (its own level or `hard`, then `medium`), then at any model you are signed in to. It takes one that is not cooling down when there is one, else the one that is back soonest. If none fits, the plan warns you.
 
 ### Briefs
 

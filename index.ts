@@ -11,7 +11,8 @@ import { selectWorkerTools, WORKER_TOOLS_DESCRIPTION } from "@minhtri2710/pi-dur
 import { codemodeOf, workerCodemode } from "@minhtri2710/pi-durable-shared/worker-codemode";
 import { guards } from "@minhtri2710/pi-durable-shared/guards-host";
 import { resolveModel } from "@minhtri2710/pi-durable-shared/model";
-import { MODEL_THINKING_LEVELS, readLevels, reservePick, resolveLevel, TASK_LEVELS, type TaskLevel } from "@minhtri2710/pi-durable-shared/levels";
+import { modelCooldowns } from "@minhtri2710/pi-durable-shared/cooldowns";
+import { MODEL_THINKING_LEVELS, rankEntries, readLevels, reservePick, resolveLevel, TASK_LEVELS, type LevelEntry, type TaskLevel } from "@minhtri2710/pi-durable-shared/levels";
 import { plain, trackStatus } from "@minhtri2710/pi-durable-shared/status";
 import { entryText } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { DELEGATION_ROUTING } from "@minhtri2710/pi-durable-shared/delegation-routing";
@@ -502,29 +503,25 @@ export default function (pi: ExtensionAPI) {
             const planBuilderSpecs = chosen.filter((_entry, index) => !params.members![index]!.blind).map((entry) => entry.modelSpec);
             const builderProviders = new Set([...activeBuilderSpecs, ...planBuilderSpecs].map(providerOfSpec));
             const builderFamilies = new Set([...activeBuilderSpecs, ...planBuilderSpecs].map(modelFamily));
-            const levels = readLevels();
+            const levels = readLevels(), cooling = modelCooldowns();
+            const independent = (spec: string) => {
+              const slash = spec.indexOf("/"), found = slash > 0 ? ctx.modelRegistry.find(spec.slice(0, slash), spec.slice(slash + 1)) : undefined;
+              return !!found && ctx.modelRegistry.hasConfiguredAuth(found) && !builderProviders.has(found.provider) && !builderFamilies.has(modelFamily(spec));
+            };
             for (const [index, member] of params.members.entries()) {
               if (!member.blind || member.model) continue;
               const current = chosen[index]!;
               if (!builderProviders.has(current.model.provider) && !builderFamilies.has(modelFamily(current.modelSpec))) continue;
               const primary: TaskLevel = member.level ?? "hard";
-              const levelEntries = [...new Set([...(levels[primary] ?? []), ...(levels.medium ?? [])])];
-              const levelMatch = levelEntries.find((entry) => {
-                const slash = entry.model.indexOf("/");
-                if (slash <= 0) return false;
-                const found = ctx.modelRegistry.find(entry.model.slice(0, slash), entry.model.slice(slash + 1));
-                return !!found && ctx.modelRegistry.hasConfiguredAuth(found) && !builderProviders.has(found.provider) && !builderFamilies.has(modelFamily(entry.model));
-              });
-              if (levelMatch) {
-                chosen[index] = { modelSpec: levelMatch.model, model: resolveModel(ctx.modelRegistry, levelMatch.model), thinking: member.thinking ?? levelMatch.thinking ?? ctx.thinkingLevel ?? "medium", fromLevel: true };
-                hold(index, levelMatch.model);
-                continue;
-              }
-              const other = (await ctx.modelRegistry.getAvailable()).find((candidate) => !builderProviders.has(candidate.provider) && !builderFamilies.has(modelFamily(`${candidate.provider}/${candidate.id}`)));
-              if (!other) continue;
-              const spec = `${other.provider}/${other.id}`;
-              chosen[index] = { modelSpec: spec, model: resolveModel(ctx.modelRegistry, spec), thinking: member.thinking ?? ctx.thinkingLevel ?? "medium", fromLevel: false };
-              hold(index);
+              // Its own level and medium, then any signed-in model; one with quota before one cooling down, the soonest back first.
+              const levelEntries = [primary, "medium" as const].flatMap((level) => rankEntries(levels[level] ?? []));
+              const others: LevelEntry[] = (await ctx.modelRegistry.getAvailable()).map((model) => ({ model: `${model.provider}/${model.id}` }));
+              const candidates = [...levelEntries, ...others].filter((entry) => independent(entry.model));
+              const match = candidates.find((entry) => !cooling.has(entry.model)) ?? candidates.sort((a, b) => cooling.get(a.model)! - cooling.get(b.model)!)[0];
+              if (!match) continue;
+              const fromLevel = levelEntries.includes(match);
+              chosen[index] = { modelSpec: match.model, model: resolveModel(ctx.modelRegistry, match.model), thinking: member.thinking ?? match.thinking ?? ctx.thinkingLevel ?? "medium", fromLevel };
+              hold(index, fromLevel ? match.model : undefined);
             }
             // Pin every member's resolved model and thinking so startBatch never re-resolves level or diverges from the approved card.
             for (let index = 0; index < items.length; index++) {
