@@ -136,6 +136,7 @@ export const stateSchema = Type.Object({
   sources: Type.Optional(Type.Array(postSourceSchema, { maxItems: 32, description: "post, verify: structured evidence citations" })),
   sha: Type.Optional(shaSchema),
   verdict: Type.Optional(verdictSchema),
+  failedTaskIds: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 48 }), { maxItems: 200, description: "verify with verdict fail and the taskId of a task with parts: the parts that are at fault; they are reopened and their owners told the error, once per task until it passes" })),
   checks: Type.Optional(
     Type.Array(Type.String({ minLength: 1, maxLength: 500 }), {
       maxItems: 8,

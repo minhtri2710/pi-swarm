@@ -4104,3 +4104,84 @@ test("both callers meet the rules of done, and only a pass on the integration he
   await verify(head, "fail");
   assert.deepEqual(await statuses(), { p: "open", c1: "done", c2: "done", d: "open" });
 });
+
+test("a failed merge sends the named parts back once, then asks for the user", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const { writeFileSync } = await import("node:fs");
+  const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  const root = mkAgentDir(agentJoin(agentTmp(), "swarm-repair-"));
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...args], { cwd: root, encoding: "utf8" }).trim();
+  const merge = (name: string) => { writeFileSync(agentJoin(root, name), name); git("add", name); git("commit", "-qm", name); return git("rev-parse", "HEAD"); };
+  git("init", "-q", "-b", "main"); git("commit", "-q", "--allow-empty", "-m", "base"); git("switch", "-qc", "swarm/integration");
+  const session = `disk-${crypto.randomUUID()}`, dir = agentJoin(root, ".git", "session");
+  const open = async () => {
+    const opened = await swarmOn(session, root);
+    opened.ctx.sessionManager.getSessionDir = () => dir;
+    opened.faux.setResponses(Array.from({ length: 40 }, () => fauxAssistantMessage("ok")));
+    return opened;
+  };
+  let s = await open();
+  t.after(async () => { await s.shutdown(); rmAgentDir(root, { recursive: true, force: true }); });
+  await s.swarmCall({ action: "add", name: "maker", brief: "build" });
+  await s.swarmCall({ action: "add", name: "other", brief: "build" });
+  await s.swarmCall({ action: "integrate" });
+  await s.swarmCall({ action: "overview", title: "T", goal: "g", groups: [{ id: "g", title: "G" }] });
+  const set = (...items: object[]) => s.swarmCall({ action: "task", items });
+  await set({ id: "p", group: "g", title: "P", owner: "maker" }, { id: "c1", group: "g", title: "C1", owner: "maker", parent: "p" }, { id: "c2", group: "g", title: "C2", owner: "other", parent: "p" });
+  const read = async (params: object) => (await s.tools.swarm_read.execute("id", params, undefined, undefined, s.ctx));
+  const statuses = async () => Object.fromEntries((await read({ action: "status" })).details.tasks.map((task: any) => [task.id, task.status]));
+  const board = async () => (await s.swarmCall({ action: "read", since: 0 })).content[0].text as string;
+  const count = (text: string, part: string) => text.split(part).length - 1;
+  const woken = async (name: string) => count((await read({ action: "transcript", name })).content[0].text, "Sent back:");
+  const until = async (done: () => Promise<boolean>) => { const deadline = Date.now() + 10_000; while (!await done() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10)); };
+  const verify = async (sha: string, args: object) => (await s.swarmCall({ action: "verify", taskId: "p", sha, summary: "looked", checks: ["true"], ...args })).content[0].text as string;
+  const broken = { verdict: "pass", checks: ["echo boom-$((40+2)); test -f fixed"] };
+  const done = () => set({ id: "c1", status: "done" }, { id: "c2", status: "done" });
+
+  await done();
+  const merged = merge("merged");
+  await assert.rejects(verify(merged, broken), /exited 1/);
+  await assert.rejects(verify(merged, broken), /exited 1/);
+  assert.equal(count(await board(), "nothing was sent back"), 1, "the coordinator is asked once per commit");
+  assert.match(await board(), /nothing was sent back[^]*among c1, c2[^]*boom-42/);
+  assert.deepEqual(await statuses(), { p: "open", c1: "done", c2: "done" });
+  await assert.rejects(verify(merged, { verdict: "fail", failedTaskIds: ["p"] }), { message: "No part p of task p" });
+  await assert.rejects(verify(merged, { failedTaskIds: ["c1"], verdict: "pass" }), /failedTaskIds needs verdict: 'fail'/);
+
+  assert.match(await verify(merged, { verdict: "fail", checks: undefined, summary: "c1 lacks the file", failedTaskIds: ["c1"] }), /Sent back for repair: c1\./);
+  assert.deepEqual(await statuses(), { p: "open", c1: "open", c2: "done" });
+  await until(async () => await woken("maker") > 0);
+  assert.deepEqual([await woken("maker"), await woken("other")], [1, 0]);
+  assert.match(await board(), /@maker tasks:[^]*Sent back:[^]*boom-42[^]*c1 lacks the file/, "the error of the check, not only the naming call");
+
+  await s.shutdown();
+  s = await open();
+  await done();
+  const again = merge("again");
+  await assert.rejects(verify(again, broken), /exited 1/);
+  assert.match(await verify(again, { verdict: "fail", failedTaskIds: ["c2"] }), /No part was sent back\./);
+  const third = merge("third");
+  await assert.rejects(verify(third, broken), /exited 1/);
+  assert.equal(count(await board(), "stop and ask the user"), 1);
+  assert.match(await board(), new RegExp(`stop and ask the user[^]*${merged.slice(0, 12)}[^]*${again.slice(0, 12)}`));
+  assert.equal(count(await board(), "failed verification on two commits"), 0, "a parent gets one notice, not both");
+  assert.deepEqual([await woken("maker"), await woken("other")], [1, 0]);
+  assert.deepEqual(await statuses(), { p: "open", c1: "done", c2: "done" });
+
+  const fixed = merge("fixed");
+  assert.doesNotMatch(await verify(fixed, broken), /does not prove/);
+  await set({ id: "p", status: "done" });
+
+  // The pass cleared the round, so a later failure has its own; a stopped owner is reported.
+  await s.swarmCall({ action: "stop", name: "other" });
+  git("rm", "-q", "fixed"); git("commit", "-qm", "regressed");
+  const regressed = git("rev-parse", "HEAD");
+  assert.match(await verify(regressed, { verdict: "fail", checks: ["test -f fixed"], failedTaskIds: ["c2"] }), /Sent back for repair: c2\./);
+  assert.match(await board(), /Task c2 was sent back, but its owner other is stopped\. Reassign it[^]*test -f fixed: exit 1/);
+  assert.deepEqual(await statuses(), { p: "open", c1: "done", c2: "open" });
+  await set({ id: "c2", status: "done", owner: "maker" });
+  await verify(merge("fixed"), broken);
+  await set({ id: "p", status: "done" });
+  await until(async () => (await read({ action: "status" })).details.workers.every((worker: any) => worker.status !== "working"));
+  await s.swarmCall({ action: "finish" });
+});

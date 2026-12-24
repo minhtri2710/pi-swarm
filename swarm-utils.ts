@@ -705,7 +705,9 @@ export type TaskStatus = (typeof TASK_STATUSES)[number];
 /** A verify of a task: the commit judged and, on a failure, what failed. */
 export type TaskVerdict = { sha: string; verdict: "pass" | "fail"; verifier: string; at: string; command?: string; exitCode?: number | null; outputTail?: string; summary?: string };
 /** One unit of work in a group of the overview, owned by the worker `owner` (by name). */
-export type SwarmTask = { id: string; title: string; group: string; owner: string; status: TaskStatus; required: boolean; dependsOn?: string[]; parent?: string; doneAt?: string; proven?: boolean; verdict?: TaskVerdict; failures?: TaskVerdict[] };
+export type SwarmTask = { id: string; title: string; group: string; owner: string; status: TaskStatus; required: boolean; dependsOn?: string[]; parent?: string; doneAt?: string; proven?: boolean; verdict?: TaskVerdict; failures?: TaskVerdict[]; repair?: RepairRound };
+/** The one repair round of a task with parts: the failure that sent parts back, and whether the coordinator was told it failed again. */
+export type RepairRound = { failure: TaskVerdict; reported?: boolean };
 const MAX_GROUPS = 12;
 const MAX_TASKS = 200;
 const clean = (value: unknown, name: string) => {
@@ -742,7 +744,7 @@ export function overviewOf(spec: OverviewSpec | undefined, tasks: readonly Swarm
 export const openRequiredTasks = (state: { tasks?: readonly SwarmTask[] }): SwarmTask[] => (state.tasks ?? []).filter((task) => task.required && task.status !== "done");
 /** A task as one line: its id, group, status and owner, its title, then `optional`, the tasks it comes after and the task it is part of. */
 export const taskLine = (task: SwarmTask) => `${task.id} · ${task.group} · ${task.status} · @${task.owner} · ${task.title}${task.required ? "" : " · optional"}${task.dependsOn?.length ? ` · after ${task.dependsOn.join(", ")}` : ""}${task.parent ? ` · part of ${task.parent}` : ""}${task.verdict ? ` · verify ${task.verdict.verdict} ${task.verdict.sha.slice(0, 12)} by ${task.verdict.verifier}` : ""}`;
-const partsOf = (tasks: readonly SwarmTask[], id: string) => tasks.filter((task) => task.parent === id);
+export const partsOf = (tasks: readonly SwarmTask[], id: string) => tasks.filter((task) => task.parent === id);
 /**
  * The rules of `done`, run over the whole list by every write of a task, inside its commit. A task is done only when the
  * tasks it comes after and its parts are done, and one with parts only once `proven` by a pass of its own; a new or
@@ -792,12 +794,44 @@ export function judgeTask(task: SwarmTask, verdict: TaskVerdict): string | undef
   const failures = [...counted.map((failure) => ({ ...failure })), { ...verdict }];
   task.failures = failures;
   if (failures.length < 2) return;
-  const errors = failures.map((failure, index) => [
-    `${index + 1}. ${failure.sha.slice(0, 12)} by ${failure.verifier}`,
-    ...(failure.command ? [`${failure.command.slice(0, 200)}: ${failure.exitCode === null ? "killed" : `exit ${failure.exitCode}`}`, failure.outputTail?.slice(-1_500) ?? ""] : []),
-    ...(failure.summary ? [failure.summary] : []),
-  ].filter(Boolean).join("\n"));
-  return `@coordinator Task ${task.id} (@${task.owner}) failed verification on two commits since its last pass. Split the task, change its worker, or fix its brief.\n${errors.join("\n")}`;
+  return `@coordinator Task ${task.id} (@${task.owner}) failed verification on two commits since its last pass. Split the task, change its worker, or fix its brief.\n${failureList(failures)}`;
+}
+const failureList = (failures: readonly TaskVerdict[]) => failures.map((failure, index) => `${index + 1}. ${failureText(failure)}`).join("\n");
+/** What a failed verify found: the commit, who judged it, the check that failed with the end of its output, and the summary. */
+export const failureText = (failure: TaskVerdict) => [
+  `${failure.sha.slice(0, 12)} by ${failure.verifier}`,
+  ...(failure.command ? [`${failure.command.slice(0, 200)}: ${failure.exitCode === null ? "killed" : `exit ${failure.exitCode}`}`, failure.outputTail?.slice(-1_500) ?? ""] : []),
+  // Cut so two failures and their headers always fit one post.
+  ...(failure.summary ? [failure.summary.slice(0, 1_500)] : []),
+].filter(Boolean).join("\n");
+/**
+ * What a failed verify of a task with parts does, on top of `judgeTask`; it takes the place of that notice. The first
+ * failure of the finished parts sends the `named` ones back, once: it sets their status to `open` and returns them.
+ * With none named, nothing is guessed: the coordinator is asked to name them, once per commit. A failure after the
+ * round, on a commit other than the one that started it, sends nothing back and tells the coordinator once to ask the user. Returns undefined when this is no event of
+ * a round: no parts, or parts that were not all done when the checks began (`since`) and no round yet.
+ */
+export function repairRound(tasks: readonly SwarmTask[], id: string, verdict: TaskVerdict, previous: TaskVerdict | undefined, since: string, named: readonly string[]): { sentBack: SwarmTask[]; error?: TaskVerdict; notice?: string } | undefined {
+  const task = tasks.find((item) => item.id === id)!, parts = partsOf(tasks, id);
+  if (verdict.verdict !== "fail" || !parts.length) return;
+  const finished = parts.every((part) => part.status === "done" && (part.doneAt ?? "") <= since);
+  if (task.repair) {
+    if (!finished || task.repair.reported || verdict.sha === task.repair.failure.sha) return { sentBack: [] };
+    task.repair = { failure: { ...task.repair.failure }, reported: true };
+    return { sentBack: [], notice: `@coordinator Task ${id} failed verification again after its one repair round. Nothing more is sent back: stop and ask the user how to proceed.\n${failureList([task.repair.failure, verdict])}` };
+  }
+  if (!finished) return;
+  const sentBack = parts.filter((part) => named.includes(part.id));
+  if (!sentBack.length) {
+    if (previous?.verdict === "fail" && previous.sha === verdict.sha && parts.every((part) => (part.doneAt ?? "") <= previous.at)) return { sentBack };
+    return { sentBack, notice: `@coordinator Task ${id} failed verification with all its parts done, and nothing was sent back. Find the faulty ones among ${parts.map((part) => part.id).join(", ")} and verify taskId ${id} as fail with failedTaskIds naming them.\n${failureText(verdict)}` };
+  }
+  for (const part of sentBack) part.status = "open";
+  // Naming the parts in a second call runs no check, so the one that failed this commit is still the error.
+  const earlier = !verdict.command && previous?.verdict === "fail" && previous.sha === verdict.sha ? previous : undefined;
+  const error = { ...verdict, ...(earlier?.command ? { command: earlier.command, exitCode: earlier.exitCode, outputTail: earlier.outputTail } : {}) };
+  task.repair = { failure: error };
+  return { sentBack, error };
 }
 /**
  * The task list after the coordinator's `items`: an item with a known id changes only the fields it gives; a new id needs

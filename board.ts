@@ -16,6 +16,9 @@ import {
   boardView,
   reaches,
   judgeTask,
+  failureText,
+  partsOf,
+  repairRound,
   openRequiredTasks,
   settleTasks,
   taskPosts,
@@ -710,7 +713,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
   return { kind: "sleep", checkpoint: { cursor }, signals: [BoardPosted.key("board")], until: api.now() + waitMs(args.timeoutMs) };
 }
 /** What `verify` takes from either tool's arguments. */
-type VerifyArgs = { taskId?: string; sha?: string; verdict?: "pass" | "fail"; summary?: string; text?: string; sources?: PostSource[]; repo?: string; checks?: string[] };
+type VerifyArgs = { taskId?: string; sha?: string; verdict?: "pass" | "fail"; summary?: string; text?: string; sources?: PostSource[]; repo?: string; checks?: string[]; failedTaskIds?: string[] };
 /** The most check commands one verify runs. */
 const MAX_CHECKS = 8;
 /** A check's line in the verify post; `CHECK_LINE_ROOM` bounds what its exit code and duration add. */
@@ -744,6 +747,12 @@ export async function verifyCommit(runtime: DurableRuntime, input: { ref?: Runti
   const state = await snapshot(runtime);
   // Names no other task or owner: a blind verifier learns only about the id it gave.
   if (args.taskId !== undefined && !state.tasks?.some((task) => task.id === args.taskId)) throw new Error(`No task ${args.taskId}`);
+  const named = args.failedTaskIds ?? [];
+  if (named.length) {
+    if (args.verdict !== "fail" || args.taskId === undefined) throw new Error("failedTaskIds needs verdict: 'fail' and the taskId of the task whose parts failed");
+    const parts = partsOf(state.tasks!, args.taskId), stray = named.find((id) => !parts.some((part) => part.id === id));
+    if (stray !== undefined) throw new Error(`No part ${stray} of task ${args.taskId}`);
+  }
   const repo = await verifyRepo(state, input, signal);
   const gitDir = await gitDirOf(repo, signal), sha = await resolveCommit(repo, short, signal);
   const since = new Date().toISOString();
@@ -756,23 +765,33 @@ export async function verifyCommit(runtime: DurableRuntime, input: { ref?: Runti
     ...(args.verdict === "fail" ? { summary: summary.slice(0, 500) } : {}),
   };
   // Set before the pass is judged; a failure proves nothing wherever it ran.
-  let atHead = false, unproven: string | undefined;
+  let atHead = false, unproven: string | undefined, sentBack: string[] = [], restart = false;
   // The notice enters the outbox in the commit that stores the failure, so a restart neither loses nor repeats it.
   const judge = (doc: SwarmState) => {
     const task = doc.tasks?.find((item) => item.id === args.taskId);
     if (!task) throw new Error(`No task ${args.taskId}`);
-    const notice = judgeTask(task, judged);
-    if (notice) doc.taskNotices = [...detached(doc.taskNotices ?? []), { id: randomUUID(), text: notice, author: "monitor" }];
+    const previous = task.verdict && detached(task.verdict), failedTwice = judgeTask(task, judged);
     const before = detached(doc.tasks!);
+    const round = repairRound(doc.tasks!, task.id, judged, previous, since, named);
+    const sent = round?.sentBack ?? [];
+    sentBack = sent.map((part) => part.id);
+    const notices = [round ? round.notice : failedTwice], error = round?.error ?? judged;
+    // A part whose owner is gone would wait forever: the coordinator hears it with the error its next owner needs.
+    for (const part of sent) if (!doc.workers.some((worker) => worker.name.toLowerCase() === part.owner.toLowerCase() && worker.status !== "stopped"))
+      notices.push(`@coordinator Task ${part.id} was sent back, but its owner ${part.owner} is stopped. Reassign it and give the new owner this failure of task ${task.id}:\n${failureText(error)}`);
+    for (const text of notices) if (text) doc.taskNotices = [...detached(doc.taskNotices ?? []), { id: randomUUID(), text, author: "monitor" }];
     unproven = judged.verdict === "pass" ? unprovenBy(doc.tasks!, task.id, since, atHead) : undefined;
     if (judged.verdict === "fail") delete task.proven;
-    else if (!unproven) task.proven = true;
-    tellReopened(doc, settleTasks(before, doc.tasks!, new Set()));
+    else if (!unproven) { task.proven = true; delete task.repair; }
+    const reopened = settleTasks(before, doc.tasks!, new Set());
+    restart = sent.length + reopened.length > 0;
+    tellReopened(doc, [...sent, ...reopened], sent.length ? { parts: sent, note: `Sent back: the merged result of task ${task.id} failed verification.\n${failureText(error)}` } : undefined);
   };
   if (args.verdict === "pass" && failed) {
     if (args.taskId !== undefined) {
       await runtime.harness.commit(async (tx) => judge(await tx.doc(Swarm)), BACKGROUND_CONTEXT);
       await deliverTaskNotices(runtime, input.ref);
+      if (restart && input.ref) ensureMonitor(input.ref);
     }
     throw new Error(`A pass needs every check to exit 0: ${failed.command} exited ${failed.exitCode ?? "by a signal or the timeout"} after ${failed.durationMs} ms${args.taskId === undefined ? "" : `; recorded as a failure of task ${args.taskId}`}\n${failed.outputTail}`);
   }
@@ -791,18 +810,26 @@ export async function verifyCommit(runtime: DurableRuntime, input: { ref?: Runti
     verification: { gitDir, repo, summary, ...(branch ? { branch } : {}), ...(checks.length ? { checks } : {}) }
   }, args.taskId === undefined ? undefined : { apply: judge });
   if (args.taskId !== undefined) await deliverTaskNotices(runtime, input.ref);
+  if (restart && input.ref) ensureMonitor(input.ref);
   const status = integration ? verificationStatus(integration, head, (await snapshot(runtime)).verifications) : undefined;
   const ran = checks.map((check) => `${check.command} (exit ${check.exitCode ?? "killed"}, ${check.durationMs} ms)`).join("; ");
   return {
     ...posted,
     status,
     output: `Recorded verification ${posted.verification?.id ?? ""} (${args.verdict}${ran ? `; ran ${ran}` : ""}) of ${
-      repoName(repo)}${branch ? ` ${branch}` : ""} at ${sha}${args.taskId === undefined ? "" : ` for task ${args.taskId}`} as #${posted.message.seq}.${unproven ? ` It does not prove task ${args.taskId} as the whole of its parts: ${unproven}.` : ""}${status ? ` ${verificationBadge(status)}` : ""}`
+      repoName(repo)}${branch ? ` ${branch}` : ""} at ${sha}${args.taskId === undefined ? "" : ` for task ${args.taskId}`} as #${posted.message.seq}.${unproven ? ` It does not prove task ${args.taskId} as the whole of its parts: ${unproven}.` : ""}${sentBack.length ? ` Sent back for repair: ${sentBack.join(", ")}.` : named.length ? " No part was sent back." : ""}${status ? ` ${verificationBadge(status)}` : ""}`
   };
 }
-/** Puts what the owners of tasks a write reopened are told into the outbox, in the commit that reopened them. */
-function tellReopened(doc: SwarmState, reopened: readonly SwarmTask[]) {
-  if (reopened.length) doc.taskNotices = [...detached(doc.taskNotices ?? []), ...taskPosts(reopened, MAX_POST_LENGTH).map(({ text }) => ({ id: randomUUID(), text, author: "monitor" as const }))];
+/**
+ * Puts what the owners of tasks a write reopened are told into the outbox, in the commit that reopened them. The owner
+ * of one of `failed.parts` gets `failed.note` in the same post, so it is woken once.
+ */
+function tellReopened(doc: SwarmState, reopened: readonly SwarmTask[], failed?: { parts: readonly SwarmTask[]; note: string }) {
+  if (!reopened.length) return;
+  const owed = new Set(failed?.parts.map((part) => part.owner));
+  const posts = taskPosts(reopened, MAX_POST_LENGTH - (failed ? failed.note.length + 1 : 0))
+    .map(({ owner, text }) => ({ id: randomUUID(), text: owed.delete(owner) ? `${text}\n${failed!.note}` : text, author: "monitor" as const }));
+  doc.taskNotices = [...detached(doc.taskNotices ?? []), ...posts];
 }
 /** The repository a verify is about, as `verifyCommit` says. */
 async function verifyRepo(state: Readonly<SwarmState>, input: { home: string; cwd?: string; args: VerifyArgs }, signal?: AbortSignal): Promise<string> {
