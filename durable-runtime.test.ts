@@ -4398,3 +4398,19 @@ test("an instance that returns after the grace waits for the close in progress",
   assert.equal((globalThis as any)[Symbol.for("pi-worker-mcp")].holders.has(`pi-swarm:${s.ctx.sessionManager.getSessionId()}`), true, "the new instance holds the worker connections");
   assert.deepEqual((await snapshot(runtime)).workers.map((item) => item.name), ["w"]);
 });
+test("a quit during a reload's usage flush leaves no close pending", async (t) => {
+  const s = await swarmOn();
+  t.after(() => s.shutdown());
+  await s.swarmCall({ action: "wake", wake: "all" });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm"), usage = runtime.harness.usage.bind(runtime.harness);
+  let release!: () => void, held = 0;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  // Only the reload's flush, the first to ask, is held.
+  runtime.harness.usage = async (context: any) => { if (held++ === 0) await gate; return usage(context); };
+  const reload = s.on.session_shutdown({ reason: "reload" }, s.ctx);
+  await s.on.session_shutdown({ reason: "quit" }, s.ctx);
+  release();
+  await reload;
+  assert.equal(held > 0, true, "the reload's flush was held");
+  assert.equal((globalThis as any)[Symbol.for("pi-swarm.handoffs")].has(s.ctx.sessionManager.getSessionId()), false, "no timer is left to close a session that already quit");
+});

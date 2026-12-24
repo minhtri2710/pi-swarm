@@ -895,8 +895,8 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     retired = true;
-    if (monitored?.value) await flushDurableUsage(monitored.value, pi, "swarm").catch(() => {});
     // The old ctx is stale by the time it is known that the reload turned this extension off.
+    // Armed before the flush is awaited, so a quit or another shutdown during it finds the timer and cancels it.
     const dir = ctx.sessionManager.getSessionDir();
     const owner = { sessionManager: { getSessionId: () => id, getSessionDir: () => dir } } as ExtensionContext;
     const timer = setTimeout(() => {
@@ -906,5 +906,6 @@ export default function (pi: ExtensionAPI) {
     }, RELOAD_GRACE_MS);
     timer.unref?.();
     handoffs.set(id, timer);
+    if (monitored?.value) await flushDurableUsage(monitored.value, pi, "swarm").catch(() => {});
   });
 }
