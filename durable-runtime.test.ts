@@ -4544,3 +4544,47 @@ test("a stall note on one worker waits for that worker's branch, once, while a n
     assert.equal(got("Scout is looping"), 1, "arrives once after the return");
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });
+
+test("each stall note on a worker of another branch is posted once and arrives once after the return: an escalation after its reminder, and a stall beside a held failure notice", async () => {
+  const { default: swarm } = await import("./index.ts"); const { Swarm, snapshot } = await import("./swarm-state.ts"); const { appendMessage, refFor, stallTick } = await import("./board.ts");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  // Scout was asked on branch b and Other on c, where the session is; the coordinator has asked Scout something it never answered.
+  const scene = async (status: "waiting" | "failed", run: (at: { runtime: any; ref: any; ticks: (count: number) => Promise<void>; got: (text: string) => number; count: (text: string) => Promise<number>; back: () => Promise<void> }) => Promise<void>) => {
+    const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
+    swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
+    const parents: Record<string, string | null> = { a: null, b: "a", c: "a" }, session = "memory-" + crypto.randomUUID();
+    let leaf = "c";
+    const ctx = { ...context(session), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, sessionManager: {
+      getSessionId: () => session, getSessionDir: () => "", getLeafId: () => leaf, getEntry: (id: string) => id in parents ? { id } : undefined,
+      getBranch: () => { const path: { id: string }[] = []; for (let id: string | null = leaf; id; id = parents[id]!) path.unshift({ id }); return path; },
+    } };
+    await tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
+    const runtime = await getDurableRuntime(ctx, "pi-swarm"), ref = refFor(ctx);
+    try {
+      await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push(
+        { id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: 0, submissionId: 0, status, joined: 0, anchor: "b" },
+        { id: "w2", name: "Other", model: "m", thinking: "off", brief: "b", conversationId: 0, submissionId: 0, status: "waiting", joined: 0, anchor: "c" }); }, BACKGROUND_CONTEXT);
+      await appendMessage(runtime, "coordinator", "@Scout what did you find?");
+      await run({ runtime, ref, got: (text) => sent.filter((item) => item.includes(text)).length,
+        ticks: async (count) => { for (let tick = 0; tick < count; tick++) { await stallTick(ref); await ref.flushing; } },
+        count: async (text) => (await snapshot(runtime)).messages.filter((message) => message.text.includes(text)).length,
+        back: async () => { leaf = "b"; await on.session_tree({}, ctx); await on.agent_settled({}, ctx); } });
+    } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+  };
+  await scene("waiting", async ({ ticks, got, count, back }) => {
+    // Ticks enough for the reminder and its escalation, and a few more.
+    await ticks(7);
+    assert.deepEqual([await count("@Scout [stall] #1 names you"), await count("Scout was reminded of #1")], [1, 1], "the reminder does not stand in for the escalation, which is posted once");
+    assert.equal(got("Scout was reminded"), 0, "held: Scout belongs to another branch");
+    await back();
+    assert.equal(got("Scout was reminded"), 1);
+  });
+  await scene("failed", async ({ runtime, ref, ticks, got, count, back }) => {
+    await appendMessage(runtime, "monitor", "@coordinator [failed] Scout gave up", undefined, { about: "Scout" });
+    await ticks(1);
+    assert.equal(await count("Scout failed and never answered #1"), 1, "a held failure notice does not use up a different note on the same worker");
+    assert.deepEqual([got("Scout gave up"), got("never answered")], [0, 0]);
+    await back();
+    assert.deepEqual([got("Scout gave up"), got("never answered")], [1, 1]);
+  });
+});

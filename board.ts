@@ -169,9 +169,9 @@ export async function stallTick(ref: RuntimeRef) {
   ref.stall = step.history;
   if (step.dormant) { if (ref.monitor) clearInterval(ref.monitor); ref.monitor = undefined; return; }
   if (!step.post) return;
-  // One note on a worker waits for its branch at a time: the next tick's would only wait beside it.
-  const about = step.post.about?.toLowerCase(), waits = heldIn(ref, state.workers);
-  if (about && state.messages.some((message) => message.workerId === "monitor" && message.about?.toLowerCase() === about && !isSeen(ref, state, message.seq) && waits(message))) return;
+  // The same note already waits for its branch: a repeat would only wait beside it.
+  const { text } = step.post;
+  if (duePosts(ref, state).held.some((message) => message.workerId === "monitor" && message.text === text)) return;
   await boardPost(ref, runtime, "monitor", step.post.text, step.post.about);
 }
 /**
