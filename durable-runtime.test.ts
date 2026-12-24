@@ -13,6 +13,15 @@ const AGENT_DIR = mkAgentDir(agentJoin(agentTmp(), "agent-dir-"));
 process.env.PI_CODING_AGENT_DIR = AGENT_DIR;
 process.once("exit", () => rmAgentDir(AGENT_DIR, { recursive: true, force: true }));
 
+/** Pi's own session tree, in memory: b and c both follow a, and the session is on c. manager.branch(id) moves it, as /tree does. */
+async function sessionTree(sessionId: string, dir = "") {
+  const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+  const tree = SessionManager.inMemory();
+  const a = tree.appendCustomEntry("test"), b = tree.appendCustomEntry("test");
+  tree.branch(a);
+  const c = tree.appendCustomEntry("test");
+  return { a, b, c, manager: Object.assign(tree, { getSessionId: () => sessionId, getSessionDir: () => dir }) };
+}
 const abortableHang = (_c: unknown, options?: { signal?: AbortSignal }) => new Promise((_resolve, reject) => {
   if (options?.signal?.aborted) { reject(new Error("aborted")); return; }
   options?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
@@ -4420,26 +4429,23 @@ test("after /tree a worker's posts wait for the branch its work was asked on: he
   const { appendMessage, boardPost, refFor } = await import("./board.ts"); const { snapshot } = await import("./swarm-state.ts");
   const s = await swarmOn();
   t.after(() => s.shutdown());
-  // A session tree: b and c both follow a; the session is on the branch that ends at leaf.
-  const parents: Record<string, string | null> = { a: null, b: "a", c: "a" }, notes: string[] = [];
-  let leaf = "b", idle = true, bar: string | undefined;
-  Object.assign(s.ctx.sessionManager, {
-    getLeafId: () => leaf, getEntry: (id: string) => id in parents ? { id } : undefined, getEntries: () => [],
-    getBranch: () => { const path: { id: string }[] = []; for (let id: string | null = leaf; id; id = parents[id]!) path.unshift({ id }); return path; },
-  });
+  const tree = await sessionTree(s.ctx.sessionManager.getSessionId()), notes: string[] = [];
+  tree.manager.branch(tree.b);
+  s.ctx.sessionManager = tree.manager;
+  let idle = true, bar: string | undefined;
   Object.assign(s.ctx, { isIdle: () => idle, hasUI: true, ui: { setStatus: (_key: string, text?: string) => { bar = text; }, setWidget: () => {}, notify: (text: string) => notes.push(text) } });
-  const moveTo = async (id: string) => { leaf = id; await s.on.session_tree({}, s.ctx); };
+  const moveTo = async (id: string) => { tree.manager.branch(id); await s.on.session_tree({}, s.ctx); };
   s.faux.setResponses(Array.from({ length: 20 }, () => fauxAssistantMessage("ok")));
   await s.swarmCall({ action: "add", name: "w", brief: "x" });
   const runtime = await getDurableRuntime(s.ctx, "pi-swarm"), ref = refFor(s.ctx);
   const state = () => snapshot(runtime), worker = async (name: string) => (await state()).workers.find((item) => item.name === name)!;
   const post = async (author: string, text: string) => { const { message } = await appendMessage(runtime, author, text); await s.on.agent_settled({}, s.ctx); return message.seq; };
   const got = (text: string) => s.sent.filter((item) => item.includes(text)).length;
-  assert.equal((await worker("w")).anchor, "b", "a worker is anchored where it was added");
+  assert.equal((await worker("w")).anchor, tree.b, "a worker is anchored where it was added");
   await post("w", "@coordinator first");
   assert.equal(got("first"), 1, "on its branch a post is sent as before");
 
-  await moveTo("c");
+  await moveTo(tree.c);
   const second = await post("w", "@coordinator second");
   assert.equal(got("second"), 0, "held on another branch");
   assert.equal(notes.length, 1);
@@ -4474,7 +4480,7 @@ test("after /tree a worker's posts wait for the branch its work was asked on: he
 
   // Back on its branch while Pi is not idle (a /tree still writing its summary): sent once Pi is idle, with no event to say so.
   idle = false;
-  await moveTo("b");
+  await moveTo(tree.b);
   assert.equal(got("second"), 0);
   idle = true;
   for (const end = Date.now() + 5000; !got("second") && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 20));
@@ -4487,10 +4493,10 @@ test("after /tree a worker's posts wait for the branch its work was asked on: he
 
   // The coordinator asking a worker for more moves its anchor here; a user's post does not.
   await s.swarmCall({ action: "post", text: "@v go on" });
-  assert.deepEqual([(await worker("v")).anchor, (await worker("w")).anchor], ["b", "b"]);
-  await moveTo("c");
+  assert.deepEqual([(await worker("v")).anchor, (await worker("w")).anchor], [tree.b, tree.b]);
+  await moveTo(tree.c);
   await boardPost(ref, runtime, "user", "@v a word from the user");
-  assert.equal((await worker("v")).anchor, "b");
+  assert.equal((await worker("v")).anchor, tree.b);
   await post("v", "@coordinator fourth");
   assert.equal(got("fourth"), 0, "its answer now belongs to the branch it was asked on");
   assert.equal(notes.length, 2, "told again when posts start to wait anew");
@@ -4507,13 +4513,8 @@ test("a stall note on one worker waits for that worker's branch, once, while a n
   const faux = fauxProvider(), model = faux.getModel();
   const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
-  // A session tree: b and c both follow a; the session is on c.
-  const parents: Record<string, string | null> = { a: null, b: "a", c: "a" }, session = "memory-" + crypto.randomUUID();
-  let leaf = "c";
-  const ctx = { ...context(session), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, sessionManager: {
-    getSessionId: () => session, getSessionDir: () => "", getLeafId: () => leaf, getEntry: (id: string) => id in parents ? { id } : undefined,
-    getBranch: () => { const path: { id: string }[] = []; for (let id: string | null = leaf; id; id = parents[id]!) path.unshift({ id }); return path; },
-  } };
+  const tree = await sessionTree("memory-" + crypto.randomUUID());
+  const ctx = { ...context(""), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, sessionManager: tree.manager };
   await tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
   const runtime = await getDurableRuntime(ctx, "pi-swarm"), ref = refFor(ctx);
   const got = (text: string) => sent.filter((item) => item.includes(text)).length;
@@ -4523,8 +4524,8 @@ test("a stall note on one worker waits for that worker's branch, once, while a n
     const worker = await runtime.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [board] } }, BACKGROUND_CONTEXT);
     // Scout was asked on branch b; Other belongs to c.
     await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push(
-      { id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting", joined: 0, anchor: "b" },
-      { id: "w2", name: "Other", model: "m", thinking: "off", brief: "b", conversationId: 0, submissionId: 0, status: "waiting", joined: 0, anchor: "c" }); }, BACKGROUND_CONTEXT);
+      { id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting", joined: 0, anchor: tree.b },
+      { id: "w2", name: "Other", model: "m", thinking: "off", brief: "b", conversationId: 0, submissionId: 0, status: "waiting", joined: 0, anchor: tree.c }); }, BACKGROUND_CONTEXT);
     await stallTick(ref);
     await ref.flushing;
     assert.equal(got("[stall] no one is working"), 1, "a note on the whole board arrives: a worker of this branch is active");
@@ -4538,7 +4539,7 @@ test("a stall note on one worker waits for that worker's branch, once, while a n
     const notes = (await snapshot(runtime)).messages.filter((message) => message.text.includes("[stall] Scout is looping"));
     assert.deepEqual(notes.map((message) => [message.workerId, message.about]), [["monitor", "Scout"]], "one note, on Scout, however many ticks pass");
     assert.equal(got("Scout is looping"), 0, "held: Scout belongs to another branch");
-    leaf = "b";
+    tree.manager.branch(tree.b);
     await on.session_tree({}, ctx);
     await on.agent_settled({}, ctx);
     assert.equal(got("Scout is looping"), 1, "arrives once after the return");
@@ -4552,23 +4553,19 @@ test("each stall note on a worker of another branch is posted once and arrives o
   const scene = async (status: "waiting" | "failed", run: (at: { runtime: any; ref: any; ticks: (count: number) => Promise<void>; got: (text: string) => number; count: (text: string) => Promise<number>; back: () => Promise<void> }) => Promise<void>) => {
     const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
     swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
-    const parents: Record<string, string | null> = { a: null, b: "a", c: "a" }, session = "memory-" + crypto.randomUUID();
-    let leaf = "c";
-    const ctx = { ...context(session), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, sessionManager: {
-      getSessionId: () => session, getSessionDir: () => "", getLeafId: () => leaf, getEntry: (id: string) => id in parents ? { id } : undefined,
-      getBranch: () => { const path: { id: string }[] = []; for (let id: string | null = leaf; id; id = parents[id]!) path.unshift({ id }); return path; },
-    } };
+    const tree = await sessionTree("memory-" + crypto.randomUUID());
+    const ctx = { ...context(""), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, sessionManager: tree.manager };
     await tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
     const runtime = await getDurableRuntime(ctx, "pi-swarm"), ref = refFor(ctx);
     try {
       await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push(
-        { id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: 0, submissionId: 0, status, joined: 0, anchor: "b" },
-        { id: "w2", name: "Other", model: "m", thinking: "off", brief: "b", conversationId: 0, submissionId: 0, status: "waiting", joined: 0, anchor: "c" }); }, BACKGROUND_CONTEXT);
+        { id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: 0, submissionId: 0, status, joined: 0, anchor: tree.b },
+        { id: "w2", name: "Other", model: "m", thinking: "off", brief: "b", conversationId: 0, submissionId: 0, status: "waiting", joined: 0, anchor: tree.c }); }, BACKGROUND_CONTEXT);
       await appendMessage(runtime, "coordinator", "@Scout what did you find?");
       await run({ runtime, ref, got: (text) => sent.filter((item) => item.includes(text)).length,
         ticks: async (count) => { for (let tick = 0; tick < count; tick++) { await stallTick(ref); await ref.flushing; } },
         count: async (text) => (await snapshot(runtime)).messages.filter((message) => message.text.includes(text)).length,
-        back: async () => { leaf = "b"; await on.session_tree({}, ctx); await on.agent_settled({}, ctx); } });
+        back: async () => { tree.manager.branch(tree.b); await on.session_tree({}, ctx); await on.agent_settled({}, ctx); } });
     } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
   };
   await scene("waiting", async ({ ticks, got, count, back }) => {
@@ -4587,4 +4584,146 @@ test("each stall note on a worker of another branch is posted once and arrives o
     await back();
     assert.deepEqual([got("Scout gave up"), got("never answered")], [1, 1]);
   });
+});
+
+test("two workers of different branches posting in turn are each heard on their own branch, in order and once, also after a restart", async () => {
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { default: swarm } = await import("./index.ts"); const { Swarm, snapshot } = await import("./swarm-state.ts"); const { appendMessage } = await import("./board.ts");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const dir = await mkdtemp(join(tmpdir(), "pi-swarm-tree-"));
+  const tree = await sessionTree("disk-" + crypto.randomUUID(), dir);
+  const ctx = { ...context(""), sessionManager: tree.manager, hasUI: false, ui: { setStatus: () => {} } };
+  let open: Record<string, Function> | undefined;
+  const instance = () => {
+    const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
+    swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
+    open = on;
+    // The posts of every follow-up, in the order they arrived.
+    return { tools, on, heard: () => sent.flatMap((text) => text.match(/(left|right) \d/g) ?? []), moveTo: async (id: string) => { tree.manager.branch(id); await on.session_tree({}, ctx); await on.agent_settled({}, ctx); } };
+  };
+  try {
+    const first = instance();
+    await first.tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    // Left was asked on branch b, Right on c, where the session is.
+    await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push(
+      { id: "w1", name: "Left", model: "m", thinking: "off", brief: "b", conversationId: 0, submissionId: 0, status: "waiting", joined: 0, anchor: tree.b },
+      { id: "w2", name: "Right", model: "m", thinking: "off", brief: "b", conversationId: 0, submissionId: 0, status: "waiting", joined: 0, anchor: tree.c }); }, BACKGROUND_CONTEXT);
+    const seqs: number[] = [];
+    for (const [author, text] of [["Left", "left 1"], ["Right", "right 1"], ["Left", "left 2"], ["Right", "right 2"]] as const) {
+      seqs.push((await appendMessage(runtime, author, "@coordinator " + text)).message.seq);
+      await first.on.agent_settled({}, ctx);
+    }
+    assert.deepEqual(first.heard(), ["right 1", "right 2"], "on c only Right is heard");
+    const state = await snapshot(runtime);
+    assert.deepEqual([state.delivered < seqs[0]!, state.coordinatorLastReadSeq < seqs[0]!, state.coordinatorSeen], [true, true, [seqs[1], seqs[3]]], "no cursor passes the oldest held post; what was sent past it is recorded");
+    // A restart while Left's posts still wait: what c already got is not sent there again.
+    await first.on.session_shutdown({ reason: "quit" }, ctx);
+    const second = instance();
+    second.on.session_start({}, ctx);
+    await second.tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
+    await second.on.agent_settled({}, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.deepEqual(second.heard(), []);
+    await second.moveTo(tree.b);
+    assert.deepEqual(second.heard(), ["left 1", "left 2"], "on b Left's posts arrive, in order");
+    assert.equal((await snapshot(await getDurableRuntime(ctx, "pi-swarm"))).delivered, seqs[3]);
+    await second.moveTo(tree.c);
+    await second.moveTo(tree.b);
+    assert.equal(second.heard().length, 2, "nothing again once both branches were visited");
+    await second.on.session_shutdown({ reason: "quit" }, ctx);
+    const third = instance();
+    third.on.session_start({}, ctx);
+    await third.tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, ctx);
+    await third.moveTo(tree.c);
+    await third.moveTo(tree.b);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.deepEqual(third.heard(), [], "nor after another restart from the same storage");
+  } finally { await open?.session_shutdown({ reason: "quit" }, ctx); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("a stopped worker's name used again on another branch: the old one's held post follows the old branch, the new one's its own", async (t) => {
+  const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  const { appendMessage } = await import("./board.ts"); const { snapshot } = await import("./swarm-state.ts");
+  const s = await swarmOn();
+  t.after(() => s.shutdown());
+  const tree = await sessionTree(s.ctx.sessionManager.getSessionId());
+  tree.manager.branch(tree.b);
+  s.ctx.sessionManager = tree.manager;
+  const moveTo = async (id: string) => { tree.manager.branch(id); await s.on.session_tree({}, s.ctx); await s.on.agent_settled({}, s.ctx); };
+  s.faux.setResponses(Array.from({ length: 20 }, () => fauxAssistantMessage("ok")));
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm");
+  const post = async (text: string) => { await appendMessage(runtime, "scout", "@coordinator " + text); await s.on.agent_settled({}, s.ctx); };
+  const got = (text: string) => s.sent.filter((item) => item.includes(text)).length;
+  await s.swarmCall({ action: "add", model: s.spec, name: "scout", brief: "x" });
+  tree.manager.branch(tree.c);
+  await post("from the old one");
+  await s.swarmCall({ action: "stop", name: "scout" });
+  await s.swarmCall({ action: "add", model: s.spec, name: "scout", brief: "y" });
+  assert.deepEqual((await snapshot(runtime)).workers.map((worker) => [worker.name, worker.status === "stopped", worker.anchor]), [["scout", true, tree.b], ["scout", false, tree.c]]);
+  await post("from the new one");
+  assert.deepEqual([got("from the old one"), got("from the new one")], [0, 1], "on c the new one is heard, the old one's post still waits");
+  await moveTo(tree.b);
+  assert.deepEqual([got("from the old one"), got("from the new one")], [1, 1], "on b the old one's post arrives");
+  await post("more from the new one");
+  assert.equal(got("more from the new one"), 0, "and the new one's now wait for c");
+  await moveTo(tree.c);
+  assert.deepEqual([got("from the old one"), got("more from the new one")], [1, 1]);
+});
+
+test("a hand-over past a held post whose save fails once is not sent again, and the next save records it", async (t) => {
+  const { Swarm, snapshot } = await import("./swarm-state.ts"); const { appendMessage } = await import("./board.ts");
+  const s = await swarmOn();
+  t.after(() => s.shutdown());
+  const tree = await sessionTree(s.ctx.sessionManager.getSessionId());
+  s.ctx.sessionManager = tree.manager;
+  await s.swarmCall({ action: "read" });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm");
+  // Left was asked on branch b, Right on c, where the session is.
+  await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push(
+    { id: "w1", name: "Left", model: "m", thinking: "off", brief: "b", conversationId: 0, submissionId: 0, status: "waiting", joined: 0, anchor: tree.b },
+    { id: "w2", name: "Right", model: "m", thinking: "off", brief: "b", conversationId: 0, submissionId: 0, status: "waiting", joined: 0, anchor: tree.c }); }, BACKGROUND_CONTEXT);
+  const got = (text: string) => s.sent.filter((item) => item.includes(text)).length;
+  const held = (await appendMessage(runtime, "Left", "@coordinator held one")).message.seq;
+  await s.on.agent_settled({}, s.ctx);
+  const sentOne = (await appendMessage(runtime, "Right", "@coordinator sent one")).message.seq;
+  // The send succeeds; the save that records it fails once.
+  const commit = runtime.harness.commit;
+  runtime.harness.commit = (async () => { runtime.harness.commit = commit; throw new Error("disk full"); }) as typeof commit;
+  await s.on.agent_settled({}, s.ctx);
+  assert.deepEqual([got("sent one"), (await snapshot(runtime)).coordinatorSeen], [1, []], "sent, and not recorded");
+  await s.on.agent_settled({}, s.ctx);
+  assert.equal(got("sent one"), 1, "not sent again in this process");
+  const state = await snapshot(runtime);
+  assert.deepEqual([state.coordinatorSeen, state.delivered < held], [[sentOne], true], "the next save records it, behind the held post");
+  tree.manager.branch(tree.b);
+  await s.on.session_tree({}, s.ctx);
+  assert.deepEqual([got("held one"), got("sent one")], [1, 1]);
+});
+
+test("a worker's parked call is shown and answered from another branch than the worker's", async (t) => {
+  const { paneSource } = await import("./swarm-view.ts"); const { snapshot } = await import("./swarm-state.ts");
+  const s = await swarmOn();
+  const key = Symbol.for("pi-guards.host");
+  t.after(async () => { delete (globalThis as any)[key]; await s.shutdown(); });
+  const tree = await sessionTree(s.ctx.sessionManager.getSessionId());
+  tree.manager.branch(tree.b);
+  s.ctx.sessionManager = tree.manager;
+  s.faux.setResponses(Array.from({ length: 4 }, () => abortableHang) as never);
+  await s.swarmCall({ action: "add", model: s.spec, name: "w", brief: "x" });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm"), worker = (await snapshot(runtime)).workers[0]!;
+  assert.deepEqual([worker.anchor, worker.status], [tree.b, "working"]);
+  // pi-guards parked a call of that worker; the session has moved to c.
+  const decided: unknown[] = [];
+  (globalThis as any)[key] = { version: 1, extensions: () => [], opened: () => {}, closed: () => {}, subscribe: () => () => {}, watch: () => () => {},
+    pending: () => [{ taskId: 7, conversationId: worker.conversationId, command: "git push", reason: "pushes" }],
+    decide: async (...args: unknown[]) => { decided.push(args); return "delivered"; } };
+  tree.manager.branch(tree.c);
+  await s.on.session_tree({}, s.ctx);
+  const pane = paneSource(runtime, s.ctx as any);
+  assert.deepEqual((await pane.load()).workers.find((item) => item.name === "w")!.parked.map((call) => [call.taskId, call.command]), [[7, "git push"]]);
+  assert.equal(await pane.decide!(7, true), "delivered");
+  assert.deepEqual(decided, [["swarm", 7, true]]);
 });
