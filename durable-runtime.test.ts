@@ -4193,7 +4193,7 @@ test("a failed merge sends the named parts back once, then asks for the user", a
 test("with the active preset's hard models out of quota a swarm worker goes on on the next preset's, and a pick after their reset returns to the active preset", async (t) => {
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
   const { parsePresets, presetLevels } = await import("@minhtri2710/pi-durable-shared/levels");
-  const { clearModelCooldowns } = await import("@minhtri2710/pi-durable-shared/cooldowns");
+  const { clearModelCooldowns, modelCooldowns } = await import("@minhtri2710/pi-durable-shared/cooldowns");
   const presets = parsePresets([
     { name: "gpt", levels: { hard: [{ model: "openai/gpt-5" }, { model: "openai/gpt-5-codex" }] } },
     { name: "claude", levels: { hard: [{ model: "anthropic/claude-opus-4" }] } },
@@ -4229,6 +4229,7 @@ test("with the active preset's hard models out of quota a swarm worker goes on o
   const first = await worker("first");
   assert.deepEqual([first.status, first.lastError, first.model], ["waiting", undefined, "anthropic/claude-opus-4"]);
   assert.deepEqual(used, ["openai/gpt-5", "openai/gpt-5-codex", "anthropic/claude-opus-4"]);
+  for (const model of ["openai/gpt-5", "openai/gpt-5-codex"]) assert.ok(modelCooldowns().get(model)! - Date.now() > 90 * 60_000, `${model} cools until the reset its error states`);
   await s.swarmCall({ action: "add", name: "second", brief: "do", level: "hard" });
   assert.equal((await worker("second")).model, "anthropic/claude-opus-4", "while GPT cools a pick borrows Claude");
   {
