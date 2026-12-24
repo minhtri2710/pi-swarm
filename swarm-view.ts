@@ -11,7 +11,7 @@ import { overviewOf, displayStatus, evaluateStall, stallRules, unreadByCoordinat
 import { liveActivity, type PaneSource, type PaneView } from "./pane.ts";
 import { openTriagePane, type TriageMember, type TriageSource, type TriageView } from "./triage-pane.ts";
 import { type RuntimeRef, Swarm, type SwarmState, type Waiter, Waiters, type WorkerRecord, snapshot } from "./swarm-state.ts";
-import { applyWaiters, boardPost, ensureMonitor, markSeen, noteRead, noteStall, parkedReasonsMap, refFor, deliverPending, stallInput, withParkedReason } from "./board.ts";
+import { applyWaiters, boardPost, duePosts, ensureMonitor, heldIn, markSeen, noteRead, noteStall, parkedReasonsMap, refFor, deliverPending, stallInput, withParkedReason } from "./board.ts";
 import { verificationSummaries } from "./swarm-git.ts";
 import { stopWorker } from "./workers.ts";
 
@@ -184,8 +184,9 @@ export function statusView(ref: RuntimeRef, ui: Ui) {
     syncWidget(ref, ui);
     if (widgetVisible(ref)) { refreshUsage(ref); refreshVerification(ref); }
     const approvals = state.workers.reduce((count, worker) => count + parkedOf(worker).length, 0);
+    const bar = statusBar(withParkedReason(state.workers, ref.parkedWaiters), approvals, ref.openStall?.subject), held = duePosts(ref, state).held.length;
     return {
-      status: statusBar(withParkedReason(state.workers, ref.parkedWaiters), approvals, ref.openStall?.subject),
+      status: held ? `${bar ? `${bar} · ` : "swarm · "}${held} held for another branch` : bar,
       lines: [],
     };
   },
@@ -397,7 +398,8 @@ export function triageSource(runtime: DurableRuntime, ctx: ExtensionContext): Tr
         const run = async () => {
           try {
             const current = await snapshot(runtime);
-            const rows = unreadByCoordinator({ ...current, coordinatorSeen: [...current.coordinatorSeen, ...ref.seen ?? []] });
+            const waits = heldIn(ref, current.workers);
+            const rows = unreadByCoordinator({ ...current, coordinatorSeen: [...current.coordinatorSeen, ...ref.seen ?? []] }).filter((row) => !waits(row));
             if (!rows.length) { result = "nothing unread"; return; }
             // A follow-up queued during a run cannot be taken back; the run's end hands the posts over itself.
             if (ref.busy) throw new Error("the coordinator is working; its posts reach it when it settles");

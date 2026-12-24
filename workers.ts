@@ -144,11 +144,12 @@ async function addWorker(
   signal?: AbortSignal
 ) {
   const { modelSpec, model, thinking } = workerModel(ctx, params);
-  const id = randomUUID().slice(0, 8),
+  const id = randomUUID().slice(0, 8), anchor = ctx.sessionManager.getLeafId(),
     record: WorkerRecord = {
       id,
       name,
       batch,
+      ...(anchor ? { anchor } : {}),
       ...(params.blind ? { blind: true as const } : {}),
       model: modelSpec,
       thinking,

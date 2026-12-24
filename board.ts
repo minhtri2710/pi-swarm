@@ -6,6 +6,7 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import type { JsonValue } from "@earendil-works/chord/json";
 import { configure, ConversationBusy, InboxDoc, LiveDoc, defineExtension, defineTool, type Conversation, type ConversationId, type SubmissionId, type TaskId, type ToolExecutionApi, type ToolPark } from "@earendil-works/pi-durable";
 import { processState } from "@minhtri2710/pi-durable-shared/process-state";
+import { onBranch } from "@minhtri2710/pi-durable-shared/on-branch";
 import { fallbackModel, isTransientModelError, readLevels, reportModelFallback, TASK_LEVELS } from "@minhtri2710/pi-durable-shared/levels";
 import { codemodeSection as codemodeSectionFor } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { syncRuntimeModels, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
@@ -76,27 +77,73 @@ function requireRuntime(ref: RuntimeRef) { if (!ref.value) throw new Error("Dura
 function toCoordinator(ref: RuntimeRef, message: BoardMessage) {
   if (ref.seen?.has(message.seq)) return;
   const wait = [...ref.waits ?? []].find((item) => selectMessages([message], item.cursor, "coordinator", { mentionsOf: item.mentionsOnly ? "coordinator" : undefined }).length);
-  if (wait) return wait.take([message]);
+  if (wait?.take([message])) return;
   if (!ref.busy) void flushToCoordinator(ref);
 }
+/**
+ * Says whether a post waits for another branch of the session: a worker's post, and a monitor note `about` one worker,
+ * while the session is off that worker's `anchor`; any other monitor note only while it is off every active worker's.
+ * The coordinator's and the user's posts never wait. Read from the session tree as it is now, so ask right before a send.
+ */
+export function heldIn(ref: RuntimeRef, workers: readonly WorkerRecord[]) {
+  const session = ref.session, known = new Map<string | undefined, boolean>();
+  const off = (worker: WorkerRecord) => {
+    if (!known.has(worker.anchor)) known.set(worker.anchor, !onBranch(session!, worker.anchor ?? null));
+    return known.get(worker.anchor)!;
+  };
+  return (message: BoardMessage) => {
+    if (!session || message.workerId === "coordinator" || message.workerId === "user") return false;
+    const name = message.workerId === "monitor" ? message.about?.toLowerCase() : message.workerId.toLowerCase();
+    // The newest worker of that name that had joined: an earlier one's posts are a predecessor's.
+    const subject = name === undefined ? undefined : workers.findLast((worker) => worker.name.toLowerCase() === name && (worker.joined ?? 0) < message.seq);
+    if (subject) return off(subject);
+    const active = workers.filter((worker) => worker.status !== "stopped");
+    return active.length > 0 && active.every(off);
+  };
+}
+/** The posts after `delivered` a follow-up owes the coordinator, apart: those to `send` now, and those `held` for another branch. */
+export function duePosts(ref: RuntimeRef, state: Readonly<SwarmState>) {
+  const waits = heldIn(ref, state.workers);
+  const due = state.messages.filter((message) => message.seq > state.delivered && message.workerId !== "coordinator" && !isSeen(ref, state, message.seq) && (state.coordinatorWake === "all" || mentions(message, "coordinator")));
+  return { send: due.filter((message) => !waits(message)), held: due.filter(waits) };
+}
+/** A status line for the posts that wait for another branch; empty with none. */
+export const heldLine = (held: readonly BoardMessage[]) => held.length ? `\nHeld for another branch of this session (delivered when it returns there; read shows them): ${held.map((message) => `#${message.seq} ${message.about ?? message.workerId}`).join(", ")}` : "";
+/** How long until a hand-over that found Pi not idle is tried again: a /tree that is cancelled sends no event. */
+const IDLE_POLL_MS = 1_000;
 /**
  * Sends the worker posts after `delivered` that the coordinator has not seen in one follow-up turn, then moves
  * `delivered` past the board read. The cursor moves after the send, so a crash between them sends a post again rather
  * than never; one hand-over runs at a time, so two never send the same post. A failed one leaves the cursor for the next.
  * With wake `mentions`, only posts naming the coordinator or @all are sent; the others stay unread for a read or wait.
+ * A post held for another branch is not sent: the cursor stops before the oldest one, and the posts sent after it are
+ * recorded as seen, so none is sent twice. The user is told once when posts start to wait.
  */
 export function flushToCoordinator(ref: RuntimeRef) {
   const run = async () => {
     const runtime = ref.value;
     if (!runtime || !ref.notifyCoordinator) return;
     const state = await snapshot(runtime);
-    const upTo = state.sequence;
-    const unseen = state.messages.filter((message) => message.seq > state.delivered && message.workerId !== "coordinator" && !isSeen(ref, state, message.seq) && (state.coordinatorWake === "all" || mentions(message, "coordinator")));
+    // No await from here to the send: the branch is the one Pi is on when the follow-up goes out.
+    const { send: unseen, held } = duePosts(ref, state);
+    const upTo = held.length ? held[0]!.seq - 1 : state.sequence;
     // Posts this process showed the coordinator whose record failed to commit: recorded with this flush, so the board's read cursor does not stay behind them.
     const owed = state.messages.filter((message) => message.seq > state.coordinatorLastReadSeq && ref.seen?.has(message.seq) && !state.coordinatorSeen.includes(message.seq));
     // Sent first: a send that throws leaves the posts unread for the next flush, and a crash after it sends them again, never none.
     // The coordinator's turn may have begun during the awaits above: a follow-up now would land inside it. agent_settled flushes again.
     if (ref.busy) return;
+    if (!held.length) ref.heldTold = false;
+    else if (!ref.heldTold) {
+      ref.heldTold = true;
+      const authors = [...new Set(held.map((message) => message.about ?? message.workerId))].join(", ");
+      ref.tell?.(`Swarm: ${held.length === 1 ? "a post" : `${held.length} posts`} from ${authors} belong${held.length === 1 ? "s" : ""} to another branch of this session. ${held.length === 1 ? "It waits" : "They wait"} there: go back with /tree, or ask me to read the swarm board.`);
+    }
+    if ((ref.held ?? 0) !== held.length) { ref.held = held.length; ref.redrawStatus?.(); }
+    if (unseen.length && ref.idle && !ref.idle()) {
+      ref.retry ??= setTimeout(() => { ref.retry = undefined; void flushToCoordinator(ref); }, IDLE_POLL_MS);
+      ref.retry.unref?.();
+      return;
+    }
     // Marked seen before the record commits, so a wait cannot return a post this follow-up already carries.
     if (unseen.length) { ref.notifyCoordinator(unseen); markSeen(ref, unseen); }
     await noteRead(runtime, [...owed, ...unseen]);
@@ -194,7 +241,8 @@ export async function stallInput(ref: RuntimeRef, runtime: DurableRuntime) {
       messages: state.messages,
       sequence,
       coordinatorLastReadSeq: state.coordinatorLastReadSeq,
-      coordinatorSeen: [...state.coordinatorSeen, ...ref.seen ?? []],
+      // A post held for another branch is not one the coordinator leaves unread.
+      coordinatorSeen: [...state.coordinatorSeen, ...ref.seen ?? [], ...state.messages.filter((message) => message.seq > state.coordinatorLastReadSeq).filter(heldIn(ref, state.workers)).map((message) => message.seq)],
       coordinatorBusy: ref.busy === true,
       waiting,
       tasks: state.tasks,
@@ -288,7 +336,9 @@ export async function nextBoardRows(ref: RuntimeRef, runtime: DurableRuntime, cu
   if (!watch) throw new Error("Swarm board is missing");
   return await new Promise<ReturnType<typeof boardPage>>((resolve) => {
     let done = false;
-    const wait = { cursor, unseen, mentionsOnly, take: (rows: BoardMessage[]) => finish(rows) };
+    // A wait is a delivery: a post held for another branch does not end it.
+    const mine = (state: Readonly<SwarmState>, rows: BoardMessage[]) => { const waits = heldIn(ref, state.workers); return rows.filter((row) => !waits(row)); };
+    const wait = { cursor, unseen, mentionsOnly, take: (rows: BoardMessage[]) => { const taken = mine(watch.value, rows); if (taken.length) finish(taken); return taken.length > 0; } };
     const finish = (rows: BoardMessage[]) => {
       if (done) return;
       done = true;
@@ -307,7 +357,8 @@ export async function nextBoardRows(ref: RuntimeRef, runtime: DurableRuntime, cu
       if (done) return;
       const rows = selectMessages(state.messages, cursor, "coordinator", { mentionsOf: mentionsOnly ? "coordinator" : undefined }).filter((row) => !unseen || !isSeen(ref, state, row.seq));
       rows.unshift(...state.messages.filter((row) => row.seq <= cursor && row.seq > state.coordinatorLastReadSeq && row.requestId?.startsWith(FAILURE) && !isSeen(ref, state, row.seq)));
-      if (rows.length) finish(rows);
+      const taken = mine(state, rows);
+      if (taken.length) finish(taken);
     };
     if (signal?.aborted) return stop();
     signal?.addEventListener("abort", stop, { once: true });
@@ -366,6 +417,7 @@ export async function appendMessage(runtime: DurableRuntime, workerId: string, t
       mentions,
       timestamp: new Date().toISOString(),
       ...(requestId ? { requestId } : {}),
+      ...(meta?.about ? { about: meta.about } : {}),
       ...(kind ? { kind } : {}),
       ...(cleanSources?.length ? { sources: cleanSources } : {}),
       ...(sha ? { sha } : {}),
@@ -953,7 +1005,7 @@ async function failWorker(runtime: DurableRuntime, worker: WorkerRecord, submiss
     const { message } = await appendMessage(runtime, "monitor", () => {
       const state = isPaused({ status: "failed", lastError: reason }) ? "paused" : "failed";
       return `@coordinator [${state}] ${worker.name} ${state === "paused" ? "is paused" : "failed"} and stays so until you act: ${reason}. Switch its model (swarm model), post to it to try again, or stop it.`;
-    }, `${FAILURE}${submissionId}`, { kind: "blocker" }, {
+    }, `${FAILURE}${submissionId}`, { kind: "blocker", about: worker.name }, {
       check: (state) => { const current = state.workers.find((item) => item.id === worker.id); if (current?.submissionId !== submissionId || current.status !== "working") throw new WorkerMovedOn(); },
       apply: (state) => settleWorkerSubmission(state.workers.find((item) => item.id === worker.id)!, submissionId, "failed", reason),
     });

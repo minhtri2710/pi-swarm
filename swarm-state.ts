@@ -17,6 +17,7 @@ import { type TriageView } from "./triage-pane.ts";
  * `pending`: addressed post sequences awaiting delivery, removed with the admission or board read that takes them.
  * `repo`: the checkout its worktree or verify belongs to; `gitDir`: that repository's git common dir, for a cleanup once that checkout is gone.
  * `blind`: a verifier reached only by posts naming it itself (see `reaches`), never forked from or into.
+ * `anchor`: the session entry its work was asked for under, the leaf when it was added or when the coordinator last posted to it; its posts reach the coordinator only on a branch holding that entry (see `heldIn`).
  * `attemptedModels`: the models its runs failed on with a transient error since its last answer, each left for the next one.
  */
 export type WorkerRecord = {
@@ -43,6 +44,7 @@ export type WorkerRecord = {
   gitDir?: string;
   branch?: string;
   verifiedSha?: string;
+  anchor?: string;
   attemptedModels?: string[]
 };
 /**
@@ -158,15 +160,23 @@ export const stateSchema = Type.Object({
  * `openStall`: the stall the last check found, and since when it names that member; `lastCheck`: when the stall rules last ran; `redrawStatus`: redraws the status bar and widget.
  * `usage`: each worker's spend and context by id, as the widget last loaded it; `waits`: the coordinator's open board waits; `seen`: posts a read, wait or follow-up showed the coordinator in this
  * process, known before `noteRead` commits them as `coordinatorSeen`; `busy`: between its run's start and Pi settling; `flushing`: the follow-up hand-over running now.
+ * `session`, `idle`, `tell`: the live instance's session tree, whether Pi can take a follow-up now, and a notice to the user; `held`: how many posts wait for another branch, as the status bar last showed; `heldTold`: the user was told of them;
+ * `retry`: the timer that tries a hand-over again while Pi is not idle.
  */
 export type RuntimeRef = {
   value?: DurableRuntime;
   cwd?: string;
   modelRegistry?: ExtensionContext["modelRegistry"];
   notifyCoordinator?: (messages: BoardMessage[]) => void;
+  session?: Pick<ExtensionContext["sessionManager"], "getEntry" | "getBranch">;
+  idle?: () => boolean;
+  tell?: (text: string) => void;
+  held?: number;
+  heldTold?: boolean;
+  retry?: ReturnType<typeof setTimeout>;
   flushUsage?: () => Promise<void>;
   board?: Extension;
-  waits?: Set<{ cursor: number; unseen: boolean; mentionsOnly: boolean; take: (rows: BoardMessage[]) => void }>;
+  waits?: Set<{ cursor: number; unseen: boolean; mentionsOnly: boolean; take: (rows: BoardMessage[]) => boolean }>;
   seen?: Set<number>;
   usage?: Readonly<Record<string, WorkerUsage>>;
   stoppedUsage?: Map<string, WorkerUsage>;

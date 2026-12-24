@@ -21,7 +21,8 @@ const abortableHang = (_c: unknown, options?: { signal?: AbortSignal }) => new P
 function context(sessionId: string) {
   return {
     cwd: process.cwd(),
-    sessionManager: { getSessionId: () => sessionId, getSessionDir: () => "" },
+    isIdle: () => true,
+    sessionManager: { getLeafId: () => null, getSessionId: () => sessionId, getSessionDir: () => "" },
     modelRegistry: { getAll: () => [], getProvider: () => undefined },
   } as any;
 }
@@ -859,7 +860,7 @@ test("a worker post held while the coordinator ran reaches it after a quit and r
   const { join } = await import("node:path");
   const { default: swarm } = await import("./index.ts"); const { appendMessage } = await import("./board.ts");
   const dir = await mkdtemp(join(tmpdir(), "pi-swarm-deliver-"));
-  const ctx = { ...context("disk"), sessionManager: { getSessionId: () => `disk-${crypto.randomUUID()}`, getSessionDir: () => dir }, hasUI: false, ui: { setStatus: () => {} } };
+  const ctx = { ...context("disk"), sessionManager: { getLeafId: () => null, getSessionId: () => `disk-${crypto.randomUUID()}`, getSessionDir: () => dir }, hasUI: false, ui: { setStatus: () => {} } };
   const id = ctx.sessionManager.getSessionId();
   ctx.sessionManager.getSessionId = () => id;
   const instance = () => {
@@ -939,7 +940,7 @@ test("a post whose follow-up fails to send stays unread and goes out on the next
   let failures = 1;
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { if (failures-- > 0) throw new Error("send failed"); sent.push(message.content); } } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
-  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry, sessionManager: { getSessionId: () => "send-fails", getSessionDir: () => "", getBranch: () => [] } };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry, sessionManager: { getLeafId: () => null, getSessionId: () => "send-fails", getSessionDir: () => "", getBranch: () => [] } };
   faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("ok")));
   try {
     await tools.swarm.execute("id", { action: "add", model: spec, name: "w", brief: "x" }, undefined, undefined, ctx);
@@ -966,7 +967,7 @@ test("a batch add starts every worker or none, the default wake passes only ment
   const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
-  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry, sessionManager: { getSessionId: () => "fork-session", getSessionDir: () => "", getBranch: () => [{ type: "message", message: { role: "user", content: "the coordinator's earlier request" } }] } };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry, sessionManager: { getLeafId: () => null, getSessionId: () => "fork-session", getSessionDir: () => "", getBranch: () => [{ type: "message", message: { role: "user", content: "the coordinator's earlier request" } }] } };
   faux.setResponses(Array.from({ length: 12 }, () => fauxAssistantMessage("ok")));
   const add = (params: object) => tools.swarm.execute("id", { action: "add", model: spec, ...params }, undefined, undefined, ctx);
   const runtime = await getDurableRuntime(ctx, "pi-swarm");
@@ -1040,7 +1041,7 @@ test("a reload stops the stall timer of the old module and the new instance star
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
-  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry, sessionManager: { getSessionId: () => "reload-timer", getSessionDir: () => "", getBranch: () => [] } };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry, sessionManager: { getLeafId: () => null, getSessionId: () => "reload-timer", getSessionDir: () => "", getBranch: () => [] } };
   faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("ok")));
   try {
     await tools.swarm.execute("id", { action: "add", model: spec, name: "w", brief: "x" }, undefined, undefined, ctx);
@@ -1100,7 +1101,7 @@ test("telling a worker to resume changes only the stored record, not the shared 
   const tools: Record<string, any> = {}, on: Record<string, Function> = {};
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
-  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry, sessionManager: { ...context("x").sessionManager, getBranch: () => [] } };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry, sessionManager: { getLeafId: () => null, ...context("x").sessionManager, getBranch: () => [] } };
   faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("ok")));
   try {
     await tools.swarm.execute("id", { action: "add", model: spec, name: "w", brief: "x" }, undefined, undefined, ctx);
@@ -1124,7 +1125,7 @@ test("a flush that began while the coordinator was idle sends nothing once its t
   const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
-  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry, sessionManager: { ...context("x").sessionManager, getBranch: () => [] } };
+  const ctx = { ...context(`memory-${crypto.randomUUID()}`), model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry, sessionManager: { getLeafId: () => null, ...context("x").sessionManager, getBranch: () => [] } };
   faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("ok")));
   try {
     await tools.swarm.execute("id", { action: "add", model: spec, name: "w", brief: "x" }, undefined, undefined, ctx);
@@ -1181,7 +1182,7 @@ test("/swarm status lists the session's recent durable traces, and a telemetry f
   const tools: Record<string, any> = {}, commands: Record<string, any> = {}, on: Record<string, Function> = {}, notes: string[] = [];
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: (name: string, command: any) => { commands[name] = command; }, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {}, sendUserMessage: () => {} } as any);
   const sid = `disk-${crypto.randomUUID()}`;
-  const ctx = { ...context(sid), sessionManager: { getSessionId: () => sid, getSessionDir: () => dir }, hasUI: false, ui: { setStatus: () => {}, notify: (text: string) => notes.push(text) } };
+  const ctx = { ...context(sid), sessionManager: { getLeafId: () => null, getSessionId: () => sid, getSessionDir: () => dir }, hasUI: false, ui: { setStatus: () => {}, notify: (text: string) => notes.push(text) } };
   try {
     await tools.swarm.execute("id", { action: "title", title: "goal" }, undefined, undefined, ctx);
     await commands.swarm.handler("status", ctx);
@@ -1510,7 +1511,7 @@ async function swarmOn(session = `memory-${crypto.randomUUID()}`, cwd = process.
   const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
   swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
-  const ctx = { ...context(session), cwd, model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry, sessionManager: { getSessionId: () => session, getSessionDir: () => "", getBranch: () => [] } };
+  const ctx = { ...context(session), cwd, model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry, sessionManager: { getLeafId: () => null, getSessionId: () => session, getSessionDir: () => "", getBranch: () => [] } };
   const swarmCall = (params: object) => tools.swarm.execute("id", params, undefined, undefined, ctx);
   return { faux, spec, tools, on, sent, ctx, swarmCall, shutdown: () => on.session_shutdown({ reason: "quit" }, ctx) };
 }
@@ -4413,4 +4414,88 @@ test("a quit during a reload's usage flush leaves no close pending", async (t) =
   await reload;
   assert.equal(held > 0, true, "the reload's flush was held");
   assert.equal((globalThis as any)[Symbol.for("pi-swarm.handoffs")].has(s.ctx.sessionManager.getSessionId()), false, "no timer is left to close a session that already quit");
+});
+test("after /tree a worker's posts wait for the branch its work was asked on: held, shown on request, delivered once on return", async (t) => {
+  const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  const { appendMessage, boardPost, refFor } = await import("./board.ts"); const { snapshot } = await import("./swarm-state.ts");
+  const s = await swarmOn();
+  t.after(() => s.shutdown());
+  // A session tree: b and c both follow a; the session is on the branch that ends at leaf.
+  const parents: Record<string, string | null> = { a: null, b: "a", c: "a" }, notes: string[] = [];
+  let leaf = "b", idle = true, bar: string | undefined;
+  Object.assign(s.ctx.sessionManager, {
+    getLeafId: () => leaf, getEntry: (id: string) => id in parents ? { id } : undefined, getEntries: () => [],
+    getBranch: () => { const path: { id: string }[] = []; for (let id: string | null = leaf; id; id = parents[id]!) path.unshift({ id }); return path; },
+  });
+  Object.assign(s.ctx, { isIdle: () => idle, hasUI: true, ui: { setStatus: (_key: string, text?: string) => { bar = text; }, setWidget: () => {}, notify: (text: string) => notes.push(text) } });
+  const moveTo = async (id: string) => { leaf = id; await s.on.session_tree({}, s.ctx); };
+  s.faux.setResponses(Array.from({ length: 20 }, () => fauxAssistantMessage("ok")));
+  await s.swarmCall({ action: "add", name: "w", brief: "x" });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm"), ref = refFor(s.ctx);
+  const state = () => snapshot(runtime), worker = async (name: string) => (await state()).workers.find((item) => item.name === name)!;
+  const post = async (author: string, text: string) => { const { message } = await appendMessage(runtime, author, text); await s.on.agent_settled({}, s.ctx); return message.seq; };
+  const got = (text: string) => s.sent.filter((item) => item.includes(text)).length;
+  assert.equal((await worker("w")).anchor, "b", "a worker is anchored where it was added");
+  await post("w", "@coordinator first");
+  assert.equal(got("first"), 1, "on its branch a post is sent as before");
+
+  await moveTo("c");
+  const second = await post("w", "@coordinator second");
+  assert.equal(got("second"), 0, "held on another branch");
+  assert.equal(notes.length, 1);
+  assert.match(notes[0]!, /post from w .*another branch.*\/tree.*read the swarm board/);
+  assert.match(bar ?? "", /1 held for another branch/);
+  // A note about no one worker waits while every active worker is off the branch.
+  const note = await post("monitor", "@coordinator [stall] nobody works");
+  assert.equal(got("nobody works"), 0);
+  assert.equal(notes.length, 1, "told once, then counted");
+  assert.match(bar ?? "", /2 held for another branch/);
+
+  await s.swarmCall({ action: "add", name: "v", brief: "y" });
+  const third = await post("v", "@coordinator third");
+  assert.deepEqual([got("third"), got("nobody works"), got("second")], [1, 1, 0], "a worker of this branch is heard, and with one here the monitor's note is too");
+  assert.deepEqual([(await state()).delivered, (await state()).coordinatorSeen], [second - 1, [note, third]], "the cursor stops before the held post; what was sent after it is recorded");
+  // A note about one worker follows that worker, as a failure notice does.
+  await appendMessage(runtime, "monitor", "@coordinator [failed] w gave up", undefined, { about: "w" });
+  await s.on.agent_settled({}, s.ctx);
+  assert.equal(got("w gave up"), 0);
+  // A restart forgets what this process sent: the record keeps it from going out again.
+  ref.seen = undefined;
+  await s.on.agent_settled({}, s.ctx);
+  assert.equal(got("third"), 1);
+
+  // Shown on request from any branch, and still owed to its own.
+  const read = (await s.swarmCall({ action: "read" })).content[0].text as string;
+  assert.match(read, /@coordinator second/);
+  assert.match(read, /2 of these belong to another branch/);
+  assert.match((await s.tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, s.ctx)).content[0].text, new RegExp("Held for another branch[^\\n]*#" + second + " w"));
+  assert.equal((await state()).coordinatorSeen.includes(second) || refFor(s.ctx).seen?.has(second) === true, false, "reading it elsewhere does not mark it seen");
+  assert.match((await s.swarmCall({ action: "wait", timeoutMs: 100 })).content[0].text, /timed out/, "a wait on another branch is not ended by it");
+
+  // Back on its branch while Pi is not idle (a /tree still writing its summary): sent once Pi is idle, with no event to say so.
+  idle = false;
+  await moveTo("b");
+  assert.equal(got("second"), 0);
+  idle = true;
+  for (const end = Date.now() + 5000; !got("second") && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 20));
+  await ref.flushing;
+  assert.deepEqual([got("second"), got("w gave up")], [1, 1], "delivered on return");
+  await s.on.agent_settled({}, s.ctx);
+  assert.equal(got("second"), 1, "and only once");
+  assert.equal((await state()).delivered >= third, true);
+  assert.doesNotMatch(bar ?? "", /held/);
+
+  // The coordinator asking a worker for more moves its anchor here; a user's post does not.
+  await s.swarmCall({ action: "post", text: "@v go on" });
+  assert.deepEqual([(await worker("v")).anchor, (await worker("w")).anchor], ["b", "b"]);
+  await moveTo("c");
+  await boardPost(ref, runtime, "user", "@v a word from the user");
+  assert.equal((await worker("v")).anchor, "b");
+  await post("v", "@coordinator fourth");
+  assert.equal(got("fourth"), 0, "its answer now belongs to the branch it was asked on");
+  assert.equal(notes.length, 2, "told again when posts start to wait anew");
+  const { triageSource } = await import("./swarm-view.ts");
+  // The pane's push carries what is unread here, the user's own post, and not the held one.
+  await triageSource(runtime, s.ctx as any).deliver("coordinator");
+  assert.deepEqual([got("a word from the user"), got("fourth")], [1, 0]);
 });

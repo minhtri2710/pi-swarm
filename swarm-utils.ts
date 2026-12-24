@@ -7,7 +7,7 @@ export type PostKind = (typeof POST_KINDS)[number];
 /** Structured citation attached to an evidence, result, or review post. */
 export type PostSource = { file?: string; line?: number; commit?: string; check?: string; exitCode?: number };
 /** Optional metadata accepted when appending a structured board post. */
-export type PostMeta = { kind?: PostKind; sources?: PostSource[]; sha?: string; verdict?: "pass" | "fail"; verification?: Pick<VerificationRecord, "gitDir" | "repo" | "branch" | "checks" | "summary"> };
+export type PostMeta = { about?: string; kind?: PostKind; sources?: PostSource[]; sha?: string; verdict?: "pass" | "fail"; verification?: Pick<VerificationRecord, "gitDir" | "repo" | "branch" | "checks" | "summary"> };
 /** An integration branch of one repository, keyed by `gitDir`, its git common dir, which all its checkouts share;
  * `repo` is the top level of the checkout it was integrated from. Its head is read from git whenever it is needed,
  * never stored. */
@@ -22,7 +22,10 @@ export type CheckRun = { command: string; exitCode: number | null; durationMs: n
 export type VerificationRecord = { id: string; gitDir: string; repo: string; branch?: string; sha: string; verifier: string; verdict: "pass" | "fail"; summary: string; checks?: CheckRun[]; seq?: number; at: string };
 /** One integration's verification: `unknown` when git cannot read its head now, which never counts as verified. */
 export type VerificationSummary = { repo: string; branch: string; state: "verified" | "failed" | "stale" | "unverified" | "unknown"; headSha?: string; verifiedSha?: string; verifier?: string; verdict?: "pass" | "fail" };
-/** `requestId`: set by a post that must land once, such as a worker's brief; a retry finds the first instead of posting again. */
+/**
+ * `requestId`: set by a post that must land once, such as a worker's brief; a retry finds the first instead of posting again.
+ * `about`: the one worker a monitor note is about, whose branch it then waits for as that worker's own posts do.
+ */
 export type BoardMessage = {
   seq: number;
   id: string;
@@ -31,6 +34,7 @@ export type BoardMessage = {
   mentions: string[];
   timestamp: string;
   requestId?: string;
+  about?: string;
   kind?: PostKind;
   sources?: PostSource[];
   sha?: string;

@@ -25,6 +25,7 @@ import {
   BRIEF_DISCIPLINE,
   PEER_PREFIX,
   POST_KINDS,
+  reaches,
   boardRow,
   expandBatch,
   modelFamily,
@@ -74,7 +75,10 @@ import {
   deliver,
   deliverTaskNotices,
   ensureMonitor,
+  duePosts,
   flushToCoordinator,
+  heldIn,
+  heldLine,
   isSeen,
   markSeen,
   nextBoardRows,
@@ -394,6 +398,9 @@ export default function (pi: ExtensionAPI) {
     handoffs.delete(id);
     const ref = refFor(ctx);
     ref.notifyCoordinator = notify;
+    ref.session = ctx.sessionManager;
+    ref.idle = () => ctx.isIdle();
+    ref.tell = ctx.hasUI ? (text) => ctx.ui.notify(text, "info") : undefined;
     ref.flushUsage = () => ref.value ? flushDurableUsage(ref.value, pi, "swarm") : Promise.resolve();
     return ref;
   };
@@ -446,7 +453,7 @@ export default function (pi: ExtensionAPI) {
                     taskLine(task)}`).join("\n")}\n` : ""}${state.workers.length ? usageLines(state.workers, usage,
                     (item) => `${item.name} (${item.id}) · ${workerStatus(item,
                     parkedMap.get(item.conversationId))}${item.blind ? " · blind" : ""} · ${item.model}/${item.thinking}${item.branch ? ` · ${item.branch}` : item.verifiedSha ? ` · @${item.verifiedSha.slice(0,
-                    7)}` : ""}`).join("\n") : "No swarm workers."}`
+                    7)}` : ""}`).join("\n") : "No swarm workers."}${heldLine(duePosts(ref, state).held)}`
               ) }
             ],
             details: {
@@ -698,7 +705,11 @@ export default function (pi: ExtensionAPI) {
         }
         case "post": {
           ensureMonitor(live(ctx));
-          const { message, woken, workers, verification } = await appendMessage(runtime, "coordinator", params.text ?? "", undefined, { kind: params.kind, sources: params.sources, sha: params.sha, verdict: params.verdict });
+          // Asking a worker for more moves what it then answers to the branch the request was made on.
+          const anchor = ctx.sessionManager.getLeafId();
+          const { message, woken, workers, verification } = await appendMessage(runtime, "coordinator", params.text ?? "", undefined, { kind: params.kind, sources: params.sources, sha: params.sha, verdict: params.verdict }, {
+            apply: (doc, posted) => { for (const item of doc.workers) if (item.status !== "stopped" && reaches(posted, item)) { if (anchor) item.anchor = anchor; else delete item.anchor; } }
+          });
           const delivered = await deliver(runtime, workers, message, woken);
           return { content: [{ type: "text", text: `Posted swarm message #${message.seq}; notified ${delivered.join(", ") || "no workers"}.` }], details: verification ? { ...message, verification } : message };
         }
@@ -706,9 +717,12 @@ export default function (pi: ExtensionAPI) {
           const { rows, output } = boardPage(selectMessages(state.messages, params.since ?? state.coordinatorLastReadSeq,
             undefined, { mentionsOf: params.mentionsOnly ? "coordinator" : undefined, ...(params.kinds?.length ? { kinds: params.kinds } : {}) })
             .filter((row) => params.since !== undefined || !isSeen(ref, state, row.seq)));
-          markSeen(ref, rows);
-          await noteRead(runtime, rows);
-          return { content: [{ type: "text", text: plain(output) || "No new board messages." }], details: { rows } };
+          // Shown from any branch; only on its own does a post count as read.
+          const waits = heldIn(ref, state.workers), mine = rows.filter((row) => !waits(row)), held = rows.length - mine.length;
+          markSeen(ref, mine);
+          await noteRead(runtime, mine);
+          const note = held ? `\n[${held} of these belong${held === 1 ? "s" : ""} to another branch of this session: shown here, and delivered when the session returns there]` : "";
+          return { content: [{ type: "text", text: (plain(output) || "No new board messages.") + note }], details: { rows } };
         }
         case "wait": {
           // Without `since`, a wait starts at the oldest worker post the coordinator has not seen (so one the wake filter passed over is returned), not at now: a post landing between
@@ -867,6 +881,8 @@ export default function (pi: ExtensionAPI) {
   } });
   pi.on("agent_start", (_event, ctx) => { if (!retired) live(ctx).busy = true; });
   pi.on("agent_settled", async (_event, ctx) => { if (retired) return; const ref = live(ctx); ref.busy = false; await flushToCoordinator(ref); });
+  // A move to another branch: what waited for this one goes out, and what belongs to the one left starts to wait.
+  pi.on("session_tree", async (_event, ctx) => { if (!retired) await flushToCoordinator(live(ctx)); });
   // Posts a quit cut off before their follow-up go out now: the durable cursor still stands before them.
   pi.on("session_start", (_event, ctx) => {
     retired = false;
@@ -884,7 +900,7 @@ export default function (pi: ExtensionAPI) {
     const id = ctx.sessionManager.getSessionId();
     const monitored = refs.get(id);
     if (monitored?.monitor) clearInterval(monitored.monitor);
-    if (monitored) { monitored.monitor = undefined; monitored.notifyCoordinator = undefined; stopSwarmStatus(monitored, ctx.hasUI ? ctx.ui : undefined); }
+    if (monitored) { clearTimeout(monitored.retry); monitored.retry = undefined; monitored.monitor = undefined; monitored.notifyCoordinator = undefined; stopSwarmStatus(monitored, ctx.hasUI ? ctx.ui : undefined); }
     clearTimeout(handoffs.get(id));
     handoffs.delete(id);
     if (event.reason !== "reload") {

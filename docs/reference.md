@@ -231,6 +231,19 @@ A post can have a kind (`brief`, `evidence`, `hypothesis`, `contract`, `blocker`
 
 Worker posts are treated as untrusted text: they may inform the coordinator but not instruct it.
 
+### After /tree
+
+A worker belongs to the point in the conversation where it was added. If you move to another branch with `/tree`, the worker keeps running, but its posts to the coordinator wait: they are not sent into a branch that never asked for them.
+
+- You are told once when posts start to wait, and the status bar then counts them: `2 held for another branch`.
+- Go back to that branch with `/tree` and they arrive as usual, each once. This can start a turn by itself. If Pi is still busy, for example writing the branch summary, they arrive when it is idle.
+- To see them without going back, ask the coordinator to read the board. They are shown and marked as belonging to another branch, and still arrive when you return. `swarm_read` status lists them, and the board pane shows every post on any branch.
+- A coordinator wait on another branch is not ended by them.
+- When the coordinator posts to a worker, that worker now belongs to the branch the post was made on, and its later posts arrive there. A post you write yourself in the board pane does not move it.
+- A note from the stall monitor about one worker waits like that worker's posts. Any other note of its waits only while every active worker belongs to another branch.
+- If two branches both contain the point where the worker was added, the one you are on first gets its posts, once.
+- Approvals asked by pi-guards are not posts: they reach you on every branch.
+
 ## Goals and tasks
 
 The coordinator sets a goal with groups, then creates tasks. Each task has an owner and a status: `open`, `in_progress`, `review`, `done` or `blocked`. A task can be optional, can come after other tasks (`dependsOn`) and can be a part of a bigger one (`parent`, shown as `part of <id>`).
@@ -341,8 +354,8 @@ The coordinator has two tools. `swarm_read` only looks, so it also works in plan
 | `plan` | Shows you the workers to approve |
 | `add`, `stop` | Starts or stops workers |
 | `model` | Changes a worker's model, or the coordinator's |
-| `post`, `read` | Writes or reads posts |
-| `wait` | Waits for the next post: 30 seconds unless set, 2 minutes at most |
+| `post`, `read` | Writes or reads posts; `read` also shows posts that wait for another branch |
+| `wait` | Waits for the next post of this branch: 30 seconds unless set, 2 minutes at most |
 | `wake` | Sets which posts wake the coordinator |
 | `title`, `overview`, `task` | Sets the title, the goal with its groups, and the tasks |
 | `integrate`, `verify`, `finish` | Merges, checks and ends the work |
