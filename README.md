@@ -11,7 +11,7 @@ pi-swarm lets Pi work on one goal with a team of agents at the same time, while 
 - **See what everyone is doing.** The board shows each worker's state, its messages and the progress of the goal.
 - **Step in at any time.** Write to a worker, read its full conversation, or stop it.
 - **Keep edits apart.** Workers that change files get their own branch and folder, so they do not overwrite each other.
-- **Have the result checked.** The plan includes a separate worker that tests the others' work. A check of one task is shown on that task, and after two failed commits the coordinator is told to change course.
+- **Have the result checked.** The plan includes a separate worker that tests the others' work. A check of one task is shown on that task, and after two failed commits the coordinator is told to change course. A split task is done only when its parts are done and the whole has passed its own check.
 
 ## Install
 

@@ -705,7 +705,7 @@ export type TaskStatus = (typeof TASK_STATUSES)[number];
 /** A verify of a task: the commit judged and, on a failure, what failed. */
 export type TaskVerdict = { sha: string; verdict: "pass" | "fail"; verifier: string; at: string; command?: string; exitCode?: number | null; outputTail?: string; summary?: string };
 /** One unit of work in a group of the overview, owned by the worker `owner` (by name). */
-export type SwarmTask = { id: string; title: string; group: string; owner: string; status: TaskStatus; required: boolean; dependsOn?: string[]; verdict?: TaskVerdict; failures?: TaskVerdict[] };
+export type SwarmTask = { id: string; title: string; group: string; owner: string; status: TaskStatus; required: boolean; dependsOn?: string[]; parent?: string; doneAt?: string; proven?: boolean; verdict?: TaskVerdict; failures?: TaskVerdict[] };
 const MAX_GROUPS = 12;
 const MAX_TASKS = 200;
 const clean = (value: unknown, name: string) => {
@@ -740,8 +740,46 @@ export function overviewOf(spec: OverviewSpec | undefined, tasks: readonly Swarm
 }
 /** The tasks that must be done before the work is: required and not `done`, in list order. */
 export const openRequiredTasks = (state: { tasks?: readonly SwarmTask[] }): SwarmTask[] => (state.tasks ?? []).filter((task) => task.required && task.status !== "done");
-/** A task as one line: its id, group, status and owner, its title, then `optional` and the tasks it comes after. */
-export const taskLine = (task: SwarmTask) => `${task.id} · ${task.group} · ${task.status} · @${task.owner} · ${task.title}${task.required ? "" : " · optional"}${task.dependsOn?.length ? ` · after ${task.dependsOn.join(", ")}` : ""}${task.verdict ? ` · verify ${task.verdict.verdict} ${task.verdict.sha.slice(0, 12)} by ${task.verdict.verifier}` : ""}`;
+/** A task as one line: its id, group, status and owner, its title, then `optional`, the tasks it comes after and the task it is part of. */
+export const taskLine = (task: SwarmTask) => `${task.id} · ${task.group} · ${task.status} · @${task.owner} · ${task.title}${task.required ? "" : " · optional"}${task.dependsOn?.length ? ` · after ${task.dependsOn.join(", ")}` : ""}${task.parent ? ` · part of ${task.parent}` : ""}${task.verdict ? ` · verify ${task.verdict.verdict} ${task.verdict.sha.slice(0, 12)} by ${task.verdict.verifier}` : ""}`;
+const partsOf = (tasks: readonly SwarmTask[], id: string) => tasks.filter((task) => task.parent === id);
+/**
+ * The rules of `done`, run over the whole list by every write of a task, inside its commit. A task is done only when the
+ * tasks it comes after and its parts are done, and one with parts only once `proven` by a pass of its own; a new or
+ * reopened part takes the proof away. `claimed` are the ids this write set to done: breaking a rule throws. Any other
+ * done task that breaks one is reopened; returns those. Mutates `tasks`, which must hold no cycle.
+ */
+export function settleTasks(before: readonly SwarmTask[], tasks: readonly SwarmTask[], claimed: ReadonlySet<string>, now = new Date().toISOString()): SwarmTask[] {
+  const byId = new Map(tasks.map((task) => [task.id, task])), was = new Map(before.map((task) => [task.id, task])), seen = new Set<string>(), reopened: SwarmTask[] = [];
+  const visit = (task: SwarmTask) => {
+    if (seen.has(task.id)) return;
+    seen.add(task.id);
+    const parts = partsOf(tasks, task.id), waits = [...(task.dependsOn ?? []).map((id) => byId.get(id)!), ...parts];
+    waits.forEach(visit);
+    if (parts.some((part) => part.status !== "done" || was.get(part.id)?.parent !== task.id)) delete task.proven;
+    const open = waits.filter((other) => other.status !== "done").map((other) => other.id);
+    if (task.status === "done" && (open.length || (parts.length && !task.proven))) {
+      if (claimed.has(task.id)) throw new Error(open.length
+        ? `Task ${task.id} cannot be done before ${open.join(", ")}`
+        : `Task ${task.id} has parts, so it needs a pass verify with taskId ${task.id} made after they were done (on the integration branch head, when the repository has one)`);
+      task.status = "open";
+      reopened.push(task);
+    }
+    if (task.status !== "done") delete task.doneAt;
+    else if (was.get(task.id)?.status !== "done") task.doneAt = now;
+  };
+  tasks.forEach(visit);
+  return reopened;
+}
+/** Why a pass of `task`, its checks begun at `since`, does not prove it as the whole of its parts; undefined when it does or it has none. */
+export function unprovenBy(tasks: readonly SwarmTask[], id: string, since: string, atHead: boolean): string | undefined {
+  const parts = partsOf(tasks, id);
+  if (!parts.length) return;
+  const late = parts.some((part) => part.status !== "done" || (part.doneAt ?? "") > since);
+  // Names no part: the verifier may be blind to every task but the one it was given.
+  if (late) return "its parts were not all done when the checks began";
+  if (!atHead) return "the commit is not the head of the integration branch";
+}
 /**
  * Stores a verify on its task. A pass forgets the failures; a failure on a commit not already counted is kept until
  * there are two, and the one that makes two returns the coordinator's notice. So the notice is returned once per pass.
@@ -764,11 +802,12 @@ export function judgeTask(task: SwarmTask, verdict: TaskVerdict): string | undef
 /**
  * The task list after the coordinator's `items`: an item with a known id changes only the fields it gives; a new id needs
  * a title, a group of the overview and an owner (a worker's name, stored as the worker spells it); `status` starts as
- * `open` and `required` as true. Returns the whole list and the tasks the items touched; throws on anything malformed.
+ * `open` and `required` as true; an empty `parent` removes it. Returns the whole list, the tasks the items touched or
+ * `settleTasks` reopened, and the reopened; throws on anything malformed or against the rules of `done`.
  */
-export function applyTaskItems(current: readonly SwarmTask[], items: unknown, groups: ReadonlySet<string>, owners: readonly string[]): { tasks: SwarmTask[]; changed: SwarmTask[] } {
+export function applyTaskItems(current: readonly SwarmTask[], items: unknown, groups: ReadonlySet<string>, owners: readonly string[]): { tasks: SwarmTask[]; changed: SwarmTask[]; reopened: SwarmTask[] } {
   if (!Array.isArray(items) || !items.length) throw new Error("task requires items");
-  const tasks = current.map((task) => ({ ...task })), changed: SwarmTask[] = [], seen = new Set<string>();
+  const tasks = current.map((task) => ({ ...task })), changed: SwarmTask[] = [], seen = new Set<string>(), claimed = new Set<string>();
   items.forEach((item: Record<string, unknown>, index) => {
     const at = `items[${index}]`, id = clean(item?.id, `${at}.id`);
     if (seen.has(id)) throw new Error(`Duplicate task id ${id}`);
@@ -782,12 +821,15 @@ export function applyTaskItems(current: readonly SwarmTask[], items: unknown, gr
       if (!owner) throw new Error(`${at}.owner ${item.owner} is not a worker`);
       task.owner = owner;
     }
-    if (item.status !== undefined) { if (!TASK_STATUSES.includes(item.status as TaskStatus)) throw new Error(`${at}.status is one of ${TASK_STATUSES.join(", ")}`); task.status = item.status as TaskStatus; }
+    if (item.status !== undefined) { if (!TASK_STATUSES.includes(item.status as TaskStatus)) throw new Error(`${at}.status is one of ${TASK_STATUSES.join(", ")}`); task.status = item.status as TaskStatus; if (task.status === "done") claimed.add(id); }
     if (item.required !== undefined) { if (typeof item.required !== "boolean") throw new Error(`${at}.required must be true or false`); task.required = item.required; }
     if (item.dependsOn !== undefined) {
       if (!Array.isArray(item.dependsOn)) throw new Error(`${at}.dependsOn must be a list`);
       const after = [...new Set(item.dependsOn.map((dependency) => clean(dependency, `${at}.dependsOn`)))];
       if (after.length) task.dependsOn = after; else delete task.dependsOn;
+    }
+    if (item.parent !== undefined) {
+      if (item.parent === "") delete task.parent; else task.parent = clean(item.parent, `${at}.parent`);
     }
     changed.push(task);
   });
@@ -796,16 +838,20 @@ export function applyTaskItems(current: readonly SwarmTask[], items: unknown, gr
     for (const dependency of task.dependsOn ?? [])
       if (dependency === task.id || !tasks.some((other) => other.id === dependency))
         throw new Error(`Task ${task.id} depends on ${dependency}, which is not another task`);
+  for (const task of tasks)
+    if (task.parent !== undefined && (task.parent === task.id || !tasks.some((other) => other.id === task.parent)))
+      throw new Error(`Task ${task.id} is part of ${task.parent}, which is not another task`);
   const byId = new Map(tasks.map((task) => [task.id, task])), state = new Map<string, "walking" | "done">();
   const walk = (id: string, path: string[]) => {
     if (state.get(id) === "done") return;
     if (state.get(id) === "walking") throw new Error(`Tasks depend on each other in a cycle: ${[...path.slice(path.indexOf(id)), id].join(" -> ")}`);
     state.set(id, "walking");
-    for (const dependency of byId.get(id)!.dependsOn ?? []) walk(dependency, [...path, id]);
+    for (const other of [...(byId.get(id)!.dependsOn ?? []), ...partsOf(tasks, id).map((part) => part.id)]) walk(other, [...path, id]);
     state.set(id, "done");
   };
   for (const task of tasks) walk(task.id, []);
-  return { tasks, changed };
+  const reopened = settleTasks(current, tasks, claimed);
+  return { tasks, changed: [...new Set([...changed, ...reopened])], reopened };
 }
 /** One post per owner for its `tasks`, split into several when the lines would pass `maxLength`; throws when one line alone cannot fit. */
 export function taskPosts(tasks: readonly SwarmTask[], maxLength: number): { owner: string; text: string }[] {

@@ -4048,3 +4048,59 @@ test("a verify of a task is stored on it, and failures on two commits since the 
   assert.match(results, /No task nope/);
   assert.doesNotMatch(results, /maker/);
 });
+
+test("both callers meet the rules of done, and only a pass on the integration head closes a split task", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const { fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const root = mkAgentDir(agentJoin(agentTmp(), "swarm-done-"));
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...args], { cwd: root, encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main"); git("commit", "-q", "--allow-empty", "-m", "base"); git("branch", "swarm/integration");
+  const s = await swarmOn(undefined, root);
+  t.after(async () => { await s.shutdown(); rmAgentDir(root, { recursive: true, force: true }); });
+  const idle = () => s.faux.setResponses(Array.from({ length: 30 }, () => fauxAssistantMessage("ok")));
+  idle();
+  await s.swarmCall({ action: "add", name: "maker", brief: "build" });
+  await s.swarmCall({ action: "integrate" });
+  const head = git("rev-parse", "swarm/integration");
+  git("commit", "-q", "--allow-empty", "-m", "beside");
+  const side = git("rev-parse", "HEAD");
+  await s.swarmCall({ action: "overview", title: "T", goal: "g", groups: [{ id: "g", title: "G" }] });
+  const set = (...items: object[]) => s.swarmCall({ action: "task", items });
+  const fresh = (id: string, over: object = {}) => ({ id, group: "g", title: id, owner: "maker", ...over });
+  await set(fresh("p"), fresh("c1", { parent: "p" }), fresh("c2", { parent: "p" }), fresh("d", { dependsOn: ["p"] }));
+  const statuses = async () => Object.fromEntries((await s.tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, s.ctx)).details.tasks.map((task: any) => [task.id, task.status]));
+  const until = async (done: () => Promise<boolean>) => { const deadline = Date.now() + 10_000; while (!await done() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10)); };
+  const transcript = async () => (await s.tools.swarm_read.execute("id", { action: "transcript", name: "maker" }, undefined, undefined, s.ctx)).content[0].text;
+  const worker = async (taskId: string, taskStatus: string, said: RegExp) => {
+    s.faux.setResponses([fauxAssistantMessage(fauxToolCall("swarm", { action: "task", taskId, taskStatus }), { stopReason: "toolUse" }), ...Array.from({ length: 10 }, () => fauxAssistantMessage("ok"))]);
+    await s.swarmCall({ action: "post", text: `@maker set ${taskId}` });
+    await until(async () => said.test(await transcript()));
+    assert.match(await transcript(), said);
+    idle();
+  };
+
+  await assert.rejects(set({ id: "p", status: "done" }), /cannot be done before c1, c2/);
+  await worker("p", "done", /cannot be done before c1, c2/);
+  assert.equal((await statuses()).p, "open");
+
+  const verify = (sha: string, verdict = "pass") => s.swarmCall({ action: "verify", taskId: "p", sha, verdict, summary: "looked", checks: ["true"] });
+  assert.match((await verify(head)).content[0].text, /does not prove task p .*not all done/);
+  await set({ id: "c1", status: "done" }, { id: "c2", status: "done" });
+  await assert.rejects(set({ id: "p", status: "done" }), /needs a pass verify/);
+  assert.match((await verify(side)).content[0].text, /does not prove task p .*integration branch/);
+  await assert.rejects(set({ id: "p", status: "done" }), /needs a pass verify/);
+  assert.doesNotMatch((await verify(head)).content[0].text, /does not prove/);
+  await worker("p", "done", /Task p · g · done/);
+  await set({ id: "d", status: "done" });
+
+  await worker("c1", "in_progress", /Reopened with it: p, d/);
+  assert.deepEqual(await statuses(), { p: "open", c1: "in_progress", c2: "done", d: "open" });
+  await assert.rejects(s.swarmCall({ action: "finish" }), /required tasks open: p \(open/);
+
+  await set({ id: "c1", status: "done" });
+  await assert.rejects(set({ id: "p", status: "done" }), /needs a pass verify/, "the earlier pass is stale");
+  await verify(head);
+  await set({ id: "p", status: "done" }, { id: "d", status: "done" });
+  await verify(head, "fail");
+  assert.deepEqual(await statuses(), { p: "open", c1: "done", c2: "done", d: "open" });
+});

@@ -233,7 +233,14 @@ Worker posts are treated as untrusted text: they may inform the coordinator but 
 
 ## Goals and tasks
 
-The coordinator sets a goal with groups, then creates tasks. Each task has an owner and a status: `open`, `in_progress`, `review`, `done` or `blocked`. A task can be optional and can come after other tasks.
+The coordinator sets a goal with groups, then creates tasks. Each task has an owner and a status: `open`, `in_progress`, `review`, `done` or `blocked`. A task can be optional, can come after other tasks (`dependsOn`) and can be a part of a bigger one (`parent`, shown as `part of <id>`).
+
+Both the coordinator and the owning worker meet the same rules when a task is set to `done`:
+
+- the tasks it comes after and its parts are done; several tasks set done in one call are judged together;
+- a task with parts also needs a passing check of its own (`verify` with its `taskId`), started after all parts were done. Where the repository has an integration branch, the check must be of that branch's latest commit.
+
+A task that stops meeting a rule is reopened, and so is everything that relied on it: a part or dependency goes back to work, a part or dependency is added, or the parent fails a check. A new part also discards the parent's earlier pass. The owners of reopened tasks are told.
 
 The progress on the board is counted from the tasks: `1/8 7 in review` means one task is done and seven wait for the coordinator to accept them. Each owner gets a post with its tasks; setting a task to `done` posts nothing and wakes no one. Reopening a required task restarts stall monitoring. A worker can change the status of its own tasks only.
 

@@ -271,7 +271,8 @@ const managerSchema = Type.Object({
         owner: Type.Optional(Type.String({ minLength: 1, maxLength: 48 })),
         status: Type.Optional(stringEnum(TASK_STATUSES)),
         required: Type.Optional(Type.Boolean()),
-        dependsOn: Type.Optional(Type.Array(Type.String({ maxLength: 48 }), { maxItems: 16 }))
+        dependsOn: Type.Optional(Type.Array(Type.String({ maxLength: 48 }), { maxItems: 16 })),
+        parent: Type.Optional(Type.String({ maxLength: 48 }))
       }),
       {
         minItems: 1,
@@ -280,7 +281,9 @@ const managerSchema = Type.Object({
           "task: create or update tasks by id; a new id needs title, group (a group id of the overview) and owner (a" +
             " worker name); status defaults to open and required to true; a known id changes only the fields given; an owner" +
             " is told of its changed tasks, except those set to done. A task a worker left in review stays open until you set" +
-            " it to done"
+            " it to done. No task is done before the tasks in its dependsOn and its parts (the tasks naming it as parent; empty" +
+            " string removes the link); one with parts also needs a pass verify with its taskId after they are done, on the" +
+            " integration branch head when there is one. Reopening or adding a part or dependency reopens what relied on it"
       }
   )), cleanup: Type.Optional(
     Type.Boolean({
@@ -735,7 +738,7 @@ export default function (pi: ExtensionAPI) {
             const posts = taskPosts(result.changed.filter((task) => task.status !== "done"), MAX_POST_LENGTH);
             doc.tasks = result.tasks;
             if (posts.length) doc.taskNotices = [...detached(doc.taskNotices ?? []), ...posts.map(({ text }) => ({ id: randomUUID(), text }))];
-            return detached(result.changed);
+            return { tasks: detached(result.changed), reopened: result.reopened.map((task) => task.id) };
           }, BACKGROUND_CONTEXT);
           const delivered = await deliverTaskNotices(runtime, ref);
           const latest = await snapshot(runtime), open = openRequiredTasks(latest).length;
@@ -744,10 +747,10 @@ export default function (pi: ExtensionAPI) {
             content: [
               {
                 type: "text",
-                text: `Tasks updated: ${changed.map(taskLine).join("; ")}. Notified ${delivered.join(", ") || "no workers"}; ${open} required task${open === 1 ? "" : "s"} open.`
+                text: `Tasks updated: ${changed.tasks.map(taskLine).join("; ")}.${changed.reopened.length ? ` Reopened: ${changed.reopened.join(", ")}.` : ""} Notified ${delivered.join(", ") || "no workers"}; ${open} required task${open === 1 ? "" : "s"} open.`
               }
             ],
-            details: { tasks: changed, open: open }
+            details: { tasks: changed.tasks, open: open }
           };
         }
         case "title": {

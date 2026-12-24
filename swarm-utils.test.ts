@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { POST_KINDS, inferPostKind, hasEvidenceSource, unfinishedWork, pickIntegration, verificationStatus, verificationBadge, boardRow, isPaused, displayStatus, statusBar, loopOf, stallRules, toolOutcomes, waitEdges, waitersOn, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, modelFamily, overview, planCard, reaches, boardView, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, BRIEF_DISCIPLINE, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type SwarmTask, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, overviewOf, openRequiredTasks, applyTaskItems, taskPosts, widgetLines, formatTokens, formatCost, contextPercent, contextLevel, usageText } from "./swarm-utils.ts";
+import { POST_KINDS, inferPostKind, hasEvidenceSource, unfinishedWork, pickIntegration, verificationStatus, verificationBadge, boardRow, isPaused, displayStatus, statusBar, loopOf, stallRules, toolOutcomes, waitEdges, waitersOn, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, modelFamily, overview, planCard, reaches, boardView, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, BRIEF_DISCIPLINE, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type SwarmTask, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, overviewOf, openRequiredTasks, applyTaskItems, unprovenBy, taskPosts, widgetLines, formatTokens, formatCost, contextPercent, contextLevel, usageText } from "./swarm-utils.ts";
 
 const rows = [
   { seq: 1, id: "a", workerId: "lead", text: "hello", mentions: ["worker"], timestamp: "now" },
@@ -374,6 +374,35 @@ test("task dependencies may not form a cycle, however long", () => {
   assert.equal(chain.tasks.length, 3, "a diamond is no cycle");
   assert.throws(() => applyTaskItems(chain.tasks, [{ id: "a", dependsOn: ["c"] }], groups, owners), /cycle/);
   assert.throws(() => applyTaskItems(chain.tasks, [{ id: "a", dependsOn: ["b"] }], groups, owners), /cycle/);
+});
+
+test("done waits for dependencies and parts, a parent needs its own proof, and reopening propagates", () => {
+  const groups = new Set(["g1"]), owners = ["Builder"];
+  const apply = (tasks: SwarmTask[], ...items: object[]) => applyTaskItems(tasks, items, groups, owners);
+  const fresh = (id: string, over: object = {}) => ({ id, title: id, group: "g1", owner: "builder", ...over });
+  const made = apply([], fresh("p"), fresh("c1", { parent: "p" }), fresh("c2", { parent: "p" }), fresh("d", { dependsOn: ["c1"] })).tasks;
+  assert.throws(() => apply(made, { id: "d", status: "done" }), /d cannot be done before c1/);
+  assert.throws(() => apply(made, { id: "p", status: "done" }), /p cannot be done before c1, c2/);
+  assert.throws(() => apply(made, { id: "p", parent: "ghost" }), /part of ghost/);
+  assert.throws(() => apply(made, { id: "p", parent: "c1" }), /cycle/);
+  assert.throws(() => apply(made, { id: "c1", dependsOn: ["p"] }), /cycle/, "a cycle across both kinds of link");
+  const parts = apply(made, { id: "d", status: "done" }, { id: "c1", status: "done" }, { id: "c2", status: "done" }).tasks;
+  assert.throws(() => apply(parts, { id: "p", status: "done" }), /needs a pass verify/);
+
+  const early = "2000-01-01T00:00:00.000Z", late = "2999-01-01T00:00:00.000Z";
+  assert.match(unprovenBy(parts, "p", early, true)!, /not all done when the checks began/);
+  assert.match(unprovenBy(parts, "p", late, false)!, /head of the integration branch/);
+  assert.equal(unprovenBy(parts, "p", late, true), undefined);
+  assert.equal(unprovenBy(parts, "d", early, false), undefined, "a task without parts needs no proof");
+
+  const proven = parts.map((item) => item.id === "p" ? { ...item, proven: true } : item);
+  const whole = apply(proven, { id: "p", status: "done" }, fresh("e", { dependsOn: ["p"], status: "done" })).tasks;
+  const back = apply(whole, { id: "c1", status: "in_progress" });
+  assert.deepEqual(back.reopened.map((item) => item.id).sort(), ["d", "e", "p"]);
+  assert.ok(back.tasks.every((item) => item.id === "c2" ? item.status === "done" : item.status !== "done"));
+  const grown = apply(whole, fresh("c3", { parent: "p", status: "done" }));
+  assert.deepEqual(grown.reopened.map((item) => item.id).sort(), ["e", "p"], "a new part takes the proof away");
+  assert.deepEqual(apply(whole, { id: "c1", parent: "" }).reopened, [], "removing a part keeps the proof");
 });
 
 test("task posts hold one owner's tasks each and split under the cap, never losing a line", () => {

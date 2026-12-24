@@ -16,6 +16,10 @@ import {
   boardView,
   reaches,
   judgeTask,
+  openRequiredTasks,
+  settleTasks,
+  taskPosts,
+  unprovenBy,
   type TaskVerdict,
   describeFailure,
   displayStatus,
@@ -44,6 +48,7 @@ import {
   type PostMeta,
   type PostSource,
   type Stall,
+  type SwarmTask,
   type VerificationRecord
 } from "./swarm-utils.ts";
 import { BoardPosted, MAX_MESSAGES, MAX_POST_LENGTH, type RuntimeRef, SHA_RE, Swarm, type SwarmState, type WaitCheckpoint, type Waiter, Waiters, type WorkerRecord, detached, snapshot, stateSchema, waitMs } from "./swarm-state.ts";
@@ -586,7 +591,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
   if (args.action === "task") {
     if (!worker) throw new Error("Only swarm workers can update tasks");
     // Checked and written in one commit: only the owner moves a task, and only its status.
-    const task = await runtime.harness.commit(async (tx) => {
+    const changed = await runtime.harness.commit(async (tx) => {
       // The caller is the active worker of this conversation now, not the one the snapshot saw: a stopped worker's same-name replacement owns its tasks.
       const doc = await tx.doc(Swarm), active = doc.workers.find((item) => item.conversationId === caller && item.status !== "stopped");
       if (!active) throw new Error("Only an active swarm worker can update tasks");
@@ -594,11 +599,15 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
       // A task that is not yours is refused as one that does not exist: its owner stays unknown to a guess.
       if (!own) throw new Error(`No task ${args.taskId ?? ""} of yours; yours: ${mine.map((item) => item.id).join(", ") || "none"}`);
       if (!args.taskStatus) throw new Error("task requires taskStatus");
+      const before = detached(doc.tasks!);
       own.status = args.taskStatus;
-      return detached(own);
+      const reopened = settleTasks(before, doc.tasks!, new Set(args.taskStatus === "done" ? [own.id] : []));
+      tellReopened(doc, reopened);
+      return { task: detached(own), reopened: reopened.map((item) => item.id), open: openRequiredTasks(doc).length };
     }, context);
-    if (task.required && task.status !== "done") ensureMonitor(ref);
-    return { output: `Task ${taskLine(task)}` };
+    if (changed.reopened.length) await deliverTaskNotices(runtime, ref);
+    if (changed.open) ensureMonitor(ref);
+    return { output: `Task ${taskLine(changed.task)}${changed.reopened.length ? `\nReopened with it: ${changed.reopened.join(", ")}` : ""}` };
   }
   if (args.action === "verify") {
     if (!worker) throw new Error("Only swarm workers can verify");
@@ -737,6 +746,7 @@ export async function verifyCommit(runtime: DurableRuntime, input: { ref?: Runti
   if (args.taskId !== undefined && !state.tasks?.some((task) => task.id === args.taskId)) throw new Error(`No task ${args.taskId}`);
   const repo = await verifyRepo(state, input, signal);
   const gitDir = await gitDirOf(repo, signal), sha = await resolveCommit(repo, short, signal);
+  const since = new Date().toISOString();
   const checks = commands.length ? await runChecksAt(repo, sha, commands, signal, input.timeoutMs) : [];
   const failed = checks.find((check) => check.exitCode !== 0);
   const judged: TaskVerdict = {
@@ -745,12 +755,19 @@ export async function verifyCommit(runtime: DurableRuntime, input: { ref?: Runti
     // A refused pass keeps only what the check said: its summary claims success.
     ...(args.verdict === "fail" ? { summary: summary.slice(0, 500) } : {}),
   };
+  // Set before the pass is judged; a failure proves nothing wherever it ran.
+  let atHead = false, unproven: string | undefined;
   // The notice enters the outbox in the commit that stores the failure, so a restart neither loses nor repeats it.
   const judge = (doc: SwarmState) => {
     const task = doc.tasks?.find((item) => item.id === args.taskId);
     if (!task) throw new Error(`No task ${args.taskId}`);
     const notice = judgeTask(task, judged);
     if (notice) doc.taskNotices = [...detached(doc.taskNotices ?? []), { id: randomUUID(), text: notice, author: "monitor" }];
+    const before = detached(doc.tasks!);
+    unproven = judged.verdict === "pass" ? unprovenBy(doc.tasks!, task.id, since, atHead) : undefined;
+    if (judged.verdict === "fail") delete task.proven;
+    else if (!unproven) task.proven = true;
+    tellReopened(doc, settleTasks(before, doc.tasks!, new Set()));
   };
   if (args.verdict === "pass" && failed) {
     if (args.taskId !== undefined) {
@@ -764,6 +781,7 @@ export async function verifyCommit(runtime: DurableRuntime, input: { ref?: Runti
   const integration = state.integrations?.find((item) => item.gitDir === gitDir);
   const [head] = integration ? await integrationHeads([integration], signal) : [];
   const branch = integration && head && await isAncestor(repo, sha, head, signal) ? integration.branch : undefined;
+  atHead = !integration || head === sha;
   const text = checks.length ? `${summary}\nChecks the runtime ran:${checks.map((check) => `\n${ranLine(check.command)}: ${check.exitCode === null ? "killed" : `exit ${check.exitCode}`}, ${check.durationMs} ms`).join("")}` : summary;
   const posted = await appendMessage(runtime, input.verifier, text + about, undefined, {
     kind: "review",
@@ -779,8 +797,12 @@ export async function verifyCommit(runtime: DurableRuntime, input: { ref?: Runti
     ...posted,
     status,
     output: `Recorded verification ${posted.verification?.id ?? ""} (${args.verdict}${ran ? `; ran ${ran}` : ""}) of ${
-      repoName(repo)}${branch ? ` ${branch}` : ""} at ${sha}${args.taskId === undefined ? "" : ` for task ${args.taskId}`} as #${posted.message.seq}.${status ? ` ${verificationBadge(status)}` : ""}`
+      repoName(repo)}${branch ? ` ${branch}` : ""} at ${sha}${args.taskId === undefined ? "" : ` for task ${args.taskId}`} as #${posted.message.seq}.${unproven ? ` It does not prove task ${args.taskId} as the whole of its parts: ${unproven}.` : ""}${status ? ` ${verificationBadge(status)}` : ""}`
   };
+}
+/** Puts what the owners of tasks a write reopened are told into the outbox, in the commit that reopened them. */
+function tellReopened(doc: SwarmState, reopened: readonly SwarmTask[]) {
+  if (reopened.length) doc.taskNotices = [...detached(doc.taskNotices ?? []), ...taskPosts(reopened, MAX_POST_LENGTH).map(({ text }) => ({ id: randomUUID(), text, author: "monitor" as const }))];
 }
 /** The repository a verify is about, as `verifyCommit` says. */
 async function verifyRepo(state: Readonly<SwarmState>, input: { home: string; cwd?: string; args: VerifyArgs }, signal?: AbortSignal): Promise<string> {
