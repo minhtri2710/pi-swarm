@@ -469,7 +469,7 @@ export default function (pi: ExtensionAPI) {
       "There is one shared board: address recipients at the start of the post (@name, @group for <base>-1..k, or" +
         " @all); @names later in the text are references, not recipients. A post with no leading recipient wakes nobody" +
         " (non-blind members still see it on read).",
-      "Set tools per worker to fit its slice, for example read-only tools for a verifier or mcp__<server>__* for a worker that owns a server.",
+      "Set tools per worker to fit its slice, for example read-only tools for a reviewer (a verifier needs bash to run checks) or mcp__<server>__* for a worker that owns a server.",
       DELEGATION_ROUTING
     ],
     async execute(_id, params, signal, _onUpdate, ctx: ExtensionToolContext) {

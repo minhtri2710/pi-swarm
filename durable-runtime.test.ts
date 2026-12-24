@@ -4265,3 +4265,58 @@ test("a blind member's model is an independent one with quota; when every indepe
   await plan();
   assert.match(cards.at(-1)!, /judge · openai\/gpt-5\//);
 });
+test("verify runs checks only for a worker that has a shell tool: not for one without, a fork of it, or after a restart", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const { existsSync } = await import("node:fs");
+  const { fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const { default: swarm } = await import("./index.ts"); const { snapshot } = await import("./swarm-state.ts");
+  const root = mkAgentDir(agentJoin(agentTmp(), "swarm-shell-")), repo = agentJoin(root, "repo"), marker = agentJoin(root, "ran");
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...args], { cwd: root, encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main", repo); git("-C", repo, "commit", "-q", "--allow-empty", "-m", "base");
+  const sha = git("-C", repo, "rev-parse", "HEAD");
+  const s = await swarmOn(undefined, repo);
+  // On disk, so the session can be closed and opened again.
+  s.ctx.sessionManager.getSessionDir = () => agentJoin(root, "session");
+  (await import("node:fs")).mkdirSync(agentJoin(root, "session"));
+  let stop = s.shutdown;
+  t.after(async () => { await stop(); rmAgentDir(root, { recursive: true, force: true }); });
+  const verify = (args: object) => fauxAssistantMessage(fauxToolCall("swarm", { action: "verify", sha, summary: "looked", ...args }), { stopReason: "toolUse" });
+  const checks = ["touch " + marker];
+  const worker = async (name: string) => (await snapshot(await getDurableRuntime(s.ctx, "pi-swarm"))).workers.find((item) => item.name === name)!;
+  // How often the worker was refused, once its run has ended.
+  const refusals = async (name: string, atLeast = 0) => {
+    let found = 0;
+    for (const end = Date.now() + 5000; Date.now() < end;) {
+      const { harness } = await getDurableRuntime(s.ctx, "pi-swarm"), item = await worker(name);
+      found = JSON.stringify((await (await harness.conversation(item.conversationId as never, BACKGROUND_CONTEXT))!.context(BACKGROUND_CONTEXT)).messages).match(/Your tools include no shell/g)?.length ?? 0;
+      if (item.status !== "working" && found >= atLeast) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return found;
+  };
+  const verdicts = async () => ((await snapshot(await getDurableRuntime(s.ctx, "pi-swarm"))).verifications ?? []).map((item) => [item.verifier, item.verdict, item.checks?.length ?? 0]);
+  s.faux.setResponses([verify({ verdict: "pass", checks }), verify({ verdict: "fail", checks }), verify({ verdict: "pass" }), verify({ verdict: "fail" }), fauxAssistantMessage("done")]);
+  await s.swarmCall({ action: "add", name: "reader", brief: "check", tools: ["read", "grep", "find"] });
+  assert.equal(await refusals("reader"), 3, "a pass or a fail with checks, and a pass without, tell it what to do instead");
+  assert.equal(existsSync(marker), false, "no check ran");
+  assert.deepEqual(await verdicts(), [["reader", "fail", 0]], "a fail verdict without checks is recorded");
+  // A fork is given no tools of its own: it keeps the ones its parent's conversation stores.
+  s.faux.setResponses([verify({ verdict: "pass", checks }), fauxAssistantMessage("done")]);
+  await s.swarmCall({ action: "add", name: "copy", brief: "again", fork: "reader" });
+  assert.equal(await refusals("copy"), 4);
+  assert.equal(existsSync(marker), false, "no check ran for the fork");
+  // The session closes and a next instance opens it: the stored tools still decide.
+  await s.shutdown();
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: () => {} } as any);
+  stop = () => on.session_shutdown({ reason: "quit" }, s.ctx);
+  s.faux.setResponses([verify({ verdict: "pass", checks }), fauxAssistantMessage("done")]);
+  await tools.swarm.execute("id", { action: "post", text: "@reader verify it again" }, undefined, undefined, s.ctx);
+  assert.equal(await refusals("reader", 4), 4);
+  assert.equal(existsSync(marker), false, "no check ran after the restart");
+  s.faux.setResponses([verify({ verdict: "pass", checks }), fauxAssistantMessage("done")]);
+  await tools.swarm.execute("id", { action: "add", model: s.spec, name: "runner", brief: "check", tools: ["read", "bash"] }, undefined, undefined, s.ctx);
+  assert.equal(await refusals("runner"), 0);
+  assert.equal(existsSync(marker), true, "a worker with bash has its checks run");
+  assert.deepEqual((await verdicts()).at(-1), ["runner", "pass", 1]);
+});

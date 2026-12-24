@@ -616,6 +616,12 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
   if (args.action === "verify") {
     if (!worker) throw new Error("Only swarm workers can verify");
     if (!ref.cwd) throw new Error("verify needs the coordinator's cwd");
+    // Checks run through the host's shell. The agent is the conversation's stored one, which a fork copies and a restart keeps.
+    if (args.checks?.length || args.verdict === "pass") {
+      const agent = await api.agent(context);
+      if (![...agent.tools, ...agent.callable].some((tool) => SHELL_TOOLS.has(tool.name)))
+        throw new Error("Your tools include no shell, so verify runs no checks for you and cannot record a pass. Post the commit and the commands to @coordinator, which can run them, or record verdict: 'fail' without checks.");
+    }
     const done = await verifyCommit(runtime, { ref, verifier: worker.name, home: ref.cwd, cwd: worker.repo, args, signal: context.abortSignal });
     toCoordinator(ref, done.message);
     await deliver(runtime, done.workers, done.message, done.woken);
@@ -713,6 +719,8 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
   if (isPark) return { kind: "sleep", checkpoint: { cursor }, signals: [BoardPosted.key("board")] };
   return { kind: "sleep", checkpoint: { cursor }, signals: [BoardPosted.key("board")], until: api.now() + waitMs(args.timeoutMs) };
 }
+/** The tools that run a command of the caller's choosing on the host. */
+const SHELL_TOOLS: ReadonlySet<string> = new Set(["bash", "pi-background"]);
 /** What `verify` takes from either tool's arguments. */
 type VerifyArgs = { taskId?: string; sha?: string; verdict?: "pass" | "fail"; summary?: string; text?: string; sources?: PostSource[]; repo?: string; checks?: string[]; failedTaskIds?: string[] };
 /** The most check commands one verify runs. */

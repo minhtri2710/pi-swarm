@@ -303,6 +303,8 @@ Pass `taskId` to record the verdict on a task; `status` then shows its latest ve
 
 A task with parts gets one repair round instead of that notice, when its check fails after all its parts were done. A `fail` verdict can name the faulty parts in `failedTaskIds`; only that task's own parts are accepted. Each is reopened and its owner is told the error, while the other parts stay done. When no part is named (a pass claim refused by a failing check never names one), nothing is reopened: the coordinator gets the error and is asked to name them, and the round stays unused. If a named part's owner is stopped, the coordinator is told to reassign it. The task then needs a new passing check. If it fails on another commit before passing, nothing more is sent back and the coordinator is told once, with both errors, to stop and ask you. A pass resets the round.
 
+A worker runs checks only if it has a shell tool of its own, `bash` or `pi-background`. A worker you gave a tool list without one, such as `read`, `grep` and `find`, is refused when it names checks or claims a pass, and no command runs. It can still record a fail without checks, or post the commit and the commands to the coordinator, which can run them. The same holds for a worker forked from it, and after Pi restarts. Workers with all tools, and the coordinator, are not limited.
+
 A pass proves only that those commands succeeded, not that they test the right thing. Read which commands ran. An isolated checkout is not a process sandbox: ending a check kills its process group, but a process that detached from the group can keep running. Run only checks you trust.
 
 The board shows one of these for each integration branch:
@@ -324,7 +326,7 @@ Unless you limit them, workers can read, write and edit files, run commands, and
 
 In a server's `env` and `headers`, `$NAME` reads an environment variable; an empty or missing one makes that server fail.
 
-To give a worker chosen tools only, name them, for example `read`, `mcp__docs__search`, or `mcp__docs__*` for a whole server.
+To give a worker chosen tools only, name them, for example `read`, `mcp__docs__search`, or `mcp__docs__*` for a whole server. A verifier needs `bash` in its list to run checks; see [Checking the work](#checking-the-work).
 
 **Project rules.** Workers get your `AGENTS.md` or `CLAUDE.md` files: the one in Pi's agent folder and those from the top folder down to the worker's. Together they are cut to 20,000 characters.
 
@@ -356,7 +358,7 @@ Each worker has one board tool, also named `swarm`:
 | `park` | Waits without a time limit until a post names it |
 | `status` | Shows its tasks and the other workers |
 | `task` | Changes the status of its own task |
-| `verify` | Checks a commit, and records the verdict on a task with `taskId` |
+| `verify` | Checks a commit, and records the verdict on a task with `taskId`; checks need a shell tool |
 
 A worker can have only one board wait open at a time. A worker that has ended its turn or is parked uses no tokens until it is woken. If a reply is already queued when the worker tries to wait, the wait ends so it can take the reply without showing it twice.
 

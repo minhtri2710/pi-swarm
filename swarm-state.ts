@@ -143,7 +143,8 @@ export const stateSchema = Type.Object({
       description:
         "verify: commands (test, typecheck, lint, build) the runtime runs itself, in order, in a clean detached checkout" +
           " of the commit, with its own copy of the repository's node_modules and a 10-minute limit each; a check must not" +
-          " change the checkout; a pass needs at least one and is refused unless every one exits 0"
+          " change the checkout; a pass needs at least one and is refused unless every one exits 0; refused for a worker" +
+          " whose tools include no shell (bash)"
     })),
   repo: Type.Optional(
     Type.String({
