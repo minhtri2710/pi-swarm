@@ -3,6 +3,7 @@ import { realpath } from "node:fs/promises";
 import { Type, type Static } from "typebox";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
 import { configure, ConversationBusy, InboxDoc, LiveDoc, defineExtension, defineTool, type Conversation, type ConversationId, type SubmissionId, type TaskId, type ToolExecutionApi, type ToolPark } from "@earendil-works/pi-durable";
 import { processState } from "@minhtri2710/pi-durable-shared/process-state";
 import { fallbackModel, isTransientModelError, readLevels, reportModelFallback, TASK_LEVELS } from "@minhtri2710/pi-durable-shared/levels";
@@ -898,7 +899,8 @@ async function switchWorkerModel(
   runtime: DurableRuntime,
   registry: NonNullable<RuntimeRef["modelRegistry"]>,
   worker: WorkerRecord,
-  submissionId: number
+  submissionId: number,
+  failure: JsonValue | undefined
 ): Promise<{ submissionId: number; from: string; to: string } | { from: string; attempted: string[]; left: string } | undefined> {
   syncRuntimeModels(runtime, registry);
   const conversation = await runtime.harness.conversation(worker.conversationId as ConversationId, BACKGROUND_CONTEXT);
@@ -914,7 +916,7 @@ async function switchWorkerModel(
     const builderProviders = new Set(builderSpecs.map(providerOfSpec)), builderFamilies = new Set(builderSpecs.map(modelFamily));
     const skip = (entry: { model: string }) => builderProviders.has(providerOfSpec(entry.model)) ? "a builder's provider" : builderFamilies.has(modelFamily(entry.model)) ? "a builder's model family" : undefined;
     const skipped = new Map<string, string>();
-    const next = fallbackModel(levels, registry, { provider: current.model.slice(0, slash), modelId: current.model.slice(slash + 1) }, attempted, { anyLevel: current.blind, skip, onSkip: (model, reason) => skipped.set(model, reason) });
+    const next = fallbackModel(levels, registry, { provider: current.model.slice(0, slash), modelId: current.model.slice(slash + 1) }, attempted, failure, { anyLevel: current.blind, skip, onSkip: (model, reason) => skipped.set(model, reason) });
     let admitted: number | undefined;
     // A continue must be the commit's first table write; a run already going on queued posts settles the worker on its own.
     if (next) try { admitted = await conversation.admit(tx, { type: "continue" }); } catch (error) { if (error instanceof ConversationBusy) return undefined; throw error; }
@@ -963,7 +965,7 @@ export async function settleWorker(runtime: DurableRuntime, worker: WorkerRecord
     if (!submission) throw new Error(`Worker ${worker.name} submission is missing`);
     const settled = await submission.wait(BACKGROUND_CONTEXT);
     const ref = [...refs.values()].find((item) => item.value === runtime);
-    const switched = settled.status === "unanswered" && isTransientModelError(settled.reason, settled.detail) && ref?.modelRegistry ? await switchWorkerModel(runtime, ref.modelRegistry, worker, submissionId) : undefined;
+    const switched = settled.status === "unanswered" && isTransientModelError(settled.reason, settled.detail) && ref?.modelRegistry ? await switchWorkerModel(runtime, ref.modelRegistry, worker, submissionId, settled.detail) : undefined;
     if (switched)
       reportModelFallback({
         sessionId: runtime.sessionId,

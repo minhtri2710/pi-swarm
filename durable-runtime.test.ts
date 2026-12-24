@@ -2130,9 +2130,10 @@ test("no worker is forked into or from a blind one, and a plan puts a blind veri
 test("4.1 plan pins resolved model and thinking for every member so startBatch never re-resolves level or breaks blind diversity", async () => {
   const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts");
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
-  const { resetModelLoad, resetDemotedModels } = await import("@minhtri2710/pi-durable-shared/levels");
+  const { resetModelLoad } = await import("@minhtri2710/pi-durable-shared/levels");
+  const { clearModelCooldowns } = await import("@minhtri2710/pi-durable-shared/cooldowns");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
-  resetModelLoad(); resetDemotedModels();
+  resetModelLoad(); clearModelCooldowns();
   const alpha = fauxProvider({ provider: "alpha", models: [{ id: "claude-1" }] });
   const beta = fauxProvider({ provider: "beta", models: [{ id: "gemini-1" }] });
   const all = [alpha.getModel("claude-1")!, beta.getModel("gemini-1")!];
@@ -2165,7 +2166,7 @@ test("4.1 plan pins resolved model and thinking for every member so startBatch n
     const workers = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers;
     // Without pinning, startBatch would call resolveLevel a second time (after pick load shifted!) and diverge from the card.
     assert.deepEqual(workers.map((w) => `${w.name}=${w.model}:${w.thinking}`), ["api=alpha/claude-1:high", "judge=beta/gemini-1:medium"]);
-  } finally { unregister(); resetModelLoad(); resetDemotedModels(); await on.session_shutdown({ reason: "quit" }, ctx); }
+  } finally { unregister(); resetModelLoad(); clearModelCooldowns(); await on.session_shutdown({ reason: "quit" }, ctx); }
 });
 
 test("4.2 blind worker ignores pre-join posts (since: 0, omitted since, wait since: 0) and other builders' briefs mentioning it", async () => {
@@ -2208,9 +2209,10 @@ test("4.2 blind worker ignores pre-join posts (since: 0, omitted since, wait sin
 test("4.2 blind provider/family selection respects existing builders, level search, fallback thinking, and switchWorkerModel exclusion", async () => {
   const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts");
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
-  const { resetModelLoad, resetDemotedModels } = await import("@minhtri2710/pi-durable-shared/levels");
+  const { resetModelLoad } = await import("@minhtri2710/pi-durable-shared/levels");
+  const { clearModelCooldowns } = await import("@minhtri2710/pi-durable-shared/cooldowns");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
-  resetModelLoad(); resetDemotedModels();
+  resetModelLoad(); clearModelCooldowns();
   const price = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   const openrouter = fauxProvider({ provider: "openrouter", models: [{ id: "anthropic/claude-3.7-sonnet" }, { id: "google/gemini-2.5-pro" }] });
   const anthropic = fauxProvider({ provider: "anthropic", models: [{ id: "claude-sonnet-4" }] });
@@ -2281,15 +2283,16 @@ test("4.2 blind provider/family selection respects existing builders, level sear
     }
     assert.equal(blindv.model, "openrouter/google/gemini-2.5-pro", "blind fallback skipped anthropic provider and claude family");
     assert.equal(blindv.attemptedModels, undefined, "attemptedModels cleared on success and never polluted by excluded builder models");
-  } finally { unregister(); resetModelLoad(); resetDemotedModels(); await on.session_shutdown({ reason: "quit" }, ctx); }
+  } finally { unregister(); resetModelLoad(); clearModelCooldowns(); await on.session_shutdown({ reason: "quit" }, ctx); }
 });
 
 /** A swarm with a builder on anthropic/claude-sonnet-4 and the worker "judge", added on zai/glm-5.4 as `params` say; every request to zai ends in `error`, every other model answers. No one is signed in to xai. */
 async function judgeSwarm(levels: LevelsConfig, error: string, params: object) {
-  const { resetDemotedModels, resetModelLoad } = await import("@minhtri2710/pi-durable-shared/levels");
+  const { resetModelLoad } = await import("@minhtri2710/pi-durable-shared/levels");
+  const { clearModelCooldowns } = await import("@minhtri2710/pi-durable-shared/cooldowns");
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
   const { snapshot, Swarm } = await import("./swarm-state.ts");
-  resetDemotedModels(); resetModelLoad();
+  clearModelCooldowns(); resetModelLoad();
   const s = await swarmOn();
   const ids: Record<string, string[]> = { zai: ["glm-5.4"], anthropic: ["claude-sonnet-4", "claude-opus-4"], openrouter: ["anthropic/claude-3.7-sonnet"], openai: ["gpt-5"], google: ["gemini-2.5-flash"], xai: ["grok-3"] };
   const fauxes = Object.fromEntries(Object.entries(ids).map(([provider, models]) => [provider, fauxProvider({ provider, models: models.map((id) => ({ id })) })]));
@@ -2312,7 +2315,7 @@ async function judgeSwarm(levels: LevelsConfig, error: string, params: object) {
     throw new Error("judge did not settle");
   };
   const notices = async () => (await snapshot(runtime)).messages.filter((message) => message.workerId === "monitor").map((message) => message.text);
-  return { ...s, used, settled, notices, shutdown: async () => { unregister(); resetDemotedModels(); resetModelLoad(); await s.shutdown(); } };
+  return { ...s, used, settled, notices, shutdown: async () => { unregister(); clearModelCooldowns(); resetModelLoad(); await s.shutdown(); } };
 }
 const GLM_QUOTA = "429 {\"error\":{\"code\":\"1308\",\"message\":\"Usage limit reached for 5 hour\"}}";
 
@@ -2886,9 +2889,10 @@ test("Wave 4: startBatch rollback deletes verifiedSha on failed detached verifie
 test("a plan holds its members' level picks only while it may start: they spread members of one level, a cancelled plan releases them, and a model switch reserves nothing", async () => {
   const { default: swarm } = await import("./index.ts");
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
-  const { modelLoad, resetModelLoad, resetDemotedModels } = await import("@minhtri2710/pi-durable-shared/levels");
+  const { modelLoad, resetModelLoad } = await import("@minhtri2710/pi-durable-shared/levels");
+  const { clearModelCooldowns } = await import("@minhtri2710/pi-durable-shared/cooldowns");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
-  resetModelLoad(); resetDemotedModels();
+  resetModelLoad(); clearModelCooldowns();
   const alpha = fauxProvider({ provider: "alpha", models: [{ id: "a-1" }] }), beta = fauxProvider({ provider: "beta", models: [{ id: "b-1" }] });
   const all = [alpha.getModel("a-1")!, beta.getModel("b-1")!];
   const unregister = registerLevelsProvider(() => ({ hard: [{ model: "alpha/a-1" }, { model: "beta/b-1" }] }));
@@ -2930,7 +2934,7 @@ test("a plan holds its members' level picks only while it may start: they spread
     answers.push("Start");
     await plan();
     assert.deepEqual([...modelLoad()].sort(), [["alpha/a-1", 1], ["beta/b-1", 1]], "a started plan's picks count until its workers' requests take over");
-  } finally { unregister(); resetModelLoad(); resetDemotedModels(); await on.session_shutdown({ reason: "quit" }, ctx); }
+  } finally { unregister(); resetModelLoad(); clearModelCooldowns(); await on.session_shutdown({ reason: "quit" }, ctx); }
 });
 
 test("plan select dialogs forward signal and mark approval as blockedKind permission", async () => {
@@ -4184,4 +4188,53 @@ test("a failed merge sends the named parts back once, then asks for the user", a
   await set({ id: "p", status: "done" });
   await until(async () => (await read({ action: "status" })).details.workers.every((worker: any) => worker.status !== "working"));
   await s.swarmCall({ action: "finish" });
+});
+
+test("with the active preset's hard models out of quota a swarm worker goes on on the next preset's, and a pick after their reset returns to the active preset", async (t) => {
+  const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
+  const { parsePresets, presetLevels } = await import("@minhtri2710/pi-durable-shared/levels");
+  const { clearModelCooldowns } = await import("@minhtri2710/pi-durable-shared/cooldowns");
+  const presets = parsePresets([
+    { name: "gpt", levels: { hard: [{ model: "openai/gpt-5" }, { model: "openai/gpt-5-codex" }] } },
+    { name: "claude", levels: { hard: [{ model: "anthropic/claude-opus-4" }] } },
+  ], "gpt", "pi-utils.json");
+  const fauxes: Record<string, ReturnType<typeof fauxProvider>> = {
+    openai: fauxProvider({ provider: "openai", models: [{ id: "gpt-5" }, { id: "gpt-5-codex" }] }),
+    anthropic: fauxProvider({ provider: "anthropic", models: [{ id: "claude-opus-4" }] }),
+  };
+  const used: string[] = [];
+  const quota = () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "insufficient_quota: You exceeded your current quota. Resets in 2h" });
+  const registry = {
+    getAll: () => Object.values(fauxes).flatMap((faux) => faux.models), find: (provider: string, id: string) => fauxes[provider]?.getModel(id), getProvider: () => undefined,
+    hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }),
+    stream: (model: any, context: any, options: any) => fauxes[model.provider]!.provider.stream(model, context, options),
+    streamSimple: (model: any, context: any, options: any) => fauxes[model.provider]!.provider.streamSimple(model, context, options),
+  };
+  clearModelCooldowns();
+  const { resetModelLoad } = await import("@minhtri2710/pi-durable-shared/levels");
+  resetModelLoad();
+  const { snapshot } = await import("./swarm-state.ts");
+  const s = await swarmOn();
+  Object.assign(s.ctx.modelRegistry, registry);
+  for (const [provider, faux] of Object.entries(fauxes)) faux.setResponses(Array.from({ length: 8 }, () => (context: any, options: any, _state: unknown, model: { id: string }) => {
+    used.push(`${provider}/${model.id}`);
+    return provider === "openai" ? quota() : fauxAssistantMessage("done");
+  }) as never);
+  const unregister = registerLevelsProvider(() => presetLevels(presets));
+  t.after(async () => { unregister(); clearModelCooldowns(); resetModelLoad(); await s.shutdown(); });
+  await s.swarmCall({ action: "add", name: "first", brief: "do", level: "hard" });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm");
+  const worker = async (name: string) => (await snapshot(runtime)).workers.find((item) => item.name === name)!;
+  for (let i = 0; i < 500 && (await worker("first")).status === "working"; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  const first = await worker("first");
+  assert.deepEqual([first.status, first.lastError, first.model], ["waiting", undefined, "anthropic/claude-opus-4"]);
+  assert.deepEqual(used, ["openai/gpt-5", "openai/gpt-5-codex", "anthropic/claude-opus-4"]);
+  await s.swarmCall({ action: "add", name: "second", brief: "do", level: "hard" });
+  assert.equal((await worker("second")).model, "anthropic/claude-opus-4", "while GPT cools a pick borrows Claude");
+  {
+    const now = Date.now.bind(Date);
+    t.mock.method(Date, "now", () => now() + 3 * 3_600_000);
+    await s.swarmCall({ action: "add", name: "third", brief: "do", level: "hard" });
+    assert.equal((await worker("third")).model, "openai/gpt-5");
+  }
 });

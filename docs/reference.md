@@ -192,7 +192,7 @@ The stall view lists the stuck member first, with the reason and who waits for i
 
 Pi first retries on the same model. If a temporary error remains, such as a rate limit, a used-up quota or a server error, the worker moves to another model of the same level and continues the same conversation.
 
-**Levels** are lists of models for easy, medium and hard work. [pi-utils](https://github.com/minhtri2710/pi-utils) keeps them:
+**Levels** are lists of models for easy, medium and hard work. [pi-utils](https://github.com/minhtri2710/pi-utils) keeps them in presets, and a level uses the active preset until all its models there are out of quota. To add a model to the active preset:
 
 ```text
 /utils level hard add provider/model
@@ -260,7 +260,7 @@ After the plan, the coordinator can add workers with `add`:
 - from a copy of another worker's conversation, or a summary of the coordinator's (`fork`); blind workers can do neither;
 - with only the tools you list.
 
-A level picks its least busy model you are signed in to. If the level is empty, new workers use the session's model.
+A level picks the least busy model of the active preset you are signed in to, or one of the next preset while all of those are out of quota. If the level is empty, new workers use the session's model.
 
 Names use letters, digits, `_` and `-`, up to 48 characters. `coordinator`, `monitor`, `user` and `all` are taken. A stopped worker's name can be used again once its folder and branch are cleaned up; the old conversation stays readable by its id.
 
