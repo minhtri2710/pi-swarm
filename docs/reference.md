@@ -50,14 +50,43 @@ The coordinator reaches its swarm tools through code mode or tool search, Pi too
 
 ## The plan
 
-![The plan dialog: goal, coordinator, estimate, one row per worker, and the four choices](images/plan.png)
+```text
+╭─ Swarm plan ─────────────────────────────────────────────────────────────╮
+│ Goal: Add paging to the items API                                        │
+│ Coordinator: anthropic/claude-opus · Workspace: 1 worktree, the rest in  │
+│ the repository · Merge: the coordinator merges each branch · Estimate:   │
+│ $1.50 for 1 of 2 members (no price for the rest)                         │
+├──────────────────────────────────────────────────────────────────────────┤
+│ ▸ api          │ api                                                     │
+│   verifier     │ Model: anthropic/claude-sonnet                          │
+│                │ Thinking: high                                          │
+│                │ Tools: default                                          │
+│                │ Workspace: worktree                                     │
+│                │ Estimated cost: ~$1.50                                  │
+│                │                                                         │
+│                │ PROBLEM: the API has no paging, so large lists time     │
+│                │ out.                                                    │
+│                │ OUTCOME: cursor paging on /items with tests.            │
+│                │ DONE MEANS: npm test passes and a 10k list returns in   │
+│                │ pages of 100.                                           │
+│                │                                                         │
+├──────────────────────────────────────────────────────────────────────────┤
+│ ↑/↓ select · pageUp/pageDown scroll · e edit brief · enter start         │
+│ escape/ctrl+c cancel                                                     │
+╰──────────────────────────────────────────────────────────────────────────╯
+```
 
-The plan shows the goal, the coordinator's model, how the work is merged and the estimated cost. Below that it lists each worker's model, workspace, tools and brief. A long brief is shortened, but its DONE MEANS part stays.
+The plan shows the goal, the coordinator's model, how the work is merged, the estimated cost and any warning. Below that the workers are listed on the left, and the selected one on the right: model, thinking, tools, workspace, estimated cost and the whole brief. A narrow terminal stacks the two.
 
-- **Start** starts every worker, or none if one cannot start.
-- **View a brief** shows the whole text.
-- **Edit a brief** opens it in an editor, then returns to the plan.
-- **Cancel** starts nothing. The coordinator is told to ask you what to do.
+| Key | What it does |
+| --- | --- |
+| `↑` `↓` | Choose a worker |
+| `pageUp` `pageDown` | Scroll the brief |
+| `e` | Edit the brief in an editor, then return to the plan |
+| `enter` | Start every worker, or none if one cannot start |
+| `escape` | Start nothing. The coordinator is told to ask you what to do |
+
+A UI that cannot draw the pane, such as RPC, asks the same in dialogs: **Start**, **View a brief**, **Edit a brief** and **Cancel**, with each brief in the list shortened to one line that keeps its DONE MEANS part.
 
 Names, tools and the number of workers are checked before you see the plan. The models you see are the models that start.
 

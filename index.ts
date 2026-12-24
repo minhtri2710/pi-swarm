@@ -36,7 +36,6 @@ import {
   taskPosts,
   taskLine,
   TASK_STATUSES,
-  planCard,
   planLine,
   type PlanMember,
   selectMessages,
@@ -62,6 +61,7 @@ import {
   waitMs
 } from "./swarm-state.ts";
 import { openSwarmPane } from "./pane.ts";
+import { approvePlan } from "./plan-pane.ts";
 import { paneSource, openTriage, parkedOf, statusView, stopSwarmStatus, syncWidget, transcriptEntries, transcriptLine, usageLines, usageOf, workerStatus } from "./swarm-view.ts";
 import {
   admitBrief,
@@ -541,28 +541,11 @@ export default function (pi: ExtensionAPI) {
               };
             });
             const coordinator = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-            for (;;) {
-              const card = planCard({ goal: params.goal, coordinator, members, existingBuilders: activeBuilderSpecs }).map(replaceControlCharacters).join("\n");
-              const choice = await ctx.ui.select(`Swarm plan\n\n${card}`, ["Start", "View a brief", "Edit a brief", "Cancel"], { signal, blockedKind: "permission" });
-              if (choice === "Start") break;
-              if (choice === "View a brief") {
-                const which = await ctx.ui.select("View the brief of", members.map((member) => replaceControlCharacters(member.name)), { signal });
-                const index = members.findIndex((member) => replaceControlCharacters(member.name) === which);
-                if (index >= 0) ctx.ui.notify(`Brief for ${replaceControlCharacters(members[index]!.name)}\n\n${plain(members[index]!.brief)}`, "info");
-                continue;
-              }
-              if (choice !== "Edit a brief") {
-                releasePicks();
-                return { content: [{ type: "text", text: "The user cancelled the swarm plan; no worker was started. Ask the user how to proceed." }], details: { cancelled: true } };
-              }
-              const which = await ctx.ui.select("Edit the brief of", members.map((member) => replaceControlCharacters(member.name)), { signal });
-              const index = members.findIndex((member) => replaceControlCharacters(member.name) === which);
-              if (index < 0) continue;
-              const edited = (await ctx.ui.editor(`Brief for ${replaceControlCharacters(members[index]!.name)}`, members[index]!.brief))?.trim();
-              if (!edited) continue;
-              if (edited.length > MAX_BRIEF) { ctx.ui.notify(`A brief holds at most ${MAX_BRIEF} characters; the edit was not kept.`, "warning"); continue; }
-              members[index]!.brief = edited; items[index]!.brief = edited;
+            if (!await approvePlan(ctx, { goal: params.goal, coordinator, members, existingBuilders: activeBuilderSpecs }, signal)) {
+              releasePicks();
+              return { content: [{ type: "text", text: "The user cancelled the swarm plan; no worker was started. Ask the user how to proceed." }], details: { cancelled: true } };
             }
+            for (const [index, member] of members.entries()) items[index]!.brief = member.brief;
             const started = await startBatch(runtime, ctx, batchSettings(), items, signal);
             picks.clear();
             await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).planPending = false; }, BACKGROUND_CONTEXT);

@@ -39,9 +39,33 @@ Open Pi in a git repository with at least one commit, and type:
 
 Pi reads the project and shows you a plan:
 
-![The plan: four workers with their model, task and estimated cost, and the choices Start, View a brief, Edit a brief and Cancel](docs/images/plan.png)
+```text
+╭─ Swarm plan ─────────────────────────────────────────────────────────────╮
+│ Goal: Add paging to the items API                                        │
+│ Coordinator: anthropic/claude-opus · Workspace: 1 worktree, the rest in  │
+│ the repository · Merge: the coordinator merges each branch · Estimate:   │
+│ $1.50 for 1 of 2 members (no price for the rest)                         │
+├──────────────────────────────────────────────────────────────────────────┤
+│ ▸ api          │ api                                                     │
+│   verifier     │ Model: anthropic/claude-sonnet                          │
+│                │ Thinking: high                                          │
+│                │ Tools: default                                          │
+│                │ Workspace: worktree                                     │
+│                │ Estimated cost: ~$1.50                                  │
+│                │                                                         │
+│                │ PROBLEM: the API has no paging, so large lists time     │
+│                │ out.                                                    │
+│                │ OUTCOME: cursor paging on /items with tests.            │
+│                │ DONE MEANS: npm test passes and a 10k list returns in   │
+│                │ pages of 100.                                           │
+│                │                                                         │
+├──────────────────────────────────────────────────────────────────────────┤
+│ ↑/↓ select · pageUp/pageDown scroll · e edit brief · enter start         │
+│ escape/ctrl+c cancel                                                     │
+╰──────────────────────────────────────────────────────────────────────────╯
+```
 
-Choose **Start**, or edit a worker's task first. Press `alt+s` to open the board. When the work is checked, the coordinator merges it into the branch you are on and reports back.
+Press `enter` to start, `e` to edit the selected worker's task first, or `escape` to cancel. Press `alt+s` to open the board. When the work is checked, the coordinator merges it into the branch you are on and reports back.
 
 ## Commands and keys
 

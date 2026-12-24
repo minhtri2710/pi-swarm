@@ -860,8 +860,9 @@ const planBriefLine = (brief: string, max = 300): string => {
 };
 /** One member of a swarm plan as the card shows it: what it does, on which model, where, and its estimated cost. */
 export type PlanMember = { name: string; brief: string; model: string; thinking: string; worktree: boolean; blind?: boolean; tools?: readonly string[]; cost?: number };
-/** The plan card: the goal, coordinator model, workspace, merge and estimated total, then a row per member with its brief. */
-export function planCard(plan: { goal: string; coordinator?: string; members: readonly PlanMember[]; existingBuilders?: readonly string[] }): string[] {
+type PlanOutline = { goal: string; coordinator?: string; members: readonly PlanMember[]; existingBuilders?: readonly string[] };
+/** The head of a plan: the goal, coordinator model, workspace, merge, estimated total and any warning. */
+export function planSummary(plan: PlanOutline & { goalMax?: number }): string[] {
   const priced = plan.members.filter((member) => member.cost !== undefined);
   const total = priced.reduce((sum, member) => sum + member.cost!, 0);
   const estimate = priced.length ? `${formatCost(total)}${priced.length < plan.members.length ? ` for ${priced.length} of ${plan.members.length} members (no price for the rest)` : ""}` : "no model price";
@@ -878,10 +879,16 @@ export function planCard(plan: { goal: string; coordinator?: string; members: re
     return [];
   });
   return [
-    `Goal: ${oneLine(plan.goal, 200)}`,
+    `Goal: ${oneLine(plan.goal, plan.goalMax ?? 200)}`,
     `Coordinator: ${oneLine(plan.coordinator ?? "session model",
       80)} · Workspace: ${trees ? `${trees} worktree${trees === 1 ? "" : "s"}, the rest in the repository` : "the repository"} · Merge: ${trees ? "the coordinator merges each branch" : "none"} · Estimate: ${estimate}`,
     ...warnings,
+  ];
+}
+/** The plan card for dialogs: the summary, then a row per member with its brief on one line. */
+export function planCard(plan: PlanOutline): string[] {
+  return [
+    ...planSummary(plan),
     "",
     ...plan.members.flatMap((member) => [
       `${oneLine(member.name, 48)} · ${oneLine(member.model,

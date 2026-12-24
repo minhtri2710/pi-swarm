@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { KeybindingsManager, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
 import { closeDurableRuntime, getDurableRuntime, hasDurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { onModelFallback, registerLevelsProvider, type LevelsConfig, type ModelFallback } from "@minhtri2710/pi-durable-shared/levels";
 import { mkdtempSync as mkAgentDir, rmSync as rmAgentDir } from "node:fs";
@@ -2911,6 +2912,20 @@ test("a plan holds its members' level picks only while it may start: they spread
     assert.equal(modelLoad().size, 0, "a cancelled plan leaves no pick behind");
     await tools.swarm.execute("id", { action: "model", level: "hard" }, undefined, undefined, ctx);
     assert.equal(modelLoad().size, 0, "switching the coordinator's model by level reserves no pick");
+    const controller = new AbortController();
+    for (const close of [(pane: any) => pane.handleInput("\x1b"), () => controller.abort()]) {
+      let held = 0;
+      const custom = (factory: any) => new Promise((resolve) => {
+        const pane = factory({ terminal: { rows: 30 }, requestRender: () => {} }, {}, new KeybindingsManager(TUI_KEYBINDINGS), resolve);
+        held = modelLoad().size;
+        close(pane);
+      });
+      const result = await tools.swarm.execute("id", { action: "plan", goal: "g", members: [{ name: "one", brief: "b", level: "hard" }, { name: "two", brief: "b", level: "hard" }] }, controller.signal, undefined, { ...ctx, mode: "tui", ui: { ...ui, custom } });
+      assert.equal(held, 2, "the pane holds both picks while it is open");
+      assert.equal(result.details.cancelled, true);
+      assert.equal(modelLoad().size, 0, "closing or aborting the pane releases them");
+    }
+    assert.equal(alpha.state.callCount + beta.state.callCount, 0, "no worker ran");
     alpha.setResponses([fauxAssistantMessage("ok")]); beta.setResponses([fauxAssistantMessage("ok")]);
     answers.push("Start");
     await plan();
