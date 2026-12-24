@@ -4324,7 +4324,7 @@ test("verify runs checks only for a worker that has a shell tool: not for one wi
 test("a reload keeps the workers for the next instance; when none takes the session over they are closed after the grace, and resume later", async (t) => {
   const { RELOAD_GRACE_MS } = await import("@minhtri2710/pi-durable-shared/reload-grace");
   const { isOpen } = await import("@minhtri2710/pi-durable-shared/durable-runtime");
-  const { snapshot } = await import("./swarm-state.ts");
+  const { snapshot } = await import("./swarm-state.ts"); const { refFor } = await import("./board.ts");
   const dir = mkAgentDir(agentJoin(agentTmp(), "swarm-reload-"));
   const s = await swarmOn();
   s.ctx.sessionManager.getSessionDir = () => dir;
@@ -4346,6 +4346,11 @@ test("a reload keeps the workers for the next instance; when none takes the sess
   let stale = false;
   const retiring = { ...s.ctx, get sessionManager() { if (stale) throw new Error("stale ctx"); return s.ctx.sessionManager; } };
   await s.on.session_shutdown({ reason: "reload" }, retiring);
+  // A handler of the retired instance that Pi still runs after its shutdown is no next instance.
+  await s.on.agent_settled({}, retiring);
+  await s.on.agent_start({}, retiring);
+  assert.equal(refFor(s.ctx).notifyCoordinator, undefined, "nor does it take the session's posts back");
+  await assert.rejects(s.swarmCall({ action: "wake", wake: "all" }), /was reloaded/);
   stale = true;
   t.mock.timers.tick(RELOAD_GRACE_MS - 1);
   assert.ok(isOpen(s.ctx, "pi-swarm", runtime), "not before the grace is over");
@@ -4381,6 +4386,7 @@ test("an instance that returns after the grace waits for the close in progress",
   t.mock.timers.tick(RELOAD_GRACE_MS);
   t.mock.timers.reset();
   let answered = false;
+  await s.on.session_start({}, s.ctx);
   const next = s.swarmCall({ action: "wake", wake: "all" }).finally(() => { answered = true; });
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal(answered, false, "the close is still running");

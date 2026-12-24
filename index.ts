@@ -385,7 +385,10 @@ export default function (pi: ExtensionAPI) {
   configureWorkerHost(pi);
   // Each instance takes its session's posts, set wherever it reaches the session, so a reloaded one takes them over.
   const batchSettings = () => ({ compaction: pi.getSettings().compaction as CompactionSettings | undefined, codemode: codemodeOf(pi.getSettings() as CodemodeSettings) });
+  // Set by a reload's shutdown: Pi may still run this instance's handlers after it, and they are no next instance.
+  let retired = false;
   const live = (ctx: ExtensionContext) => {
+    if (retired) throw new Error("pi-swarm was reloaded: this instance no longer owns the session");
     const id = ctx.sessionManager.getSessionId();
     clearTimeout(handoffs.get(id));
     handoffs.delete(id);
@@ -862,10 +865,11 @@ export default function (pi: ExtensionAPI) {
       ctx.ui.notify(lines.map(replaceControlCharacters).join("\n") || "Board is empty.", "info");
     }
   } });
-  pi.on("agent_start", (_event, ctx) => { live(ctx).busy = true; });
-  pi.on("agent_settled", async (_event, ctx) => { const ref = live(ctx); ref.busy = false; await flushToCoordinator(ref); });
+  pi.on("agent_start", (_event, ctx) => { if (!retired) live(ctx).busy = true; });
+  pi.on("agent_settled", async (_event, ctx) => { if (retired) return; const ref = live(ctx); ref.busy = false; await flushToCoordinator(ref); });
   // Posts a quit cut off before their follow-up go out now: the durable cursor still stands before them.
   pi.on("session_start", (_event, ctx) => {
+    retired = false;
     const ref = live(ctx);
     if (ctx.hasUI) {
       const gate = ctx.sessionManager.getEntries().findLast((entry) => entry.type === "custom" && entry.customType === PLAN_GATE);
@@ -874,7 +878,7 @@ export default function (pi: ExtensionAPI) {
     void recoverWorkers(ctx, ref).then(() => flushToCoordinator(ref)).catch((error) => { if (ctx.hasUI) ctx.ui.setStatus("pi-swarm", replaceControlCharacters(error instanceof Error ? error.message : String(error))); });
   });
   // The reference is dropped before closing, so nothing reaches a runtime while it closes.
-  // A reload keeps the runtime for the next instance, which `live` shows has come; with none after RELOAD_GRACE_MS it closes as on a quit.
+  // A reload keeps the runtime for the next instance, which `live` shows has come (never this one again, now retired); with none after RELOAD_GRACE_MS it closes as on a quit.
   // The stall timer closes over this module's code: a reload stops it too, and session_start's recoverWorkers starts the new instance's.
   pi.on("session_shutdown", async (event, ctx) => {
     const id = ctx.sessionManager.getSessionId();
@@ -890,6 +894,7 @@ export default function (pi: ExtensionAPI) {
       await closeWorkerHost(ctx, "pi-swarm").catch(() => {});
       return;
     }
+    retired = true;
     if (monitored?.value) await flushDurableUsage(monitored.value, pi, "swarm").catch(() => {});
     // The old ctx is stale by the time it is known that the reload turned this extension off.
     const dir = ctx.sessionManager.getSessionDir();
