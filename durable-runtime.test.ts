@@ -2408,6 +2408,9 @@ test("4.3 & 4.4 plan gate blocks add after /swarm <goal> in UI sessions without 
     assert.equal(await hasDurableRuntime(ctx, "pi-swarm"), false);
     assert.match(sent[0]!, /do not edit repository code yourself/);
     assert.match(sent[0]!, /builders report to @coordinator and must not reply to @verifier with their reasoning/);
+    assert.match(sent[0]!, /end your turn/);
+    await commands.swarm.handler("headless goal", { ...ctx, hasUI: false });
+    assert.doesNotMatch(sent.pop()!, /end your turn/, "without a UI, ending the turn would end the workers");
     await tools.swarm.execute("id", { action: "overview", goal: "ship" }, undefined, undefined, ctx);
     const opened = await getDurableRuntime(ctx, "pi-swarm");
     assert.equal((await opened.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.planPending, true);

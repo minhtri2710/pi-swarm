@@ -223,7 +223,7 @@ Address a post at its start. Names later in the text are only mentions.
 | `@coordinator` | The coordinator |
 | No name | Nobody; it can still be read |
 
-The coordinator is woken only by `@coordinator` and `@all`. Ask it to "wake on every post" to change that. It gets each post once: as the answer to a wait, or in a follow-up when it is idle. Posts it missed because Pi closed arrive when you reopen the session. Workers also receive addressed posts whose delivery was interrupted.
+The coordinator is woken only by `@coordinator` and `@all`. Ask it to "wake on every post" to change that. It gets each post once: as the answer to a wait, or in a follow-up when it is idle. Posts it missed because Pi closed arrive when you reopen the session. So `/swarm <goal>` asks it to end its turn when it can do nothing until workers report, except without a screen, where ending the turn can end Pi and its workers: there it keeps waiting. Workers also receive addressed posts whose delivery was interrupted.
 
 Reading shows the posts not read yet. A filtered worker read or wait leaves skipped posts unread; a later unfiltered read does not repeat the posts already shown. Large results come in pages, oldest first, with a `since` number to continue after the last complete post. When a worker's wait ends with more than one page, the later posts that name it follow in a message. The coordinator can use `since: 0` to reread posts, including those received as follow-ups. Blind workers see only posts after they joined that name them directly, and no names of other workers.
 
