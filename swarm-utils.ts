@@ -292,8 +292,8 @@ type StallInput = {
   tasks?: readonly SwarmTask[];
   verification?: readonly VerificationSummary[]
 };
-/** `subject`: the member that is stuck; `escalate`: the coordinator's note for when the member a ping names was reminded once and still has not answered. */
-export type Stall = { target: string; subject: string; sig: string; text: string; escalate?: string };
+/** `subject`: the member that is stuck; `about`: the one worker the note is on, when it is on one and not on the board as a whole; `escalate`: the coordinator's note for when the member a ping names was reminded once and still has not answered. */
+export type Stall = { target: string; subject: string; about?: string; sig: string; text: string; escalate?: string };
 /**
  * Why the swarm's tracked work is not finished, empty when it is; the one rule of the stall monitor and `finish`: no
  * required task is open, every integration is `verified` at its live head (an `unknown` head is not), and there is
@@ -393,6 +393,7 @@ export function evaluateStall(input: StallInput): Stall | "dormant" | undefined 
     return {
       target: "coordinator",
       subject: looping.name,
+      about: looping.name,
       sig: `looping:${looping.name.toLowerCase()}:${looping.loop!.from}`,
       text: `@coordinator [stall] ${looping.name} is looping: ${oneLine(looping.loop!.tool, 64)} failed ${looping.loop!.count} times in a row with the same arguments; steer it (swarm post) or stop it.`
     };
@@ -434,6 +435,7 @@ export function evaluateStall(input: StallInput): Stall | "dormant" | undefined 
     return {
       target: "coordinator",
       subject: name,
+      about: name,
       sig: `${paused ? "paused" : "failed"}:${name.toLowerCase()}:${failed.ping.seq}`,
       text: `@coordinator [stall] ${name} ${paused ? `is paused (${QUOTA_LABEL})` : "failed"} and never answered #${failed.ping.seq}; switch its model (swarm model) or stop it.`
     };
@@ -443,6 +445,7 @@ export function evaluateStall(input: StallInput): Stall | "dormant" | undefined 
     return {
       target: worker.name,
       subject: worker.name,
+      about: worker.name,
       sig: `mention:${worker.name.toLowerCase()}:${ping.seq}`,
       text: `@${worker.name} [stall] #${ping.seq} names you and has no answer.`,
       escalate: `@coordinator [stall] ${worker.name} was reminded of #${ping.seq} and still has not answered; steer it (swarm post) or stop it.`
@@ -474,7 +477,7 @@ export function stallStep(history: StallHistory, verdict: Stall | "dormant" | un
   if (!verdict) return { history: next };
   const seen = history.posted[verdict.sig];
   if (seen && (seen.count >= STALL_MAX_ALERTS || tick - seen.tick < STALL_REPEAT_TICKS)) return { history: next };
-  const post = seen && verdict.escalate ? { target: "coordinator", subject: verdict.subject, sig: verdict.sig, text: verdict.escalate } : verdict;
+  const post = seen && verdict.escalate ? { target: "coordinator", subject: verdict.subject, about: verdict.about, sig: verdict.sig, text: verdict.escalate } : verdict;
   return { history: { ...next, posted: { ...history.posted, [verdict.sig]: { count: (seen?.count ?? 0) + 1, tick } } }, post };
 }
 

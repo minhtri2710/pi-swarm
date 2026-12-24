@@ -4499,3 +4499,48 @@ test("after /tree a worker's posts wait for the branch its work was asked on: he
   await triageSource(runtime, s.ctx as any).deliver("coordinator");
   assert.deepEqual([got("a word from the user"), got("fourth")], [1, 0]);
 });
+
+test("a stall note on one worker waits for that worker's branch, once, while a note on the whole board arrives where a worker is active", async () => {
+  const { default: swarm } = await import("./index.ts"); const { Swarm, snapshot } = await import("./swarm-state.ts"); const { refFor, stallTick } = await import("./board.ts");
+  const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  const faux = fauxProvider(), model = faux.getModel();
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
+  // A session tree: b and c both follow a; the session is on c.
+  const parents: Record<string, string | null> = { a: null, b: "a", c: "a" }, session = "memory-" + crypto.randomUUID();
+  let leaf = "c";
+  const ctx = { ...context(session), model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, sessionManager: {
+    getSessionId: () => session, getSessionDir: () => "", getLeafId: () => leaf, getEntry: (id: string) => id in parents ? { id } : undefined,
+    getBranch: () => { const path: { id: string }[] = []; for (let id: string | null = leaf; id; id = parents[id]!) path.unshift({ id }); return path; },
+  } };
+  await tools.swarm.execute("id", { action: "read" }, undefined, undefined, ctx);
+  const runtime = await getDurableRuntime(ctx, "pi-swarm"), ref = refFor(ctx);
+  const got = (text: string) => sent.filter((item) => item.includes(text)).length;
+  try {
+    runtime.models.setProvider(faux.provider);
+    const board = runtime.registry.snapshot().extension("swarm")!;
+    const worker = await runtime.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [board] } }, BACKGROUND_CONTEXT);
+    // Scout was asked on branch b; Other belongs to c.
+    await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push(
+      { id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting", joined: 0, anchor: "b" },
+      { id: "w2", name: "Other", model: "m", thinking: "off", brief: "b", conversationId: 0, submissionId: 0, status: "waiting", joined: 0, anchor: "c" }); }, BACKGROUND_CONTEXT);
+    await stallTick(ref);
+    await ref.flushing;
+    assert.equal(got("[stall] no one is working"), 1, "a note on the whole board arrives: a worker of this branch is active");
+    // An empty post fails the same way each time.
+    const failing = () => fauxAssistantMessage(fauxToolCall("swarm", { action: "post", text: " " }), { stopReason: "toolUse" });
+    faux.setResponses([failing(), failing(), failing(), fauxAssistantMessage("stuck")]);
+    await (await worker.submit({ type: "input", content: "go" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+    await runtime.harness.commit(async (tx) => { (await tx.doc(Swarm)).workers[0]!.status = "working"; }, BACKGROUND_CONTEXT);
+    // Ticks enough for the same stall to be posted again.
+    for (let tick = 0; tick < 4; tick++) { await stallTick(ref); await ref.flushing; }
+    const notes = (await snapshot(runtime)).messages.filter((message) => message.text.includes("[stall] Scout is looping"));
+    assert.deepEqual(notes.map((message) => [message.workerId, message.about]), [["monitor", "Scout"]], "one note, on Scout, however many ticks pass");
+    assert.equal(got("Scout is looping"), 0, "held: Scout belongs to another branch");
+    leaf = "b";
+    await on.session_tree({}, ctx);
+    await on.agent_settled({}, ctx);
+    assert.equal(got("Scout is looping"), 1, "arrives once after the return");
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});

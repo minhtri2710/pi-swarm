@@ -168,15 +168,19 @@ export async function stallTick(ref: RuntimeRef) {
   const step = stallStep(ref.stall ?? { tick: 0, posted: {}, unchanged: 0, sequence }, verdict, sequence, state.workers.some((worker) => worker.status === "working" && !waiting.has(worker.name.toLowerCase())));
   ref.stall = step.history;
   if (step.dormant) { if (ref.monitor) clearInterval(ref.monitor); ref.monitor = undefined; return; }
-  if (step.post) await boardPost(ref, runtime, "monitor", step.post.text);
+  if (!step.post) return;
+  // One note on a worker waits for its branch at a time: the next tick's would only wait beside it.
+  const about = step.post.about?.toLowerCase(), waits = heldIn(ref, state.workers);
+  if (about && state.messages.some((message) => message.workerId === "monitor" && message.about?.toLowerCase() === about && !isSeen(ref, state, message.seq) && waits(message))) return;
+  await boardPost(ref, runtime, "monitor", step.post.text, step.post.about);
 }
 /**
  * Posts `text` as `author`, the monitor or the user (no worker), and the workers it names get it as a steer. The
  * coordinator hears a user post through its wake filter, as a peer's; a monitor note only when it names @coordinator,
- * so a reminder meant for one worker never wakes it.
+ * so a reminder meant for one worker never wakes it. `about`: the one worker a monitor note is on.
  */
-export async function boardPost(ref: RuntimeRef, runtime: DurableRuntime, author: "monitor" | "user", text: string) {
-  const { message, woken, workers } = await appendMessage(runtime, author, text);
+export async function boardPost(ref: RuntimeRef, runtime: DurableRuntime, author: "monitor" | "user", text: string, about?: string) {
+  const { message, woken, workers } = await appendMessage(runtime, author, text, undefined, about ? { about } : undefined);
   if (author === "user" || message.mentions.includes("coordinator")) toCoordinator(ref, message);
   await deliver(runtime, workers, message, woken);
   return message;

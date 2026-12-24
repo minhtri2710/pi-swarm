@@ -240,7 +240,7 @@ A worker belongs to the point in the conversation where it was added. If you mov
 - To see them without going back, ask the coordinator to read the board. They are shown and marked as belonging to another branch, and still arrive when you return. `swarm_read` status lists them, and the board pane shows every post on any branch.
 - A coordinator wait on another branch is not ended by them.
 - When the coordinator posts to a worker, that worker now belongs to the branch the post was made on, and its later posts arrive there. A post you write yourself in the board pane does not move it.
-- A note from the stall monitor about one worker waits like that worker's posts. Any other note of its waits only while every active worker belongs to another branch.
+- A note from the stall monitor on one worker (it loops, it failed or is paused, it was reminded and stays silent) waits like that worker's posts, and is not repeated while it waits. A note on the board as a whole waits only while every active worker belongs to another branch.
 - If two branches both contain the point where the worker was added, the one you are on first gets its posts, once.
 - Approvals asked by pi-guards are not posts: they reach you on every branch.
 
