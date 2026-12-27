@@ -902,7 +902,8 @@ export async function verifyCommit(runtime: DurableRuntime, input: { ref?: Runti
   }
   if (args.verdict === "pass" && checks.length < commands.length) throw new Error("A pass needs every check to run");
   // Only a commit on the integration branch counts for it; any other is kept under its repository alone.
-  const integration = state.integrations?.find((item) => item.gitDir === gitDir);
+  // Read now, not from the state before the checks: an integration recorded while they ran decides too.
+  const integration = (await snapshot(runtime)).integrations?.find((item) => item.gitDir === gitDir);
   const [head] = integration ? await integrationHeads([integration], signal) : [];
   const branch = integration && head && await isAncestor(repo, sha, head, signal) ? integration.branch : undefined;
   atHead = !integration || head === sha;
