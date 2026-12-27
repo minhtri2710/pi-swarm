@@ -373,8 +373,8 @@ export async function nextBoardRows(ref: RuntimeRef, runtime: DurableRuntime, cu
 }
 /** Refuses a post given no text but a field the tool does not have, naming that field and the one to use: an unknown field is otherwise lost without a word. */
 export function requirePostText(args: object, schema: { properties: object }) {
-  if ("text" in args && args.text !== undefined) return;
-  const unknown = Object.keys(args).filter((key) => !(key in schema.properties));
+  if (Object.hasOwn(args, "text") && (args as { text?: unknown }).text !== undefined) return;
+  const unknown = Object.keys(args).filter((key) => !Object.hasOwn(schema.properties, key));
   if (unknown.length) throw new Error(`post has no ${unknown.map((key) => JSON.stringify(key)).join(", ")}; put the text in "text"`);
 }
 /**

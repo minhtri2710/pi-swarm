@@ -4743,6 +4743,7 @@ test("a post whose text is in a field the tool does not have names that field an
     const coordinator = (args: object) => tools.swarm.execute("id", validateToolArguments(tools.swarm, { type: "toolCall", id: "c", name: "swarm", arguments: tools.swarm.prepareArguments(args) }), undefined, undefined, ctx);
     await assert.rejects(coordinator({ action: "post", message: "@w hello" }), /^Error: post has no "message"; put the text in "text"$/);
     await assert.rejects(coordinator({ action: "post", message: "a", body: "b" }), /post has no "message", "body"; put the text in "text"/);
+    await assert.rejects(coordinator({ action: "post", constructor: "a", message: "b" }), /post has no "constructor", "message"; put the text in "text"/, "a name every object inherits is no parameter");
     await assert.rejects(coordinator({ action: "post" }), /^Error: post requires non-empty text$/);
     await assert.rejects(coordinator({ action: "post", text: "" }), /post requires non-empty text/);
     await assert.rejects(coordinator({ action: "post", text: " \n", message: "x" }), /post requires non-empty text/, "a blank text is what is wrong, whatever else was sent");
