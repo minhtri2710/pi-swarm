@@ -74,6 +74,7 @@ import {
   capTranscriptOutput,
   deliver,
   deliverTaskNotices,
+  requirePostText,
   ensureMonitor,
   duePosts,
   flushToCoordinator,
@@ -704,6 +705,7 @@ export default function (pi: ExtensionAPI) {
           return { content: [{ type: "text", text: `Finished as #${done.seq}; the stall monitor rests until a worker joins or a post arrives.` }], details: { seq: done.seq, verification: done.verification } };
         }
         case "post": {
+          requirePostText(params, managerSchema);
           ensureMonitor(live(ctx));
           // Asking a worker for more moves what it then answers to the branch the request was made on.
           const anchor = ctx.sessionManager.getLeafId();

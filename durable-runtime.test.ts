@@ -4727,3 +4727,48 @@ test("a worker's parked call is shown and answered from another branch than the 
   assert.equal(await pane.decide!(7, true), "delivered");
   assert.deepEqual(decided, [["swarm", 7, true]]);
 });
+
+test("a post whose text is in a field the tool does not have names that field and text: for a worker's call, its call from a script, and the coordinator's", async () => {
+  const { fauxProvider, fauxAssistantMessage, fauxToolCall, validateToolArguments } = await import("@earendil-works/pi-ai");
+  const { snapshot } = await import("./swarm-state.ts");
+  const faux = fauxProvider(), model = faux.getModel();
+  const registry = { getAll: () => [model], getAvailable: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context("memory-" + crypto.randomUUID()), model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  const { default: swarm } = await import("./index.ts");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({ defaultTools: ["codemode"] }), sendMessage: () => {}, setModel: async () => true, setThinkingLevel: () => {} } as any);
+  try {
+    // The coordinator's call, through Pi's own preparation and validation of the arguments.
+    const coordinator = (args: object) => tools.swarm.execute("id", validateToolArguments(tools.swarm, { type: "toolCall", id: "c", name: "swarm", arguments: tools.swarm.prepareArguments(args) }), undefined, undefined, ctx);
+    await assert.rejects(coordinator({ action: "post", message: "@w hello" }), /^Error: post has no "message"; put the text in "text"$/);
+    await assert.rejects(coordinator({ action: "post", message: "a", body: "b" }), /post has no "message", "body"; put the text in "text"/);
+    await assert.rejects(coordinator({ action: "post" }), /^Error: post requires non-empty text$/);
+    await assert.rejects(coordinator({ action: "post", text: "" }), /post requires non-empty text/);
+    await assert.rejects(coordinator({ action: "post", text: " \n", message: "x" }), /post requires non-empty text/, "a blank text is what is wrong, whatever else was sent");
+    await assert.rejects(coordinator({ action: "post", summary: "x" }), /post requires non-empty text/, "summary is a parameter, of verify");
+    assert.match((await coordinator({ action: "post", text: "@w hello", message: "extra" })).content[0].text, /Posted swarm message #1/, "a post with its text is taken as before");
+    // The worker's calls: direct, then from a script.
+    const call = (args: Record<string, string>) => fauxAssistantMessage(fauxToolCall("swarm", args), { stopReason: "toolUse" });
+    const script = (args: object) => fauxAssistantMessage(fauxToolCall("codemode", { code: "return await tools.swarm(" + JSON.stringify(args) + ").catch((error) => String(error));" }), { stopReason: "toolUse" });
+    faux.setResponses([call({ action: "post", message: "found it" }), call({ action: "post" }), call({ action: "post", text: " " }), call({ action: "verify", verdict: "fail", sha: "abcdef1", message: "bad" }),
+      script({ action: "post", message: "found it" }), script({ action: "post" }), fauxAssistantMessage("done")]);
+    await tools.swarm.execute("id", { action: "add", name: "w", brief: "look", model: model.provider + "/" + model.id }, undefined, undefined, ctx);
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    let results: string[] = [];
+    for (const end = Date.now() + 8000; Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 20))) {
+      const state = await snapshot(runtime), worker = state.workers[0]!;
+      const { messages } = await (await runtime.harness.conversation(worker.conversationId as never, BACKGROUND_CONTEXT))!.context(BACKGROUND_CONTEXT);
+      results = messages.filter((message: any) => message.role === "toolResult").map((message: any) => JSON.stringify(message.content));
+      if (worker.status !== "working" && results.length >= 6) break;
+    }
+    assert.equal(results.length, 6);
+    assert.match(results[0]!, /post has no \\"message\\"; put the text in \\"text\\"/);
+    assert.match(results[1]!, /post requires non-empty text/);
+    assert.match(results[2]!, /post requires non-empty text/);
+    assert.match(results[3]!, /verify requires text or summary/, "verify stays as it is");
+    assert.match(results[4]!, /post has no \\+"message\\+"; put the text in \\+"text\\+"/, "from a script too");
+    assert.match(results[5]!, /post requires non-empty text/);
+    assert.deepEqual((await snapshot(runtime)).messages.map((message) => message.workerId), ["coordinator", "coordinator"], "nothing of these was posted: only the coordinator's post and the brief");
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});

@@ -371,6 +371,12 @@ export async function nextBoardRows(ref: RuntimeRef, runtime: DurableRuntime, cu
     void check(watch.value).catch(() => finish([]));
   });
 }
+/** Refuses a post given no text but a field the tool does not have, naming that field and the one to use: an unknown field is otherwise lost without a word. */
+export function requirePostText(args: object, schema: { properties: object }) {
+  if ("text" in args && args.text !== undefined) return;
+  const unknown = Object.keys(args).filter((key) => !(key in schema.properties));
+  if (unknown.length) throw new Error(`post has no ${unknown.map((key) => JSON.stringify(key)).join(", ")}; put the text in "text"`);
+}
 /**
  * Appends a board message and wakes the waits it answers; `woken` names the workers whose wait it woke. With a
  * `requestId` already on the board, appends nothing and returns that message, with no one woken.
@@ -641,6 +647,7 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
   if (args.action === "post") {
     // The coordinator posts through the Pi tool; any other poster here must be a known worker.
     if (!worker) throw new Error("Only swarm workers can post on the board");
+    requirePostText(args, stateSchema);
     ensureMonitor(ref);
     const author = worker.name;
     const { message, woken, workers } = await appendMessage(runtime, author, args.text ?? "", undefined, { kind: args.kind, sources: args.sources, sha: args.sha, verdict: args.verdict });
