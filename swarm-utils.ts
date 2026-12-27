@@ -1,6 +1,8 @@
 import { replaceControlCharacters } from "@earendil-works/pi-tui";
 import { JUDGMENT, NO_WEAKENING, orderWorkerInstructions } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { formatElapsed } from "@minhtri2710/pi-durable-shared/status";
+/** The marks that change the direction text is shown in. */
+export const DIRECTION_MARKS = /[\u202a-\u202e\u2066-\u2069]/g;
 /** Structured post kinds for board messages. */
 export const POST_KINDS = ["brief", "evidence", "hypothesis", "contract", "blocker", "review", "fix", "result"] as const;
 export type PostKind = (typeof POST_KINDS)[number];

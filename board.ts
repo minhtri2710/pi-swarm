@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { Type, type Static } from "typebox";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { replaceControlCharacters } from "@earendil-works/pi-tui";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { configure, ConversationBusy, InboxDoc, LiveDoc, defineExtension, defineTool, type Conversation, type ConversationId, type SubmissionId, type TaskId, type ToolExecutionApi, type ToolPark } from "@earendil-works/pi-durable";
@@ -11,6 +12,7 @@ import { fallbackModel, isTransientModelError, readLevels, reportModelFallback, 
 import { codemodeSection as codemodeSectionFor } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { syncRuntimeModels, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import {
+  DIRECTION_MARKS,
   taskLine,
   boardBatch,
   boardLine,
@@ -383,6 +385,11 @@ function unknownFields(value: unknown, schema: FieldSchema, at = ""): string[] {
 }
 /** In an error, a name is cut to this many characters and at most this many names are shown. */
 const MAX_FIELD_NAME = 48, MAX_FIELD_NAMES = 5;
+/** A name a caller chose, as an error shows it: no control character, direction or line mark, and cut between characters, never inside one. */
+function shownName(name: string) {
+  const letters = [...replaceControlCharacters(name.replace(DIRECTION_MARKS, "").replace(/[\u2028\u2029]/g, " "))];
+  return letters.length > MAX_FIELD_NAME ? `${letters.slice(0, MAX_FIELD_NAME).join("")}…` : letters.join("");
+}
 /**
  * The check a tool runs first on every call. `takes` lists per action the parameters of `schema` that action reads:
  * the one list, which the schema's actions come from too. A call with any other field, one the tool does not have or
@@ -398,8 +405,8 @@ export function fieldCheck(schema: { properties: object }, takes: Readonly<Recor
     const allowed = Object.hasOwn(takes, args.action) ? takes[args.action]! : [];
     const refused = Object.entries(args).flatMap(([key, value]) => key === "action" || value === undefined ? [] : allowed.includes(key) ? unknownFields(value, (schema.properties as Record<string, FieldSchema>)[key]!, key) : [key]);
     if (!refused.length) return;
-    const names = refused.slice(0, MAX_FIELD_NAMES).map((name) => JSON.stringify(name.length > MAX_FIELD_NAME ? `${name.slice(0, MAX_FIELD_NAME)}…` : name)).join(", ");
-    throw new Error(`${args.action} has no ${names}${refused.length > MAX_FIELD_NAMES ? ` and ${refused.length - MAX_FIELD_NAMES} more` : ""}${args.action === "post" && args.text === undefined ? '; put the text in "text"' : ""} (${args.action} takes ${allowed.join(", ") || "no parameters"})`);
+    const names = refused.slice(0, MAX_FIELD_NAMES).map((name) => JSON.stringify(shownName(name))).join(", "), action = shownName(args.action);
+    throw new Error(`${action} has no ${names}${refused.length > MAX_FIELD_NAMES ? ` and ${refused.length - MAX_FIELD_NAMES} more` : ""}${args.action === "post" && args.text === undefined ? '; put the text in "text"' : ""} (${action} takes ${allowed.join(", ") || "no parameters"})`);
   };
 }
 const requireStateFields = fieldCheck(stateSchema, STATE_TAKES);

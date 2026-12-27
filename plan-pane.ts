@@ -7,7 +7,7 @@ import { matchesKey, replaceControlCharacters, truncateToWidth, visibleWidth, wr
 import { paneFrame } from "@minhtri2710/pi-durable-shared/pane-frame";
 import { keys } from "./pane.ts";
 import { MAX_BRIEF } from "./swarm-state.ts";
-import { formatCost, planCard, planSummary, type PlanMember } from "./swarm-utils.ts";
+import { DIRECTION_MARKS, formatCost, planCard, planSummary, type PlanMember } from "./swarm-utils.ts";
 
 export type Plan = { goal: string; coordinator?: string; members: PlanMember[]; existingBuilders: readonly string[] };
 type Choice = { type: "start" | "cancel" | "edit"; index: number };
@@ -15,7 +15,7 @@ type Choice = { type: "start" | "cancel" | "edit"; index: number };
 /** The inner width from which the workers and the selected one stand side by side. */
 const TWO_COLUMNS = 72;
 /** Untrusted text for the terminal: line breaks kept, control characters and bidirectional overrides removed. */
-const clean = (text: string) => text.split(/\r?\n/).map((line) => replaceControlCharacters(line.replace(/[\u202a-\u202e\u2066-\u2069]/g, "")));
+const clean = (text: string) => text.split(/\r?\n/).map((line) => replaceControlCharacters(line.replace(DIRECTION_MARKS, "")));
 const flat = (text: string) => clean(text).join(" ");
 const wrap = (text: string, width: number) => clean(text).flatMap((line) => line ? wrapTextWithAnsi(line, Math.max(1, width)) : [""]);
 

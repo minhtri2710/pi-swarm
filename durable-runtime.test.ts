@@ -4873,5 +4873,12 @@ test("every action refuses a parameter it does not read, naming it, the action a
   const long = await error(s.swarmCall({ action: "stop", name: "w", ["x".repeat(5000)]: 1, ...Object.fromEntries(Array.from({ length: 40 }, (_item, index) => ["extra" + index, 1])) }));
   assert.equal(long, "Error: stop has no " + JSON.stringify("x".repeat(48) + "…") + ', "extra0", "extra1", "extra2", "extra3" and 36 more (stop takes name, cleanup, force)');
   assert.equal(await error(s.swarmCall({ action: "task", items: [{ id: "a", ["y".repeat(300)]: 1 }] })), "Error: task has no " + JSON.stringify("items[0]." + "y".repeat(39) + "…") + " (task takes items)");
+  // A name's control characters and its direction and line marks stay out of the error, at the top and nested; other scripts read as they are.
+  const marked = "a\u007fb\u009bc\u202ed\u2028e\u2066f\u2029g\u001bh";
+  assert.equal(await error(s.swarmCall({ action: "wake", wake: "all", [marked]: 1, "名前": 1 })), 'Error: wake has no "a b cd ef g h", "名前" (wake takes wake)');
+  assert.equal(await error(s.swarmCall({ action: "task", items: [{ id: "a", [marked]: 1 }] })), 'Error: task has no "items[0].a b cd ef g h" (task takes items)');
+  assert.equal(await error(s.swarmCall({ action: "stop\u202e\u009b", name: "w" })), 'Error: stop  has no "name" (stop  takes no parameters)');
+  // The cut falls between characters, not inside one.
+  assert.equal(await error(s.swarmCall({ action: "wake", wake: "all", ["x".repeat(47) + "😀😀"]: 1 })), "Error: wake has no " + JSON.stringify("x".repeat(47) + "😀…") + " (wake takes wake)");
   assert.deepEqual(await snapshot(runtime), before, "no refused call changed anything: the worker runs on, the title stands, nothing was posted");
 });
