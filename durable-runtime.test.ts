@@ -4746,9 +4746,11 @@ test("a post whose text is in a field the tool does not have names that field an
     await assert.rejects(coordinator({ action: "post", constructor: "a", message: "b" }), /post has no "constructor", "message"; put the text in "text"/, "a name every object inherits is no parameter");
     await assert.rejects(coordinator({ action: "post" }), /^Error: post requires non-empty text$/);
     await assert.rejects(coordinator({ action: "post", text: "" }), /post requires non-empty text/);
-    await assert.rejects(coordinator({ action: "post", text: " \n", message: "x" }), /post requires non-empty text/, "a blank text is what is wrong, whatever else was sent");
+    await assert.rejects(coordinator({ action: "post", text: " \n" }), /post requires non-empty text/);
+    await assert.rejects(coordinator({ action: "post", text: " \n", message: "x" }), /^Error: post has no "message"$/, "with a text given, the unknown field is what is named");
     await assert.rejects(coordinator({ action: "post", summary: "x" }), /post requires non-empty text/, "summary is a parameter, of verify");
-    assert.match((await coordinator({ action: "post", text: "@w hello", message: "extra" })).content[0].text, /Posted swarm message #1/, "a post with its text is taken as before");
+    await assert.rejects(coordinator({ action: "post", text: "@w hello", message: "extra" }), /^Error: post has no "message"$/, "an unknown field beside the text is refused too");
+    assert.match((await coordinator({ action: "post", text: "@w hello" })).content[0].text, /Posted swarm message #1/);
     // The worker's calls: direct, then from a script.
     const call = (args: Record<string, string>) => fauxAssistantMessage(fauxToolCall("swarm", args), { stopReason: "toolUse" });
     const script = (args: object) => fauxAssistantMessage(fauxToolCall("codemode", { code: "return await tools.swarm(" + JSON.stringify(args) + ").catch((error) => String(error));" }), { stopReason: "toolUse" });
@@ -4767,9 +4769,62 @@ test("a post whose text is in a field the tool does not have names that field an
     assert.match(results[0]!, /post has no \\"message\\"; put the text in \\"text\\"/);
     assert.match(results[1]!, /post requires non-empty text/);
     assert.match(results[2]!, /post requires non-empty text/);
-    assert.match(results[3]!, /verify requires text or summary/, "verify stays as it is");
+    assert.match(results[3]!, /verify has no \\"message\\"/);
     assert.match(results[4]!, /post has no \\+"message\\+"; put the text in \\+"text\\+"/, "from a script too");
     assert.match(results[5]!, /post requires non-empty text/);
     assert.deepEqual((await snapshot(runtime)).messages.map((message) => message.workerId), ["coordinator", "coordinator"], "nothing of these was posted: only the coordinator's post and the brief");
+  } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
+test("a call with a field its tool does not have is refused before it does anything, naming the field, its place and the action", async () => {
+  const { fauxProvider, fauxAssistantMessage, fauxToolCall, validateToolArguments } = await import("@earendil-works/pi-ai");
+  const { snapshot } = await import("./swarm-state.ts");
+  const faux = fauxProvider(), model = faux.getModel(), spec = model.provider + "/" + model.id;
+  const registry = { getAll: () => [model], getAvailable: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
+  const ctx = { ...context("memory-" + crypto.randomUUID()), model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry };
+  const tools: Record<string, any> = {}, on: Record<string, Function> = {};
+  const { default: swarm } = await import("./index.ts");
+  delete (globalThis as any)[Symbol.for("pi-guards.host")];
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({ defaultTools: ["codemode"] }), sendMessage: () => {}, setModel: async () => true, setThinkingLevel: () => {} } as any);
+  try {
+    // The coordinator's calls, through Pi's own preparation and validation of the arguments.
+    const through = (tool: any) => (args: object) => tool.execute("id", validateToolArguments(tool, { type: "toolCall", id: "c", name: tool.name, arguments: tool.prepareArguments?.(args) ?? args }), undefined, undefined, ctx);
+    const coordinator = through(tools.swarm), look = through(tools.swarm_read);
+    await coordinator({ action: "read" });
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    await assert.rejects(coordinator({ action: "add", name: "w", brief: "look", model: spec, worktre: true }), /^Error: add has no "worktre"$/);
+    await assert.rejects(coordinator({ action: "add", name: "w", brief: "look", model: spec, tool: ["read"] }), /^Error: add has no "tool"$/);
+    assert.deepEqual((await snapshot(runtime)).workers, [], "no worker starts without what was asked for it");
+    const started = Date.now();
+    await assert.rejects(coordinator({ action: "wait", timeout: 5 }), /^Error: wait has no "timeout"$/);
+    assert.ok(Date.now() - started < 5000, "refused, not waited out");
+    await assert.rejects(coordinator({ action: "read", after: 0 }), /^Error: read has no "after"$/);
+    await assert.rejects(coordinator({ action: "task", items: [{ id: "a" }, { id: "b", state: "done" }] }), /^Error: task has no "items\[1\]\.state"$/);
+    await assert.rejects(coordinator({ action: "plan", goal: "g", members: [{ name: "w", brief: "b", estimatedTokens: { input: 1, output: 1, cached: 1 } }], extra: 1 }), /^Error: plan has no "members\[0\]\.estimatedTokens\.cached", "extra"$/);
+    await assert.rejects(coordinator({ action: "post", text: "@w see", sources: [{ file: "a.ts", lines: 3 }] }), /^Error: post has no "sources\[0\]\.lines"$/);
+    await assert.rejects(look({ action: "status", verbose: true }), /^Error: status has no "verbose"$/);
+    await assert.rejects(look({ action: "transcript", name: "w", before: 3 }), /^Error: transcript has no "before"$/);
+    assert.equal((await snapshot(runtime)).messages.length, 0, "nothing was posted");
+    // The worker's calls: direct, then from a script.
+    const call = (args: Record<string, unknown>) => fauxAssistantMessage(fauxToolCall("swarm", args as never), { stopReason: "toolUse" });
+    const script = (args: object) => fauxAssistantMessage(fauxToolCall("codemode", { code: "return await tools.swarm(" + JSON.stringify(args) + ").catch((error) => String(error));" }), { stopReason: "toolUse" });
+    faux.setResponses([call({ action: "task", taskId: "t", status: "done" }), call({ action: "wait", timeout: 5 }), call({ action: "read", after: 0 }), call({ action: "post", text: "found", sources: [{ file: "a.ts", lines: 3 }] }),
+      script({ action: "wait", timeout: 5 }), script({ action: "post", text: "found", sources: [{ file: "a.ts", lines: 3 }] }), fauxAssistantMessage("done")]);
+    await coordinator({ action: "add", name: "w", brief: "look", model: spec });
+    let results: string[] = [];
+    for (const end = Date.now() + 8000; Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 20))) {
+      const worker = (await snapshot(runtime)).workers[0]!;
+      const { messages } = await (await runtime.harness.conversation(worker.conversationId as never, BACKGROUND_CONTEXT))!.context(BACKGROUND_CONTEXT);
+      results = messages.filter((message: any) => message.role === "toolResult").map((message: any) => JSON.stringify(message.content));
+      if (worker.status !== "working" && results.length >= 6) break;
+    }
+    assert.equal(results.length, 6);
+    assert.match(results[0]!, /task has no \\"status\\"/);
+    assert.match(results[1]!, /wait has no \\"timeout\\"/);
+    assert.match(results[2]!, /read has no \\"after\\"/);
+    assert.match(results[3]!, /post has no \\"sources\[0\]\.lines\\"/);
+    assert.match(results[4]!, /wait has no \\+"timeout\\+"/, "from a script too");
+    assert.match(results[5]!, /post has no \\+"sources\[0\]\.lines\\+"/);
+    assert.deepEqual((await snapshot(runtime)).messages.map((message) => message.workerId), ["coordinator"], "only the brief is on the board");
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });

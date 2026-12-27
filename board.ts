@@ -371,11 +371,23 @@ export async function nextBoardRows(ref: RuntimeRef, runtime: DurableRuntime, cu
     void check(watch.value).catch(() => finish([]));
   });
 }
-/** Refuses a post given no text but a field the tool does not have, naming that field and the one to use: an unknown field is otherwise lost without a word. */
-export function requirePostText(args: object, schema: { properties: object }) {
-  if (Object.hasOwn(args, "text") && (args as { text?: unknown }).text !== undefined) return;
-  const unknown = Object.keys(args).filter((key) => !Object.hasOwn(schema.properties, key));
-  if (unknown.length) throw new Error(`post has no ${unknown.map((key) => JSON.stringify(key)).join(", ")}; put the text in "text"`);
+type FieldSchema = { properties?: object; items?: object };
+/** The fields of `value` that `schema` does not have, a nested one by its place: `items[0].state`. */
+function unknownFields(value: unknown, schema: FieldSchema, at = ""): string[] {
+  if (Array.isArray(value)) return schema.items ? value.flatMap((item, index) => unknownFields(item, schema.items!, `${at}[${index}]`)) : [];
+  if (!value || typeof value !== "object" || !schema.properties) return [];
+  return Object.entries(value).flatMap(([key, item]) => {
+    const place = at ? `${at}.${key}` : key;
+    return Object.hasOwn(schema.properties!, key) ? unknownFields(item, (schema.properties as Record<string, FieldSchema>)[key]!, place) : [place];
+  });
+}
+/**
+ * Refuses a call that carries a field its tool does not have, naming each and the action: Pi's validation lets such a
+ * field through, and it would be lost without a word. A post without text is told where its text belongs.
+ */
+export function requireKnownFields(args: { action: string; text?: string }, schema: FieldSchema) {
+  const unknown = unknownFields(args, schema);
+  if (unknown.length) throw new Error(`${args.action} has no ${unknown.map((key) => JSON.stringify(key)).join(", ")}${args.action === "post" && args.text === undefined ? '; put the text in "text"' : ""}`);
 }
 /**
  * Appends a board message and wakes the waits it answers; `woken` names the workers whose wait it woke. With a
@@ -641,13 +653,13 @@ export async function reclaimWaiter(runtime: DurableRuntime, taskId: number) {
   if (worker) await deliverPending(runtime, worker);
 }
 async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<typeof stateSchema>, context: Context): Promise<BoardResult | ToolPark> {
+  requireKnownFields(args, stateSchema);
   const runtime = requireRuntime(ref), caller = api.conversationId;
   const state = await snapshot(runtime);
   const worker = state.workers.find((item) => item.conversationId === caller);
   if (args.action === "post") {
     // The coordinator posts through the Pi tool; any other poster here must be a known worker.
     if (!worker) throw new Error("Only swarm workers can post on the board");
-    requirePostText(args, stateSchema);
     ensureMonitor(ref);
     const author = worker.name;
     const { message, woken, workers } = await appendMessage(runtime, author, args.text ?? "", undefined, { kind: args.kind, sources: args.sources, sha: args.sha, verdict: args.verdict });

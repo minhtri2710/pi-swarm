@@ -74,7 +74,7 @@ import {
   capTranscriptOutput,
   deliver,
   deliverTaskNotices,
-  requirePostText,
+  requireKnownFields,
   ensureMonitor,
   duePosts,
   flushToCoordinator,
@@ -420,6 +420,7 @@ export default function (pi: ExtensionAPI) {
     " in full, such as a [system] entry's whole prompt and tool descriptions).", parameters: readSchema, annotations: { readOnlyHint: true },
     promptGuidelines: ["Use swarm_read with action='status' before posting or adding duplicate workers, and action='transcript' to inspect what a worker actually ran."],
     async execute(_id, params, signal, _onUpdate, ctx: ExtensionToolContext) {
+      requireKnownFields(params, readSchema);
       // A read never creates the swarm: the models come from the registry, and with no database there are no workers to show.
       if (params.action === "models") {
         const models = await ctx.modelRegistry.getAvailable();
@@ -501,6 +502,7 @@ export default function (pi: ExtensionAPI) {
       DELEGATION_ROUTING
     ],
     async execute(_id, params, signal, _onUpdate, ctx: ExtensionToolContext) {
+      requireKnownFields(params, managerSchema);
       const ref = live(ctx), runtime = await ensureRuntime(ctx, ref);
       const state = await snapshot(runtime);
       const worker = findWorker(state.workers, params.name);
@@ -705,7 +707,6 @@ export default function (pi: ExtensionAPI) {
           return { content: [{ type: "text", text: `Finished as #${done.seq}; the stall monitor rests until a worker joins or a post arrives.` }], details: { seq: done.seq, verification: done.verification } };
         }
         case "post": {
-          requirePostText(params, managerSchema);
           ensureMonitor(live(ctx));
           // Asking a worker for more moves what it then answers to the branch the request was made on.
           const anchor = ctx.sessionManager.getLeafId();
