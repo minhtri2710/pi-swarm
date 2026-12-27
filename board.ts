@@ -56,7 +56,7 @@ import {
   type SwarmTask,
   type VerificationRecord
 } from "./swarm-utils.ts";
-import { BoardPosted, MAX_MESSAGES, MAX_POST_LENGTH, type RuntimeRef, SHA_RE, Swarm, type SwarmState, type WaitCheckpoint, type Waiter, Waiters, type WorkerRecord, detached, snapshot, stateSchema, waitMs } from "./swarm-state.ts";
+import { BoardPosted, MAX_MESSAGES, MAX_POST_LENGTH, type RuntimeRef, SHA_RE, Swarm, type SwarmState, type WaitCheckpoint, type Waiter, Waiters, type WorkerRecord, STATE_TAKES, detached, snapshot, stateSchema, waitMs } from "./swarm-state.ts";
 import { gitDirOf, integrationHeads, isAncestor, repoTopOf, resolveCommit, resolveRepoDir, runChecksAt, verificationSummaries } from "./swarm-git.ts";
 
 /** The peer board: posts and their delivery to workers and the coordinator, waits, the stall monitor, worker settling. */
@@ -381,14 +381,28 @@ function unknownFields(value: unknown, schema: FieldSchema, at = ""): string[] {
     return Object.hasOwn(schema.properties!, key) ? unknownFields(item, (schema.properties as Record<string, FieldSchema>)[key]!, place) : [place];
   });
 }
+/** In an error, a name is cut to this many characters and at most this many names are shown. */
+const MAX_FIELD_NAME = 48, MAX_FIELD_NAMES = 5;
 /**
- * Refuses a call that carries a field its tool does not have, naming each and the action: Pi's validation lets such a
- * field through, and it would be lost without a word. A post without text is told where its text belongs.
+ * The check a tool runs first on every call. `takes` lists per action the parameters of `schema` that action reads:
+ * the one list, which the schema's actions come from too. A call with any other field, one the tool does not have or
+ * one only another action reads, is refused with the fields, the action and what it takes: Pi's validation lets such a
+ * field through, and it would be ignored without a word. A post without text is told where its text belongs.
+ * Throws when made if `takes` and the schema disagree.
  */
-export function requireKnownFields(args: { action: string; text?: string }, schema: FieldSchema) {
-  const unknown = unknownFields(args, schema);
-  if (unknown.length) throw new Error(`${args.action} has no ${unknown.map((key) => JSON.stringify(key)).join(", ")}${args.action === "post" && args.text === undefined ? '; put the text in "text"' : ""}`);
+export function fieldCheck(schema: { properties: object }, takes: Readonly<Record<string, readonly string[]>>) {
+  const listed = new Set(Object.values(takes).flat());
+  const stray = [...[...listed].filter((name) => !Object.hasOwn(schema.properties, name)), ...Object.keys(schema.properties).filter((name) => name !== "action" && !listed.has(name))];
+  if (stray.length) throw new Error(`The parameters and the actions' lists disagree on ${stray.join(", ")}`);
+  return (args: { action: string; text?: string }) => {
+    const allowed = Object.hasOwn(takes, args.action) ? takes[args.action]! : [];
+    const refused = Object.entries(args).flatMap(([key, value]) => key === "action" || value === undefined ? [] : allowed.includes(key) ? unknownFields(value, (schema.properties as Record<string, FieldSchema>)[key]!, key) : [key]);
+    if (!refused.length) return;
+    const names = refused.slice(0, MAX_FIELD_NAMES).map((name) => JSON.stringify(name.length > MAX_FIELD_NAME ? `${name.slice(0, MAX_FIELD_NAME)}…` : name)).join(", ");
+    throw new Error(`${args.action} has no ${names}${refused.length > MAX_FIELD_NAMES ? ` and ${refused.length - MAX_FIELD_NAMES} more` : ""}${args.action === "post" && args.text === undefined ? '; put the text in "text"' : ""} (${args.action} takes ${allowed.join(", ") || "no parameters"})`);
+  };
 }
+const requireStateFields = fieldCheck(stateSchema, STATE_TAKES);
 /**
  * Appends a board message and wakes the waits it answers; `woken` names the workers whose wait it woke. With a
  * `requestId` already on the board, appends nothing and returns that message, with no one woken.
@@ -653,7 +667,7 @@ export async function reclaimWaiter(runtime: DurableRuntime, taskId: number) {
   if (worker) await deliverPending(runtime, worker);
 }
 async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<typeof stateSchema>, context: Context): Promise<BoardResult | ToolPark> {
-  requireKnownFields(args, stateSchema);
+  requireStateFields(args);
   const runtime = requireRuntime(ref), caller = api.conversationId;
   const state = await snapshot(runtime);
   const worker = state.workers.find((item) => item.conversationId === caller);

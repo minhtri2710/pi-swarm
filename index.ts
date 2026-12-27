@@ -54,6 +54,7 @@ import {
   Swarm,
   Waiters,
   type WorkerRecord,
+  VERIFY_TAKES,
   detached,
   mentionsOnly,
   postKindSchema,
@@ -74,7 +75,7 @@ import {
   capTranscriptOutput,
   deliver,
   deliverTaskNotices,
-  requireKnownFields,
+  fieldCheck,
   ensureMonitor,
   duePosts,
   flushToCoordinator,
@@ -112,8 +113,9 @@ const TOOL_EXPOSURE = {
   }
 };
 /** What `swarm_read` shows without changing anything, so plan mode may offer it. */
+const READ_TAKES = { status: [], models: [], transcript: ["name", "limit", "beforeEntryId", "entryId"] } as const;
 const readSchema = Type.Object({
-  action: stringEnum(["status", "models", "transcript"]),
+  action: stringEnum(Object.keys(READ_TAKES) as (keyof typeof READ_TAKES)[]),
   name: Type.Optional(Type.String({ minLength: 1, maxLength: 48, description: "transcript: the worker" })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: "transcript: entries per page, default 40" })),
   beforeEntryId: Type.Optional(Type.Integer({ minimum: 1, description: "transcript: entries older than this one" })),
@@ -123,24 +125,26 @@ const readSchema = Type.Object({
       description: "transcript: only this entry, in full: a [system] entry's whole prompt and tool descriptions"
     }))
 });
+/** What each action of the coordinator's tool takes. */
+const MANAGER_TAKES = {
+  add: ["name", "brief", "tasks", "n", "model", "level", "thinking", "tools", "worktree", "repo", "verifySha", "verifyIntegration", "blind", "fork"],
+  model: ["name", "model", "level", "thinking"],
+  stop: ["name", "cleanup", "force"],
+  post: ["text", "kind", "sources", "sha", "verdict"],
+  read: ["since", "mentionsOnly", "kinds"],
+  wait: ["since", "mentionsOnly", "timeoutMs"],
+  wake: ["wake"],
+  title: ["title"],
+  overview: ["goal", "subtitle", "groups"],
+  task: ["items"],
+  plan: ["goal", "members"],
+  integrate: ["branch", "branches", "repo"],
+  verify: VERIFY_TAKES,
+  finish: []
+} as const;
 const managerSchema = Type.Object({
   mentionsOnly,
-  action: stringEnum([
-    "add",
-    "model",
-    "stop",
-    "post",
-    "read",
-    "wait",
-    "wake",
-    "title",
-    "overview",
-    "task",
-    "plan",
-    "integrate",
-    "verify",
-    "finish"
-  ]),
+  action: stringEnum(Object.keys(MANAGER_TAKES) as (keyof typeof MANAGER_TAKES)[]),
   name: Type.Optional(Type.String({ minLength: 1, maxLength: 48 })),
   brief: Type.Optional(Type.String({ maxLength: MAX_BRIEF })),
   model: Type.Optional(Type.String()),
@@ -301,6 +305,7 @@ const managerSchema = Type.Object({
     })),
   force: Type.Optional(Type.Boolean({ description: "stop with cleanup: remove even with uncommitted files or an unmerged branch" }))
 });
+const requireReadFields = fieldCheck(readSchema, READ_TAKES), requireManagerFields = fieldCheck(managerSchema, MANAGER_TAKES);
 const PLAN_GATE = "pi-swarm-plan-pending";
 /** Per session after a /reload: the timer that closes its runtime unless a next instance takes the session over first. */
 const handoffs = processState("pi-swarm.handoffs", () => new Map<string, ReturnType<typeof setTimeout>>());
@@ -420,7 +425,7 @@ export default function (pi: ExtensionAPI) {
     " in full, such as a [system] entry's whole prompt and tool descriptions).", parameters: readSchema, annotations: { readOnlyHint: true },
     promptGuidelines: ["Use swarm_read with action='status' before posting or adding duplicate workers, and action='transcript' to inspect what a worker actually ran."],
     async execute(_id, params, signal, _onUpdate, ctx: ExtensionToolContext) {
-      requireKnownFields(params, readSchema);
+      requireReadFields(params);
       // A read never creates the swarm: the models come from the registry, and with no database there are no workers to show.
       if (params.action === "models") {
         const models = await ctx.modelRegistry.getAvailable();
@@ -502,7 +507,7 @@ export default function (pi: ExtensionAPI) {
       DELEGATION_ROUTING
     ],
     async execute(_id, params, signal, _onUpdate, ctx: ExtensionToolContext) {
-      requireKnownFields(params, managerSchema);
+      requireManagerFields(params);
       const ref = live(ctx), runtime = await ensureRuntime(ctx, ref);
       const state = await snapshot(runtime);
       const worker = findWorker(state.workers, params.name);

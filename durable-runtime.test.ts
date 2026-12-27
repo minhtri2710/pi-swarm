@@ -4005,7 +4005,7 @@ test("a verify of a task is stored on it, and failures on two commits since the 
   t.after(async () => { await s.shutdown(); rmAgentDir(root, { recursive: true, force: true }); });
   s.faux.setResponses(Array.from({ length: 12 }, () => fauxAssistantMessage("ok")));
   await s.swarmCall({ action: "add", name: "maker", brief: "build" });
-  await s.swarmCall({ action: "overview", title: "T", goal: "g", groups: [{ id: "g", title: "G" }] });
+  await s.swarmCall({ action: "overview", goal: "g", groups: [{ id: "g", title: "G" }] });
   await s.swarmCall({ action: "task", items: [{ id: "a", group: "g", title: "A", owner: "maker" }] });
   const verify = (sha: string, args: object) => s.swarmCall({ action: "verify", taskId: "a", sha, summary: "looked", ...args });
   const status = () => s.tools.swarm_read.execute("id", { action: "status" }, undefined, undefined, s.ctx);
@@ -4081,7 +4081,7 @@ test("both callers meet the rules of done, and only a pass on the integration he
   const head = git("rev-parse", "swarm/integration");
   git("commit", "-q", "--allow-empty", "-m", "beside");
   const side = git("rev-parse", "HEAD");
-  await s.swarmCall({ action: "overview", title: "T", goal: "g", groups: [{ id: "g", title: "G" }] });
+  await s.swarmCall({ action: "overview", goal: "g", groups: [{ id: "g", title: "G" }] });
   const set = (...items: object[]) => s.swarmCall({ action: "task", items });
   const fresh = (id: string, over: object = {}) => ({ id, group: "g", title: id, owner: "maker", ...over });
   await set(fresh("p"), fresh("c1", { parent: "p" }), fresh("c2", { parent: "p" }), fresh("d", { dependsOn: ["p"] }));
@@ -4142,7 +4142,7 @@ test("a failed merge sends the named parts back once, then asks for the user", a
   await s.swarmCall({ action: "add", name: "maker", brief: "build" });
   await s.swarmCall({ action: "add", name: "other", brief: "build" });
   await s.swarmCall({ action: "integrate" });
-  await s.swarmCall({ action: "overview", title: "T", goal: "g", groups: [{ id: "g", title: "G" }] });
+  await s.swarmCall({ action: "overview", goal: "g", groups: [{ id: "g", title: "G" }] });
   const set = (...items: object[]) => s.swarmCall({ action: "task", items });
   await set({ id: "p", group: "g", title: "P", owner: "maker" }, { id: "c1", group: "g", title: "C1", owner: "maker", parent: "p" }, { id: "c2", group: "g", title: "C2", owner: "other", parent: "p" });
   const read = async (params: object) => (await s.tools.swarm_read.execute("id", params, undefined, undefined, s.ctx));
@@ -4741,15 +4741,15 @@ test("a post whose text is in a field the tool does not have names that field an
   try {
     // The coordinator's call, through Pi's own preparation and validation of the arguments.
     const coordinator = (args: object) => tools.swarm.execute("id", validateToolArguments(tools.swarm, { type: "toolCall", id: "c", name: "swarm", arguments: tools.swarm.prepareArguments(args) }), undefined, undefined, ctx);
-    await assert.rejects(coordinator({ action: "post", message: "@w hello" }), /^Error: post has no "message"; put the text in "text"$/);
+    await assert.rejects(coordinator({ action: "post", message: "@w hello" }), /^Error: post has no "message"; put the text in "text" \(\w+ takes [^)]*\)$/);
     await assert.rejects(coordinator({ action: "post", message: "a", body: "b" }), /post has no "message", "body"; put the text in "text"/);
     await assert.rejects(coordinator({ action: "post", constructor: "a", message: "b" }), /post has no "constructor", "message"; put the text in "text"/, "a name every object inherits is no parameter");
     await assert.rejects(coordinator({ action: "post" }), /^Error: post requires non-empty text$/);
     await assert.rejects(coordinator({ action: "post", text: "" }), /post requires non-empty text/);
     await assert.rejects(coordinator({ action: "post", text: " \n" }), /post requires non-empty text/);
-    await assert.rejects(coordinator({ action: "post", text: " \n", message: "x" }), /^Error: post has no "message"$/, "with a text given, the unknown field is what is named");
-    await assert.rejects(coordinator({ action: "post", summary: "x" }), /post requires non-empty text/, "summary is a parameter, of verify");
-    await assert.rejects(coordinator({ action: "post", text: "@w hello", message: "extra" }), /^Error: post has no "message"$/, "an unknown field beside the text is refused too");
+    await assert.rejects(coordinator({ action: "post", text: " \n", message: "x" }), /^Error: post has no "message" \(\w+ takes [^)]*\)$/, "with a text given, the unknown field is what is named");
+    await assert.rejects(coordinator({ action: "post", summary: "x" }), /^Error: post has no "summary"; put the text in "text" \(post takes text, kind, sources, sha, verdict\)$/, "summary is verify's");
+    await assert.rejects(coordinator({ action: "post", text: "@w hello", message: "extra" }), /^Error: post has no "message" \(\w+ takes [^)]*\)$/, "an unknown field beside the text is refused too");
     assert.match((await coordinator({ action: "post", text: "@w hello" })).content[0].text, /Posted swarm message #1/);
     // The worker's calls: direct, then from a script.
     const call = (args: Record<string, string>) => fauxAssistantMessage(fauxToolCall("swarm", args), { stopReason: "toolUse" });
@@ -4792,18 +4792,18 @@ test("a call with a field its tool does not have is refused before it does anyth
     const coordinator = through(tools.swarm), look = through(tools.swarm_read);
     await coordinator({ action: "read" });
     const runtime = await getDurableRuntime(ctx, "pi-swarm");
-    await assert.rejects(coordinator({ action: "add", name: "w", brief: "look", model: spec, worktre: true }), /^Error: add has no "worktre"$/);
-    await assert.rejects(coordinator({ action: "add", name: "w", brief: "look", model: spec, tool: ["read"] }), /^Error: add has no "tool"$/);
+    await assert.rejects(coordinator({ action: "add", name: "w", brief: "look", model: spec, worktre: true }), /^Error: add has no "worktre" \(\w+ takes [^)]*\)$/);
+    await assert.rejects(coordinator({ action: "add", name: "w", brief: "look", model: spec, tool: ["read"] }), /^Error: add has no "tool" \(\w+ takes [^)]*\)$/);
     assert.deepEqual((await snapshot(runtime)).workers, [], "no worker starts without what was asked for it");
     const started = Date.now();
-    await assert.rejects(coordinator({ action: "wait", timeout: 5 }), /^Error: wait has no "timeout"$/);
+    await assert.rejects(coordinator({ action: "wait", timeout: 5 }), /^Error: wait has no "timeout" \(\w+ takes [^)]*\)$/);
     assert.ok(Date.now() - started < 5000, "refused, not waited out");
-    await assert.rejects(coordinator({ action: "read", after: 0 }), /^Error: read has no "after"$/);
-    await assert.rejects(coordinator({ action: "task", items: [{ id: "a" }, { id: "b", state: "done" }] }), /^Error: task has no "items\[1\]\.state"$/);
-    await assert.rejects(coordinator({ action: "plan", goal: "g", members: [{ name: "w", brief: "b", estimatedTokens: { input: 1, output: 1, cached: 1 } }], extra: 1 }), /^Error: plan has no "members\[0\]\.estimatedTokens\.cached", "extra"$/);
-    await assert.rejects(coordinator({ action: "post", text: "@w see", sources: [{ file: "a.ts", lines: 3 }] }), /^Error: post has no "sources\[0\]\.lines"$/);
-    await assert.rejects(look({ action: "status", verbose: true }), /^Error: status has no "verbose"$/);
-    await assert.rejects(look({ action: "transcript", name: "w", before: 3 }), /^Error: transcript has no "before"$/);
+    await assert.rejects(coordinator({ action: "read", after: 0 }), /^Error: read has no "after" \(\w+ takes [^)]*\)$/);
+    await assert.rejects(coordinator({ action: "task", items: [{ id: "a" }, { id: "b", state: "done" }] }), /^Error: task has no "items\[1\]\.state" \(\w+ takes [^)]*\)$/);
+    await assert.rejects(coordinator({ action: "plan", goal: "g", members: [{ name: "w", brief: "b", estimatedTokens: { input: 1, output: 1, cached: 1 } }], extra: 1 }), /^Error: plan has no "members\[0\]\.estimatedTokens\.cached", "extra" \(\w+ takes [^)]*\)$/);
+    await assert.rejects(coordinator({ action: "post", text: "@w see", sources: [{ file: "a.ts", lines: 3 }] }), /^Error: post has no "sources\[0\]\.lines" \(\w+ takes [^)]*\)$/);
+    await assert.rejects(look({ action: "status", verbose: true }), /^Error: status has no "verbose" \(\w+ takes [^)]*\)$/);
+    await assert.rejects(look({ action: "transcript", name: "w", before: 3 }), /^Error: transcript has no "before" \(\w+ takes [^)]*\)$/);
     assert.equal((await snapshot(runtime)).messages.length, 0, "nothing was posted");
     // The worker's calls: direct, then from a script.
     const call = (args: Record<string, unknown>) => fauxAssistantMessage(fauxToolCall("swarm", args as never), { stopReason: "toolUse" });
@@ -4827,4 +4827,51 @@ test("a call with a field its tool does not have is refused before it does anyth
     assert.match(results[5]!, /post has no \\+"sources\[0\]\.lines\\+"/);
     assert.deepEqual((await snapshot(runtime)).messages.map((message) => message.workerId), ["coordinator"], "only the brief is on the board");
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
+});
+
+test("every action refuses a parameter it does not read, naming it, the action and what the action takes, and changes nothing", async (t) => {
+  const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  const { createSwarmExtension } = await import("./board.ts"); const { snapshot } = await import("./swarm-state.ts");
+  const s = await swarmOn();
+  t.after(() => s.shutdown());
+  const verify = ["sha", "verdict", "summary", "text", "sources", "taskId", "failedTaskIds", "checks", "repo"];
+  // What each action takes, stated here apart from the code.
+  const tables: [string, any, (args: object) => Promise<unknown>, Record<string, string[]>][] = [
+    ["coordinator", s.tools.swarm, (args) => s.tools.swarm.execute("id", args, undefined, undefined, s.ctx), {
+      add: ["name", "brief", "tasks", "n", "model", "level", "thinking", "tools", "worktree", "repo", "verifySha", "verifyIntegration", "blind", "fork"],
+      model: ["name", "model", "level", "thinking"], stop: ["name", "cleanup", "force"], post: ["text", "kind", "sources", "sha", "verdict"],
+      read: ["since", "mentionsOnly", "kinds"], wait: ["since", "mentionsOnly", "timeoutMs"], wake: ["wake"], title: ["title"], overview: ["goal", "subtitle", "groups"],
+      task: ["items"], plan: ["goal", "members"], integrate: ["branch", "branches", "repo"], verify, finish: [] }],
+    ["swarm_read", s.tools.swarm_read, (args) => s.tools.swarm_read.execute("id", args, undefined, undefined, s.ctx), { status: [], models: [], transcript: ["name", "limit", "beforeEntryId", "entryId"] }],
+    ["worker", createSwarmExtension({} as any).tools![0], (args) => (createSwarmExtension({} as any).tools![0] as any).execute(args, {}, {}), {
+      post: ["text", "kind", "sources", "sha", "verdict"], read: ["since", "mentionsOnly", "kinds"], wait: ["since", "mentionsOnly", "timeoutMs", "reason"], park: ["since", "mentionsOnly", "reason"],
+      status: [], verify, task: ["taskId", "taskStatus"] }],
+  ];
+  s.faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("ok")));
+  await s.swarmCall({ action: "add", model: s.spec, name: "w", brief: "x" });
+  await s.swarmCall({ action: "title", title: "T" });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm");
+  for (let i = 0; i < 200 && (await snapshot(runtime)).workers[0]!.status === "working"; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  const before = await snapshot(runtime);
+  const error = async (call: Promise<unknown>) => String(await call.then(() => "accepted", (reason) => reason));
+  for (const [tool, { parameters }, call, takes] of tables) {
+    const all = Object.keys(parameters.properties).filter((name) => name !== "action");
+    assert.deepEqual(parameters.properties.action.enum.toSorted(), Object.keys(takes).toSorted(), tool);
+    for (const [action, list] of Object.entries(takes)) {
+      const tail = " (" + action + " takes " + (list.join(", ") || "no parameters") + ")";
+      // All it takes at once, and one field no tool has: only that one is named.
+      assert.equal(await error(call({ action, ...Object.fromEntries(list.map((name) => [name, 1])), zz: 1 })), "Error: " + action + ' has no "zz"' + tail, tool + " " + action);
+      // Each parameter of the tool that this action does not read.
+      for (const name of all.filter((item) => !list.includes(item)))
+        assert.equal(await error(call({ action, [name]: 1 })), "Error: " + action + " has no " + JSON.stringify(name) + (action === "post" ? '; put the text in "text"' : "") + tail, tool + " " + action + " " + name);
+    }
+  }
+  // Names every object inherits are no parameters, and no action.
+  assert.equal(await error(s.swarmCall({ action: "wake", wake: "all", constructor: 1, toString: 1 })), 'Error: wake has no "constructor", "toString" (wake takes wake)');
+  assert.equal(await error(s.swarmCall({ action: "constructor", name: "w" })), 'Error: constructor has no "name" (constructor takes no parameters)');
+  // A long name is cut and many are counted, so the error stays short.
+  const long = await error(s.swarmCall({ action: "stop", name: "w", ["x".repeat(5000)]: 1, ...Object.fromEntries(Array.from({ length: 40 }, (_item, index) => ["extra" + index, 1])) }));
+  assert.equal(long, "Error: stop has no " + JSON.stringify("x".repeat(48) + "…") + ', "extra0", "extra1", "extra2", "extra3" and 36 more (stop takes name, cleanup, force)');
+  assert.equal(await error(s.swarmCall({ action: "task", items: [{ id: "a", ["y".repeat(300)]: 1 }] })), "Error: task has no " + JSON.stringify("items[0]." + "y".repeat(39) + "…") + " (task takes items)");
+  assert.deepEqual(await snapshot(runtime), before, "no refused call changed anything: the worker runs on, the title stands, nothing was posted");
 });

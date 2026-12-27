@@ -360,7 +360,7 @@ The coordinator has two tools. `swarm_read` only looks, so it also works in plan
 | `title`, `overview`, `task` | Sets the title, the goal with its groups, and the tasks |
 | `integrate`, `verify`, `finish` | Merges, checks and ends the work |
 
-A call with a field the tool does not have is refused before it does anything, and the error names the field and the action: `wait has no "timeout"`, or `task has no "items[0].state"` for a nested one. The same holds for `swarm_read` and for the workers' board tool.
+Each action takes only its own parameters. A call with any other field, one the tool does not have or one that only another action reads, is refused before it does anything. The error names the field, the action and what the action takes: `wait has no "timeout" (wait takes since, mentionsOnly, timeoutMs)`, or `task has no "items[0].state" (task takes items)` for a nested one. Long names are cut and at most five are shown. The same holds for `swarm_read` and for the workers' board tool.
 
 ## Worker actions
 

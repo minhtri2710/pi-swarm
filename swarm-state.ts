@@ -112,9 +112,21 @@ export const postSourceSchema = Type.Object({
 export const shaSchema = Type.String({ minLength: 7, maxLength: 40, pattern: "^[0-9a-fA-F]{7,40}$" });
 export const verdictSchema = stringEnum(["pass", "fail"]);
 export const mentionsOnly = Type.Optional(Type.Boolean({ description: "read, wait, park: only posts that name you or @all (default true for park)" }));
+/** What verify takes, for a worker and the coordinator alike. */
+export const VERIFY_TAKES = ["sha", "verdict", "summary", "text", "sources", "taskId", "failedTaskIds", "checks", "repo"] as const;
+/** What each action of the workers' board tool takes. */
+export const STATE_TAKES = {
+  post: ["text", "kind", "sources", "sha", "verdict"],
+  read: ["since", "mentionsOnly", "kinds"],
+  wait: ["since", "mentionsOnly", "timeoutMs", "reason"],
+  park: ["since", "mentionsOnly", "reason"],
+  status: [],
+  verify: VERIFY_TAKES,
+  task: ["taskId", "taskStatus"]
+} as const;
 export const stateSchema = Type.Object({
   mentionsOnly,
-  action: stringEnum(["post", "read", "wait", "park", "status", "verify", "task"]),
+  action: stringEnum(Object.keys(STATE_TAKES) as (keyof typeof STATE_TAKES)[]),
   taskId: Type.Optional(Type.String({ minLength: 1, maxLength: 48, description: "task: the id of one of your tasks; verify: the task the verdict is about" })),
   taskStatus: Type.Optional(stringEnum(TASK_STATUSES, { description: "task: the new status of your task" })),
   text: Type.Optional(
