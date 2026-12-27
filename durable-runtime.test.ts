@@ -4944,3 +4944,35 @@ test("a verify judges with the integration recorded when its checks end, not the
   assert.notEqual((await snapshot(runtime)).tasks!.find((task) => task.id === "p")!.proven, true);
 });
 
+test("after a reload the coordinator counts as busy only while Pi is: a run the old instance saw start does not hold posts back", async () => {
+  const { default: swarm } = await import("./index.ts"); const { appendMessage, refFor } = await import("./board.ts");
+  let idle = true;
+  const ctx = { ...context("memory-" + crypto.randomUUID()), isIdle: () => idle, model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} } };
+  const instance = () => {
+    const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
+    swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
+    return { tools, on, sent };
+  };
+  const until = async (check: () => boolean) => { const deadline = Date.now() + 2000; while (!check() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10)); };
+  const old = instance();
+  let last = old;
+  try {
+    await old.tools.swarm.execute("id", { action: "wake", wake: "all" }, undefined, undefined, ctx);
+    const runtime = await getDurableRuntime(ctx, "pi-swarm");
+    // The run starts, and the reload comes before the old instance hears it settle.
+    old.on.agent_start({}, ctx);
+    await old.on.session_shutdown({ reason: "reload" }, ctx);
+    await old.on.agent_settled({}, ctx);
+    await appendMessage(runtime, "Scout", "found it");
+    const fresh = last = instance();
+    fresh.on.session_start({}, ctx);
+    await until(() => fresh.sent.length > 0);
+    assert.deepEqual([refFor(ctx).busy, fresh.sent.map((text) => /found it/.test(text))], [false, [true]]);
+    // A session that starts while Pi runs is busy until that run settles.
+    idle = false;
+    await fresh.on.session_shutdown({ reason: "reload" }, ctx);
+    const third = last = instance();
+    third.on.session_start({}, ctx);
+    assert.equal(refFor(ctx).busy, true);
+  } finally { await last.on.session_shutdown({ reason: "quit" }, ctx); }
+});

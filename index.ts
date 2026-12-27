@@ -895,6 +895,8 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", (_event, ctx) => {
     retired = false;
     const ref = live(ctx);
+    // Not what the instance before a /reload last heard: its run may have settled unheard.
+    ref.busy = !ctx.isIdle();
     if (ctx.hasUI) {
       const gate = ctx.sessionManager.getEntries().findLast((entry) => entry.type === "custom" && entry.customType === PLAN_GATE);
       ref.planPending = gate?.type === "custom" && gate.data === true;
