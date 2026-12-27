@@ -3,7 +3,8 @@ import { lstat, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
+import { processLock } from "@earendil-works/chord/workers/child";
 import { type CompactionSettings, type ConversationId, type Tx, type ToolRegistration } from "@earendil-works/pi-durable";
 import { selectWorkerTools } from "@minhtri2710/pi-durable-shared/worker-tools";
 import { type WorkerCodemode } from "@minhtri2710/pi-durable-shared/worker-codemode";
@@ -18,14 +19,25 @@ import { MAX_WORKERS, SHA_RE, Swarm, type Waiter, Waiters, type WorkerRecord, de
 import { admitBrief, appendMessage, applyWaiters, ensureMonitor, refFor, refs, settleWorker } from "./board.ts";
 
 /** Starting, stopping and cleaning up swarm workers, and integrating their branches. */
-/** Integrates `branches` into `branch` inside an isolated worktree so the main working copy is never dirtied. */
+/** The process lock one integration of `branch` in the repository of `gitDir` holds. */
+export const integrationLock = (gitDir: string, branch: string) => `pi-swarm.integrate:${gitDir}:${branch}`;
+/**
+ * Integrates `branches` into `branch` inside an isolated worktree so the main working copy is never dirtied. One call
+ * at a time per repository and branch, in this process and across Pi processes: the next waits, so a failed merge
+ * resets only what it did itself and a reported head is the branch's.
+ */
 export async function integrateBranch(runtime: DurableRuntime, cwd: string, branchArg?: string, branches?: readonly string[], signal?: AbortSignal, repo?: string) {
   const branch = branchArg?.trim() || "swarm/integration";
   checkBranchName(branch);
-  const gitAt = (dir: string, ...args: string[]) => runGitWith(dir, args, { signal });
   const { repoTop } = await resolveRepoDir(cwd, repo, "integrate", signal);
-  await gitAt(repoTop, "rev-parse", "--verify", "-q", "HEAD").catch(() => { throw new Error("integrate needs a git repository with at least one commit"); });
+  await runGitWith(repoTop, ["rev-parse", "--verify", "-q", "HEAD"], { signal }).catch(() => { throw new Error("integrate needs a git repository with at least one commit"); });
   const gitDir = await gitDirOf(repoTop, signal);
+  const lock = await processLock(integrationLock(gitDir, branch), signal ? withAbortSignal(signal, BACKGROUND_CONTEXT) : BACKGROUND_CONTEXT);
+  try { return await integrateLocked(runtime, cwd, { branch, repoTop, gitDir }, branches, signal); }
+  finally { await lock.release(); }
+}
+async function integrateLocked(runtime: DurableRuntime, cwd: string, { branch, repoTop, gitDir }: { branch: string; repoTop: string; gitDir: string }, branches?: readonly string[], signal?: AbortSignal) {
+  const gitAt = (dir: string, ...args: string[]) => runGitWith(dir, args, { signal });
   // The base belongs to one branch of one repository; another branch or repository starts its own.
   const known = (await snapshot(runtime)).integrations?.find((item) => item.gitDir === gitDir);
   const prev = known?.branch === branch ? known : undefined;

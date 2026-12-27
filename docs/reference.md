@@ -302,7 +302,7 @@ After manual removal, ask the coordinator to stop the worker with cleanup to rel
 
 ## Checking the work
 
-**Integrate** merges worker branches into an integration branch, `swarm/integration` by default, in its own folder. It refuses to merge in either your session's checkout or the primary checkout. On a conflict the merge is undone and reported; it also refuses to overwrite ignored local files. Each repository has one integration branch at a time.
+**Integrate** merges worker branches into an integration branch, `swarm/integration` by default, in its own folder. Two integrations of the same branch never run together, also from two Pi sessions: the second waits for the first. It refuses to merge in either your session's checkout or the primary checkout. On a conflict the merge is undone and reported; it also refuses to overwrite ignored local files. Each repository has one integration branch at a time.
 
 **Verify** records pass or fail for one exact commit. The commands named as checks are run by pi-swarm itself, not by the worker that reports them:
 

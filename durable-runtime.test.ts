@@ -4882,3 +4882,37 @@ test("every action refuses a parameter it does not read, naming it, the action a
   assert.equal(await error(s.swarmCall({ action: "wake", wake: "all", ["x".repeat(47) + "😀😀"]: 1 })), "Error: wake has no " + JSON.stringify("x".repeat(47) + "😀…") + " (wake takes wake)");
   assert.deepEqual(await snapshot(runtime), before, "no refused call changed anything: the worker runs on, the title stands, nothing was posted");
 });
+
+test("integrations of one branch run one after another: a failing one undoes only its own work, and a success means the merge is on the branch", () => integrationRepo(async (repo, git, runtime) => {
+  const { execFileSync, spawn } = await import("node:child_process");
+  const { writeFileSync } = await import("node:fs");
+  const { integrateBranch, integrationLock } = await import("./workers.ts");
+  const branchWith = (name: string, file: string, text: string) => { git("switch", "-qc", name, "main"); writeFileSync(agentJoin(repo, file), text); git("add", file); git("commit", "-qm", name); git("switch", "-q", "main"); };
+  branchWith("one", "f", "one");
+  branchWith("two", "f", "two");
+  await integrateBranch(runtime, repo, undefined, ["one"]);
+  const merged = (name: string) => { try { execFileSync("git", ["merge-base", "--is-ancestor", name, "swarm/integration"], { cwd: repo }); return true; } catch { return false; } };
+  for (let round = 0; round < 6; round++) {
+    branchWith("ok-" + round, "ok-" + round, "x");
+    // Started together: one cannot merge, the other can.
+    const [bad, good] = await Promise.allSettled(round % 2 ? [integrateBranch(runtime, repo, undefined, ["two"]), integrateBranch(runtime, repo, undefined, ["ok-" + round])] : [integrateBranch(runtime, repo, undefined, ["ok-" + round]), integrateBranch(runtime, repo, undefined, ["two"])].reverse());
+    assert.match(String((bad as PromiseRejectedResult).reason), /Merge conflict integrating two/, "round " + round);
+    assert.equal(good!.status, "fulfilled", "round " + round + ": " + String((good as PromiseRejectedResult).reason));
+    assert.equal(merged("ok-" + round), true, "round " + round + ": reported as merged, and is");
+    assert.equal(git("rev-parse", "swarm/integration"), (good as PromiseFulfilledResult<{ headSha: string }>).value.headSha);
+  }
+  // Another Pi process integrating this branch: this one waits for it.
+  const holder = spawn(process.execPath, ["--input-type=module", "-e", 'import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context"; import { processLock } from "@earendil-works/chord/workers/child"; const lock = await processLock(process.argv[1], BACKGROUND_CONTEXT); console.log("held"); process.stdin.once("end", () => lock.release()); process.stdin.resume();', integrationLock(git("rev-parse", "--path-format=absolute", "--git-common-dir"), "swarm/integration")], { stdio: ["pipe", "pipe", "inherit"] });
+  try {
+    await new Promise<void>((resolve, reject) => { holder.stdout.once("data", () => resolve()); holder.once("exit", () => reject(new Error("the lock holder ended"))); });
+    branchWith("late", "late", "x");
+    let done = false;
+    const waiting = integrateBranch(runtime, repo, undefined, ["late"]).then((result) => { done = true; return result; });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.deepEqual([done, merged("late")], [false, false], "nothing is merged while another process holds the branch");
+    holder.stdin.end();
+    await waiting;
+    assert.equal(merged("late"), true);
+  } finally { holder.kill(); }
+}));
+
