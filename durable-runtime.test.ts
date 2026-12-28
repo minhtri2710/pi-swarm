@@ -4977,34 +4977,31 @@ test("after a reload the coordinator counts as busy only while Pi is: a run the 
   } finally { await last.on.session_shutdown({ reason: "quit" }, ctx); }
 });
 
-test("an integration branch named in another letter case is refused where the file system keeps the two as one ref, also when both start together", () => integrationRepo(async (repo, git, runtime) => {
+test("an integration branch named in another letter case is the existing branch where the file system keeps the two as one ref, also when both start together", () => integrationRepo(async (repo, git, runtime) => {
   const { execFileSync } = await import("node:child_process");
   const { writeFileSync } = await import("node:fs");
   const { integrateBranch, integrationLock } = await import("./workers.ts");
   const branchWith = (name: string, file: string) => { git("switch", "-qc", name, "main"); writeFileSync(agentJoin(repo, file), name); git("add", file); git("commit", "-qm", name); git("switch", "-q", "main"); };
   const merged = (name: string, into: string) => { try { execFileSync("git", ["merge-base", "--is-ancestor", name, into], { cwd: repo }); return true; } catch { return false; } };
   const integrationBranches = () => git("for-each-ref", "--format=%(refname:short)", "refs/heads/swarm").split("\n").filter(Boolean);
+  const checkedOut = () => git("worktree", "list", "--porcelain").split("\n").filter((line) => line.startsWith("branch refs/heads/swarm/"));
   // As git sets it on macOS and Windows; set here so the test says the same on every file system.
   git("config", "core.ignorecase", "true");
-  branchWith("one", "a"); branchWith("ok", "b");
+  branchWith("one", "a"); branchWith("ok", "b"); branchWith("more", "c");
   assert.equal(integrationLock("/r/.git", "swarm/Integration"), integrationLock("/r/.git", "swarm/integration"));
-  // Neither exists yet: the first to run makes its spelling the branch, and the other is refused with that name.
+  // Neither exists yet: the first to run makes its spelling the branch, and the other merges into that one.
   const names = ["swarm/integration", "swarm/Integration"];
   const both = await Promise.allSettled([integrateBranch(runtime, repo, names[0], ["one"]), integrateBranch(runtime, repo, names[1], ["ok"])]);
-  assert.deepEqual(both.map((item) => item.status).sort(), ["fulfilled", "rejected"], both.map((item) => item.status === "rejected" ? String(item.reason) : "ok").join(" | "));
-  const won = both[0]!.status === "fulfilled" ? 0 : 1, kept = names[won]!, other = names[1 - won]!;
-  assert.equal(String((both[1 - won] as PromiseRejectedResult).reason), "Error: Integration branch " + other + " differs only in letter case from the existing branch " + kept + ", which is the same branch on this file system: use " + kept);
-  assert.deepEqual(integrationBranches(), [kept]);
-  const head = git("rev-parse", kept);
-  assert.equal(head, (both[won] as PromiseFulfilledResult<{ headSha: string }>).value.headSha);
-  // Later too, with sources or without: nothing is merged, recorded or checked out under the other spelling.
-  await assert.rejects(integrateBranch(runtime, repo, other, [won ? "one" : "ok"]), /differs only in letter case/);
-  await assert.rejects(integrateBranch(runtime, repo, other), /differs only in letter case/);
-  assert.deepEqual([integrationBranches(), git("rev-parse", kept), git("worktree", "list", "--porcelain").split("\n").filter((line) => line.startsWith("branch refs/heads/swarm/"))], [[kept], head, ["branch refs/heads/" + kept]]);
-  await integrateBranch(runtime, repo, kept, [won ? "one" : "ok"]);
-  assert.deepEqual([merged("one", kept), merged("ok", kept)], [true, true]);
+  assert.deepEqual(both.map((item) => item.status), ["fulfilled", "fulfilled"], both.map((item) => item.status === "rejected" ? String(item.reason) : "ok").join(" | "));
+  const [a, b] = both.map((item) => (item as PromiseFulfilledResult<Awaited<ReturnType<typeof integrateBranch>>>).value);
+  const [kept] = integrationBranches(), other = names.find((name) => name !== kept)!;
+  assert.deepEqual([integrationBranches(), names.includes(kept!), a!.integration.branch, b!.integration.branch, a!.worktree, checkedOut()], [[kept], true, kept, kept, b!.worktree, ["branch refs/heads/" + kept]]);
+  assert.deepEqual([merged("one", kept!), merged("ok", kept!), [a!.headSha, b!.headSha].includes(git("rev-parse", kept!))], [true, true, true]);
+  // Later too, with sources or without: the other spelling is the same branch, in the same folder, under the name git lists.
+  const later = await integrateBranch(runtime, repo, other, ["more"]), bare = await integrateBranch(runtime, repo, other);
+  assert.deepEqual([later.integration.branch, bare.integration.branch, later.worktree, bare.headSha, git("rev-parse", kept!), merged("more", kept!)], [kept, kept, a!.worktree, later.headSha, later.headSha, true]);
+  assert.deepEqual([integrationBranches(), checkedOut()], [[kept], ["branch refs/heads/" + kept]]);
 }));
-
 test("an integration refuses while a merge is open in the integration folder, names the folder and both ways out, and changes nothing there", () => integrationRepo(async (repo, git, runtime) => {
   const { execFileSync } = await import("node:child_process");
   const { writeFileSync, existsSync } = await import("node:fs");
@@ -5074,3 +5071,26 @@ test("a verify whose verdict is being stored as an integration is recorded judge
   assert.notEqual(state.tasks!.find((task) => task.id === "p")!.proven, true);
   assert.equal(state.messages.filter((message) => message.text.startsWith("looked")).length, 1, "the verdict is stored once");
 });
+
+test("with a branch folder of another letter case the default integration branch keeps working call after call, in one folder", (t) => integrationRepo(async (repo, git, runtime) => {
+  const { execFileSync } = await import("node:child_process");
+  const { writeFileSync, existsSync } = await import("node:fs");
+  const { integrateBranch } = await import("./workers.ts");
+  const { snapshot } = await import("./swarm-state.ts");
+  if (!existsSync(agentJoin(repo, ".GIT"))) return t.skip("needs a file system that ignores letter case");
+  const branchWith = (name: string, file: string) => { git("switch", "-qc", name, "main"); writeFileSync(agentJoin(repo, file), name); git("add", file); git("commit", "-qm", name); git("switch", "-q", "main"); };
+  const merged = (name: string, into: string) => { try { execFileSync("git", ["merge-base", "--is-ancestor", name, into], { cwd: repo }); return true; } catch { return false; } };
+  const checkedOut = () => git("worktree", "list", "--porcelain").split("\n").filter((line) => /^branch refs\/heads\/swarm\/integration$/i.test(line)).length;
+  branchWith("one", "a"); branchWith("ok", "b");
+  // Git then lists a new swarm/integration under the folder that exists: Swarm/integration.
+  git("branch", "Swarm/mine", "main");
+  const first = await integrateBranch(runtime, repo, undefined, ["one"]);
+  const second = await integrateBranch(runtime, repo, undefined, ["ok"]);
+  const third = await integrateBranch(runtime, repo);
+  const fourth = await integrateBranch(runtime, repo, "Swarm/integration");
+  const name = first.integration.branch;
+  assert.deepEqual([second.integration.branch, third.integration.branch, fourth.integration.branch, second.worktree, checkedOut()], [name, name, name, first.worktree, 1]);
+  assert.deepEqual([merged("one", name), merged("ok", name), third.headSha, fourth.headSha, second.integration.baseSha], [true, true, second.headSha, second.headSha, first.integration.baseSha]);
+  assert.deepEqual((await snapshot(runtime)).integrations!.map((item) => item.branch), [name]);
+}));
+

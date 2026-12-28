@@ -14,7 +14,7 @@ import { createWorktree, worktreesDir } from "@minhtri2710/pi-durable-shared/wor
 import { projectRulesBlock, workerAgentOptions } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { checkWorkerName, coordinatorDigest, groupOf, pickIntegration, workerInstructions, type IntegrationState } from "./swarm-utils.ts";
-import { addWorktree, branchExists, sameBranchInOtherCase, checkBranchName, createDetachedWorktree, findWorktreeForBranch, git, gitDirOf, integrationHeads, repoTopOf, resolveCommit, resolveRepoDir, runGit, runGitWith } from "./swarm-git.ts";
+import { addWorktree, branchExists, listedBranch, checkBranchName, createDetachedWorktree, findWorktreeForBranch, git, gitDirOf, integrationHeads, repoTopOf, resolveCommit, resolveRepoDir, runGit, runGitWith } from "./swarm-git.ts";
 import { MAX_WORKERS, SHA_RE, Swarm, type Waiter, Waiters, type WorkerRecord, detached, snapshot } from "./swarm-state.ts";
 import { admitBrief, appendMessage, applyWaiters, ensureMonitor, refFor, refs, settleWorker } from "./board.ts";
 
@@ -33,7 +33,7 @@ export async function integrateBranch(runtime: DurableRuntime, cwd: string, bran
   await runGitWith(repoTop, ["rev-parse", "--verify", "-q", "HEAD"], { signal }).catch(() => { throw new Error("integrate needs a git repository with at least one commit"); });
   const gitDir = await gitDirOf(repoTop, signal);
   const lock = await processLock(integrationLock(gitDir, branch), signal ? withAbortSignal(signal, BACKGROUND_CONTEXT) : BACKGROUND_CONTEXT);
-  try { return await integrateLocked(runtime, cwd, { branch, repoTop, gitDir }, branches, signal); }
+  try { return await integrateLocked(runtime, cwd, { asked: branch, repoTop, gitDir }, branches, signal); }
   finally { await lock.release(); }
 }
 /** Whether a merge was started in the checkout `dir` and neither committed nor undone. */
@@ -41,10 +41,11 @@ const mergeOpen = (dir: string, signal?: AbortSignal) => runGitWith(dir, ["rev-p
   if (error.code === 1) return false;
   throw error;
 });
-async function integrateLocked(runtime: DurableRuntime, cwd: string, { branch, repoTop, gitDir }: { branch: string; repoTop: string; gitDir: string }, branches?: readonly string[], signal?: AbortSignal) {
+async function integrateLocked(runtime: DurableRuntime, cwd: string, { asked, repoTop, gitDir }: { asked: string; repoTop: string; gitDir: string }, branches?: readonly string[], signal?: AbortSignal) {
   const gitAt = (dir: string, ...args: string[]) => runGitWith(dir, args, { signal });
-  const twin = await sameBranchInOtherCase(repoTop, branch, signal);
-  if (twin) throw new Error(`Integration branch ${branch} differs only in letter case from the existing branch ${twin}, which is the same branch on this file system: use ${twin}`);
+  // Everything below names the branch as git lists it: see `listedBranch`.
+  const listed = await listedBranch(repoTop, asked, signal), exists = listed !== undefined;
+  let branch = listed ?? asked;
   // The base belongs to one branch of one repository; another branch or repository starts its own.
   const known = (await snapshot(runtime)).integrations?.find((item) => item.gitDir === gitDir);
   const prev = known?.branch === branch ? known : undefined;
@@ -55,7 +56,6 @@ async function integrateLocked(runtime: DurableRuntime, cwd: string, { branch, r
       doc.integrations = [...(doc.integrations ?? []).filter((item) => item.gitDir !== gitDir).map((item) => ({ ...item })), integration];
     }, BACKGROUND_CONTEXT);
   const list = (branches ?? []).map((item) => item.trim()).filter(Boolean);
-  const exists = await branchExists(repoTop, branch, signal);
   if (!list.length) {
     const headSha = exists ? await gitAt(repoTop, "rev-parse", "--verify", `refs/heads/${branch}^{commit}`) : await gitAt(repoTop, "rev-parse", "HEAD");
     const baseSha = prev?.baseSha ?? headSha;
@@ -89,7 +89,10 @@ async function integrateLocked(runtime: DurableRuntime, cwd: string, { branch, r
     if (exists) await addWorktree(repoTop, wtPath, [wtPath, branch], signal);
     else {
       const head = await gitAt(repoTop, "rev-parse", "HEAD");
-      await addWorktree(repoTop, wtPath, ["-b", branch, wtPath, head], signal, { name: branch, head });
+      // Made first and then asked for: beside a folder of another case git lists it under that folder's spelling.
+      await gitAt(repoTop, "branch", "--no-track", branch, head);
+      branch = await listedBranch(repoTop, branch, signal) ?? branch;
+      await addWorktree(repoTop, wtPath, [wtPath, branch], signal, { name: branch, head });
     }
     createdWt = true;
   }
