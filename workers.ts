@@ -14,13 +14,13 @@ import { createWorktree, worktreesDir } from "@minhtri2710/pi-durable-shared/wor
 import { projectRulesBlock, workerAgentOptions } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { checkWorkerName, coordinatorDigest, groupOf, pickIntegration, workerInstructions, type IntegrationState } from "./swarm-utils.ts";
-import { addWorktree, branchExists, checkBranchName, createDetachedWorktree, findWorktreeForBranch, git, gitDirOf, integrationHeads, repoTopOf, resolveCommit, resolveRepoDir, runGit, runGitWith } from "./swarm-git.ts";
+import { addWorktree, branchExists, sameBranchInOtherCase, checkBranchName, createDetachedWorktree, findWorktreeForBranch, git, gitDirOf, integrationHeads, repoTopOf, resolveCommit, resolveRepoDir, runGit, runGitWith } from "./swarm-git.ts";
 import { MAX_WORKERS, SHA_RE, Swarm, type Waiter, Waiters, type WorkerRecord, detached, snapshot } from "./swarm-state.ts";
 import { admitBrief, appendMessage, applyWaiters, ensureMonitor, refFor, refs, settleWorker } from "./board.ts";
 
 /** Starting, stopping and cleaning up swarm workers, and integrating their branches. */
 /** The process lock one integration of `branch` in the repository of `gitDir` holds. */
-export const integrationLock = (gitDir: string, branch: string) => `pi-swarm.integrate:${gitDir}:${branch}`;
+export const integrationLock = (gitDir: string, branch: string) => `pi-swarm.integrate:${gitDir}:${branch.toLowerCase()}`;
 /**
  * Integrates `branches` into `branch` inside an isolated worktree so the main working copy is never dirtied. One call
  * at a time per repository and branch, in this process and across Pi processes: the next waits, so a failed merge
@@ -38,6 +38,8 @@ export async function integrateBranch(runtime: DurableRuntime, cwd: string, bran
 }
 async function integrateLocked(runtime: DurableRuntime, cwd: string, { branch, repoTop, gitDir }: { branch: string; repoTop: string; gitDir: string }, branches?: readonly string[], signal?: AbortSignal) {
   const gitAt = (dir: string, ...args: string[]) => runGitWith(dir, args, { signal });
+  const twin = await sameBranchInOtherCase(repoTop, branch, signal);
+  if (twin) throw new Error(`Integration branch ${branch} differs only in letter case from the existing branch ${twin}, which is the same branch on this file system: use ${twin}`);
   // The base belongs to one branch of one repository; another branch or repository starts its own.
   const known = (await snapshot(runtime)).integrations?.find((item) => item.gitDir === gitDir);
   const prev = known?.branch === branch ? known : undefined;

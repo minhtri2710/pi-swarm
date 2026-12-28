@@ -27,6 +27,16 @@ export async function branchExists(repoTop: string, branch: string, signal?: Abo
   try { await runGitWith(repoTop, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], { signal }); return true; }
   catch (error) { if ((error as { code?: number }).code === 1) return false; throw error; }
 }
+/**
+ * The existing branch that differs from `branch` only in letter case, where the file system keeps the two as one ref
+ * (`core.ignorecase`, as on macOS): git then reads one through the other's name but checks them out as two.
+ */
+export async function sameBranchInOtherCase(repoTop: string, branch: string, signal?: AbortSignal): Promise<string | undefined> {
+  const folds = await runGitWith(repoTop, ["config", "--type=bool", "core.ignorecase"], { signal }).catch(() => "false");
+  if (folds !== "true") return undefined;
+  const names = await runGitWith(repoTop, ["for-each-ref", "--ignore-case", "--format=%(refname:short)", `refs/heads/${branch}`], { signal });
+  return names.split("\n").find((name) => name !== branch && name.toLowerCase() === branch.toLowerCase());
+}
 /** Git lists the primary checkout first, even when invoked in a linked one. */
 export async function findWorktreeForBranch(repoTop: string, branch: string, signal?: AbortSignal) {
   const raw = await runGitWith(repoTop, ["worktree", "list", "--porcelain", "-z"], { signal });

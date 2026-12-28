@@ -4976,3 +4976,31 @@ test("after a reload the coordinator counts as busy only while Pi is: a run the 
     assert.equal(refFor(ctx).busy, true);
   } finally { await last.on.session_shutdown({ reason: "quit" }, ctx); }
 });
+
+test("an integration branch named in another letter case is refused where the file system keeps the two as one ref, also when both start together", () => integrationRepo(async (repo, git, runtime) => {
+  const { execFileSync } = await import("node:child_process");
+  const { writeFileSync } = await import("node:fs");
+  const { integrateBranch, integrationLock } = await import("./workers.ts");
+  const branchWith = (name: string, file: string) => { git("switch", "-qc", name, "main"); writeFileSync(agentJoin(repo, file), name); git("add", file); git("commit", "-qm", name); git("switch", "-q", "main"); };
+  const merged = (name: string, into: string) => { try { execFileSync("git", ["merge-base", "--is-ancestor", name, into], { cwd: repo }); return true; } catch { return false; } };
+  const integrationBranches = () => git("for-each-ref", "--format=%(refname:short)", "refs/heads/swarm").split("\n").filter(Boolean);
+  // As git sets it on macOS and Windows; set here so the test says the same on every file system.
+  git("config", "core.ignorecase", "true");
+  branchWith("one", "a"); branchWith("ok", "b");
+  assert.equal(integrationLock("/r/.git", "swarm/Integration"), integrationLock("/r/.git", "swarm/integration"));
+  // Neither exists yet: the first to run makes its spelling the branch, and the other is refused with that name.
+  const names = ["swarm/integration", "swarm/Integration"];
+  const both = await Promise.allSettled([integrateBranch(runtime, repo, names[0], ["one"]), integrateBranch(runtime, repo, names[1], ["ok"])]);
+  assert.deepEqual(both.map((item) => item.status).sort(), ["fulfilled", "rejected"], both.map((item) => item.status === "rejected" ? String(item.reason) : "ok").join(" | "));
+  const won = both[0]!.status === "fulfilled" ? 0 : 1, kept = names[won]!, other = names[1 - won]!;
+  assert.equal(String((both[1 - won] as PromiseRejectedResult).reason), "Error: Integration branch " + other + " differs only in letter case from the existing branch " + kept + ", which is the same branch on this file system: use " + kept);
+  assert.deepEqual(integrationBranches(), [kept]);
+  const head = git("rev-parse", kept);
+  assert.equal(head, (both[won] as PromiseFulfilledResult<{ headSha: string }>).value.headSha);
+  // Later too, with sources or without: nothing is merged, recorded or checked out under the other spelling.
+  await assert.rejects(integrateBranch(runtime, repo, other, [won ? "one" : "ok"]), /differs only in letter case/);
+  await assert.rejects(integrateBranch(runtime, repo, other), /differs only in letter case/);
+  assert.deepEqual([integrationBranches(), git("rev-parse", kept), git("worktree", "list", "--porcelain").split("\n").filter((line) => line.startsWith("branch refs/heads/swarm/"))], [[kept], head, ["branch refs/heads/" + kept]]);
+  await integrateBranch(runtime, repo, kept, [won ? "one" : "ok"]);
+  assert.deepEqual([merged("one", kept), merged("ok", kept)], [true, true]);
+}));
