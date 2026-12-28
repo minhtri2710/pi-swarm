@@ -5004,3 +5004,29 @@ test("an integration branch named in another letter case is refused where the fi
   await integrateBranch(runtime, repo, kept, [won ? "one" : "ok"]);
   assert.deepEqual([merged("one", kept), merged("ok", kept)], [true, true]);
 }));
+
+test("an integration finds the merge a killed Pi left open in the integration folder, undoes it and merges", () => integrationRepo(async (repo, git, runtime) => {
+  const { execFileSync } = await import("node:child_process");
+  const { writeFileSync, existsSync } = await import("node:fs");
+  const { integrateBranch } = await import("./workers.ts");
+  const branchWith = (name: string, file: string) => { git("switch", "-qc", name, "main"); writeFileSync(agentJoin(repo, file), name); git("add", file); git("commit", "-qm", name); git("switch", "-q", "main"); };
+  const at = (dir: string, ...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  const merged = (name: string) => { try { at(repo, "merge-base", "--is-ancestor", name, "swarm/integration"); return true; } catch { return false; } };
+  branchWith("one", "f"); branchWith("two", "f"); branchWith("three", "g"); branchWith("four", "h");
+  const folder = (await integrateBranch(runtime, repo, undefined, ["one"])).worktree!;
+  const head = at(folder, "rev-parse", "HEAD");
+  // Cut off after the merge and before its commit: the result is staged.
+  at(folder, "merge", "--no-ff", "--no-commit", "three");
+  assert.equal(at(folder, "status", "--porcelain"), "A  g");
+  await integrateBranch(runtime, repo, undefined, ["four"]);
+  assert.deepEqual([merged("four"), merged("three"), at(folder, "status", "--porcelain"), at(folder, "rev-parse", "HEAD^1")], [true, false, "", head]);
+  // Cut off in a conflict, before the merge was undone.
+  assert.throws(() => at(folder, "merge", "two"));
+  assert.equal(at(folder, "status", "--porcelain"), "AA f");
+  await integrateBranch(runtime, repo, undefined, ["three"]);
+  assert.deepEqual([merged("three"), merged("two"), at(folder, "status", "--porcelain")], [true, false, ""]);
+  // A change with no merge open is no leftover of an integration: still refused, and kept.
+  writeFileSync(agentJoin(folder, "note"), "mine");
+  await assert.rejects(integrateBranch(runtime, repo, undefined, ["one"]), /has 1 uncommitted file/);
+  assert.equal(existsSync(agentJoin(folder, "note")), true);
+}));

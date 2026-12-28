@@ -36,6 +36,11 @@ export async function integrateBranch(runtime: DurableRuntime, cwd: string, bran
   try { return await integrateLocked(runtime, cwd, { branch, repoTop, gitDir }, branches, signal); }
   finally { await lock.release(); }
 }
+/** Whether a merge was started in the checkout `dir` and neither committed nor undone. */
+const mergeOpen = (dir: string, signal?: AbortSignal) => runGitWith(dir, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"], { signal }).then(() => true, (error) => {
+  if (error.code === 1) return false;
+  throw error;
+});
 async function integrateLocked(runtime: DurableRuntime, cwd: string, { branch, repoTop, gitDir }: { branch: string; repoTop: string; gitDir: string }, branches?: readonly string[], signal?: AbortSignal) {
   const gitAt = (dir: string, ...args: string[]) => runGitWith(dir, args, { signal });
   const twin = await sameBranchInOtherCase(repoTop, branch, signal);
@@ -88,6 +93,8 @@ async function integrateLocked(runtime: DurableRuntime, cwd: string, { branch, r
     }
     createdWt = true;
   }
+  // The lock leaves no integration running, so a merge open here is one a killed Pi left: undone as a failed merge is.
+  if (!createdWt && await mergeOpen(wtPath, signal)) await gitAt(wtPath, "merge", "--abort");
   const dirty = (await gitAt(wtPath, "status", "--porcelain")).split("\n").filter(Boolean).length;
   if (dirty) throw new Error(`Integration worktree ${wtPath} has ${dirty} uncommitted file${dirty === 1 ? "" : "s"}`);
   const startSha = await gitAt(wtPath, "rev-parse", "HEAD");
@@ -95,11 +102,7 @@ async function integrateLocked(runtime: DurableRuntime, cwd: string, { branch, r
   for (const { src, sha } of sources) {
     try {
       await gitAt(wtPath, "merge", "--no-overwrite-ignore", "--no-squash", "--commit", "--no-edit", sha);
-      const unfinished = await gitAt(wtPath, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").then(() => true, (error) => {
-        if (error.code === 1) return false;
-        throw error;
-      });
-      if (unfinished || await gitAt(wtPath, "status", "--porcelain")) throw new Error("Merge left an unfinished or dirty checkout");
+      if (await mergeOpen(wtPath, signal) || await gitAt(wtPath, "status", "--porcelain")) throw new Error("Merge left an unfinished or dirty checkout");
       await gitAt(wtPath, "merge-base", "--is-ancestor", sha, "HEAD");
     } catch (error) {
       await runGit(wtPath, "merge", "--abort").catch(() => {});
