@@ -824,6 +824,7 @@ const MAX_CHECKS = 8;
 /** A check's line in the verify post; `CHECK_LINE_ROOM` bounds what its exit code and duration add. */
 const ranLine = (command: string) => `- \`${command}\``;
 const CHECK_LINE_ROOM = 40;
+class IntegrationMoved extends Error {}
 /**
  * Records a verdict on a commit, the one path both the coordinator and workers verify through. The repository is
  * `repo` (resolved inside `home`, the coordinator's cwd), else the one holding `cwd` (the originating checkout for a
@@ -833,7 +834,6 @@ const CHECK_LINE_ROOM = 40;
  * may stand on its text alone. The record names the repository's integration branch when the commit is on it. With
  * `taskId` the verdict is also stored on that task, and a refused pass is stored there as its failure.
  */
-class IntegrationMoved extends Error {}
 export async function verifyCommit(runtime: DurableRuntime, input: { ref?: RuntimeRef; verifier: string; home: string; cwd?: string; args: VerifyArgs; signal?: AbortSignal; timeoutMs?: number }) {
   const { args, signal } = input;
   const summary = (args.summary ?? args.text ?? "").trim();
