@@ -5094,3 +5094,30 @@ test("with a branch folder of another letter case the default integration branch
   assert.deepEqual((await snapshot(runtime)).integrations!.map((item) => item.branch), [name]);
 }));
 
+test("an integration branch that differs from an existing one in the case of letters outside a to z is refused, also once refs are packed", (t) => integrationRepo(async (repo, git, runtime) => {
+  const { execFileSync } = await import("node:child_process");
+  const { writeFileSync, existsSync } = await import("node:fs");
+  const { integrateBranch, integrationLock } = await import("./workers.ts");
+  if (!existsSync(agentJoin(repo, ".GIT"))) return t.skip("needs a file system that ignores letter case");
+  const branchWith = (name: string, file: string) => { git("switch", "-qc", name, "main"); writeFileSync(agentJoin(repo, file), name); git("add", file); git("commit", "-qm", name); git("switch", "-q", "main"); };
+  const merged = (name: string, into: string) => { try { execFileSync("git", ["merge-base", "--is-ancestor", name, into], { cwd: repo }); return true; } catch { return false; } };
+  const checkedOut = () => git("worktree", "list", "--porcelain").split("\n").filter((line) => line.startsWith("branch refs/heads/swarm/")).length;
+  branchWith("one", "a"); branchWith("ok", "b");
+  for (const [made, other] of [["swarm/été", "swarm/ÉTÉ"], ["swarm/straße", "swarm/STRASSE"], ["swarm/oσ", "swarm/oς"]] as const) {
+    assert.equal(integrationLock("/r/.git", made), integrationLock("/r/.git", other));
+    const head = (await integrateBranch(runtime, repo, made, ["one"])).headSha, folders = checkedOut();
+    const refusal = "Error: Integration branch " + other + " may be the existing branch " + made + " on this file system, which does not tell letter case apart: use " + made;
+    const refused = async () => {
+      assert.equal(String(await integrateBranch(runtime, repo, other, ["ok"]).then(() => "merged", (error) => error)), refusal);
+      assert.equal(String(await integrateBranch(runtime, repo, other).then(() => "recorded", (error) => error)), refusal);
+      assert.deepEqual([git("rev-parse", "refs/heads/" + made), checkedOut(), merged("ok", made)], [head, folders, false]);
+    };
+    await refused();
+    // Packed, the ref is no file: git alone no longer finds it under the other spelling.
+    git("pack-refs", "--all");
+    await refused();
+  }
+  await integrateBranch(runtime, repo, "swarm/été", ["ok"]);
+  assert.deepEqual([merged("one", "swarm/été"), merged("ok", "swarm/été")], [true, true]);
+}));
+

@@ -14,13 +14,13 @@ import { createWorktree, worktreesDir } from "@minhtri2710/pi-durable-shared/wor
 import { projectRulesBlock, workerAgentOptions } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { checkWorkerName, coordinatorDigest, groupOf, pickIntegration, workerInstructions, type IntegrationState } from "./swarm-utils.ts";
-import { addWorktree, branchExists, listedBranch, checkBranchName, createDetachedWorktree, findWorktreeForBranch, git, gitDirOf, integrationHeads, repoTopOf, resolveCommit, resolveRepoDir, runGit, runGitWith } from "./swarm-git.ts";
+import { addWorktree, branchExists, foldBranch, listedBranch, checkBranchName, createDetachedWorktree, findWorktreeForBranch, git, gitDirOf, integrationHeads, repoTopOf, resolveCommit, resolveRepoDir, runGit, runGitWith } from "./swarm-git.ts";
 import { MAX_WORKERS, SHA_RE, Swarm, type Waiter, Waiters, type WorkerRecord, detached, snapshot } from "./swarm-state.ts";
 import { admitBrief, appendMessage, applyWaiters, ensureMonitor, refFor, refs, settleWorker } from "./board.ts";
 
 /** Starting, stopping and cleaning up swarm workers, and integrating their branches. */
 /** The process lock one integration of `branch` in the repository of `gitDir` holds. */
-export const integrationLock = (gitDir: string, branch: string) => `pi-swarm.integrate:${gitDir}:${branch.toLowerCase()}`;
+export const integrationLock = (gitDir: string, branch: string) => `pi-swarm.integrate:${gitDir}:${foldBranch(branch)}`;
 /**
  * Integrates `branches` into `branch` inside an isolated worktree so the main working copy is never dirtied. One call
  * at a time per repository and branch, in this process and across Pi processes: the next waits, so a failed merge

@@ -27,18 +27,23 @@ export async function branchExists(repoTop: string, branch: string, signal?: Abo
   try { await runGitWith(repoTop, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], { signal }); return true; }
   catch (error) { if ((error as { code?: number }).code === 1) return false; throw error; }
 }
+/** A branch name with letter case and composition folded: names that a file system may keep as one ref have one form. */
+export const foldBranch = (name: string) => name.normalize("NFC").toUpperCase().toLowerCase();
 const foldAscii = (name: string) => name.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
 /**
  * The name git lists for the existing branch `branch`, undefined when there is none. Where the file system keeps
  * names that differ in letter case as one ref (`core.ignorecase`, as on macOS), git reads the ref under any spelling
  * only while it is a file, and a checkout under another spelling than the listed one loses commits once refs are
- * packed. So a spelling that differs in the case of a to z is that branch.
+ * packed. So a spelling that differs in the case of a to z is that branch; one that differs in other letters may or
+ * may not be, by the file system, and is refused.
  */
 export async function listedBranch(repoTop: string, branch: string, signal?: AbortSignal): Promise<string | undefined> {
   const names = (await runGitWith(repoTop, ["for-each-ref", "--format=%(refname)", "refs/heads"], { signal })).split("\n").filter(Boolean).map((ref) => ref.slice("refs/heads/".length));
   if (names.includes(branch)) return branch;
   if (await runGitWith(repoTop, ["config", "--type=bool", "core.ignorecase"], { signal }).catch(() => "false") !== "true") return undefined;
-  return names.find((name) => foldAscii(name) === foldAscii(branch));
+  const twins = names.filter((name) => foldBranch(name) === foldBranch(branch)), same = twins.find((name) => foldAscii(name) === foldAscii(branch));
+  if (!same && twins.length) throw new Error(`Integration branch ${branch} may be the existing branch ${twins[0]} on this file system, which does not tell letter case apart: use ${twins[0]}`);
+  return same;
 }
 /** Git lists the primary checkout first, even when invoked in a linked one. */
 export async function findWorktreeForBranch(repoTop: string, branch: string, signal?: AbortSignal) {
