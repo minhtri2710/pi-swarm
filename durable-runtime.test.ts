@@ -5121,3 +5121,21 @@ test("an integration branch that differs from an existing one in the case of let
   assert.deepEqual([merged("one", "swarm/été"), merged("ok", "swarm/été")], [true, true]);
 }));
 
+test("a verify aborted while it reads the integration branch stores nothing", () => integrationRepo(async (repo, git, runtime) => {
+  const { verifyCommit } = await import("./board.ts");
+  const { integrateBranch } = await import("./workers.ts");
+  const { snapshot } = await import("./swarm-state.ts");
+  git("branch", "swarm/integration");
+  const { headSha } = await integrateBranch(runtime, repo);
+  const before = (await snapshot(runtime)).messages.length;
+  // Aborted after the checks, as the verify reads the board for the integration.
+  const abort = new AbortController(), harness = runtime.harness as { snapshot: (...args: unknown[]) => Promise<unknown> }, read = harness.snapshot.bind(harness);
+  let reads = 0;
+  harness.snapshot = async (...args) => { const state = await read(...args); if (++reads === 2) abort.abort(); return state; };
+  try {
+    await assert.rejects(verifyCommit(runtime, { verifier: "coordinator", home: repo, args: { sha: headSha, verdict: "pass", summary: "looked", checks: ["true"] }, signal: abort.signal }), { name: "AbortError" });
+  } finally { harness.snapshot = read; }
+  assert.equal(reads, 2);
+  const state = await snapshot(runtime);
+  assert.deepEqual([state.messages.length, state.verifications?.length ?? 0], [before, 0]);
+}));

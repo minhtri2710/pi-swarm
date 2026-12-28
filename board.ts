@@ -913,6 +913,8 @@ export async function verifyCommit(runtime: DurableRuntime, input: { ref?: Runti
     [head] = judgedWith ? await integrationHeads([judgedWith], signal) : [];
     branch = judgedWith && head && await isAncestor(repo, sha, head, signal) ? judgedWith.branch : undefined;
     atHead = !judgedWith || head === sha;
+    // Those reads turn an abort into "not on the branch".
+    signal?.throwIfAborted();
     posted = await appendMessage(runtime, input.verifier, text + about, undefined, {
       kind: "review",
       sha,
