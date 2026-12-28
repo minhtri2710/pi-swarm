@@ -93,8 +93,8 @@ async function integrateLocked(runtime: DurableRuntime, cwd: string, { branch, r
     }
     createdWt = true;
   }
-  // The lock leaves no integration running, so a merge open here is one a killed Pi left: undone as a failed merge is.
-  if (!createdWt && await mergeOpen(wtPath, signal)) await gitAt(wtPath, "merge", "--abort");
+  // The lock shows that no integration runs, not whose merge this is: a person may be resolving a conflict here.
+  if (!createdWt && await mergeOpen(wtPath, signal)) throw new Error(`Integration worktree ${wtPath} has a merge open, left by a Pi that was stopped or started by hand: finish it there, or undo it with git merge --abort, then integrate again`);
   const dirty = (await gitAt(wtPath, "status", "--porcelain")).split("\n").filter(Boolean).length;
   if (dirty) throw new Error(`Integration worktree ${wtPath} has ${dirty} uncommitted file${dirty === 1 ? "" : "s"}`);
   const startSha = await gitAt(wtPath, "rev-parse", "HEAD");
