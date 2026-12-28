@@ -833,6 +833,7 @@ const CHECK_LINE_ROOM = 40;
  * may stand on its text alone. The record names the repository's integration branch when the commit is on it. With
  * `taskId` the verdict is also stored on that task, and a refused pass is stored there as its failure.
  */
+class IntegrationMoved extends Error {}
 export async function verifyCommit(runtime: DurableRuntime, input: { ref?: RuntimeRef; verifier: string; home: string; cwd?: string; args: VerifyArgs; signal?: AbortSignal; timeoutMs?: number }) {
   const { args, signal } = input;
   const summary = (args.summary ?? args.text ?? "").trim();
@@ -901,20 +902,34 @@ export async function verifyCommit(runtime: DurableRuntime, input: { ref?: Runti
     throw new Error(`A pass needs every check to exit 0: ${failed.command} exited ${failed.exitCode ?? "by a signal or the timeout"} after ${failed.durationMs} ms${args.taskId === undefined ? "" : `; recorded as a failure of task ${args.taskId}`}\n${failed.outputTail}`);
   }
   if (args.verdict === "pass" && checks.length < commands.length) throw new Error("A pass needs every check to run");
+  const text = checks.length ? `${summary}\nChecks the runtime ran:${checks.map((check) => `\n${ranLine(check.command)}: ${check.exitCode === null ? "killed" : `exit ${check.exitCode}`}, ${check.durationMs} ms`).join("")}` : summary;
+  const integrationOf = (doc: Readonly<SwarmState>) => doc.integrations?.find((item) => item.gitDir === gitDir);
   // Only a commit on the integration branch counts for it; any other is kept under its repository alone.
   // Read now, not from the state before the checks: an integration recorded while they ran decides too.
-  const integration = (await snapshot(runtime)).integrations?.find((item) => item.gitDir === gitDir);
-  const [head] = integration ? await integrationHeads([integration], signal) : [];
-  const branch = integration && head && await isAncestor(repo, sha, head, signal) ? integration.branch : undefined;
-  atHead = !integration || head === sha;
-  const text = checks.length ? `${summary}\nChecks the runtime ran:${checks.map((check) => `\n${ranLine(check.command)}: ${check.exitCode === null ? "killed" : `exit ${check.exitCode}`}, ${check.durationMs} ms`).join("")}` : summary;
-  const posted = await appendMessage(runtime, input.verifier, text + about, undefined, {
-    kind: "review",
-    sha,
-    verdict: args.verdict,
-    sources: args.sources,
-    verification: { gitDir, repo, summary, ...(branch ? { branch } : {}), ...(checks.length ? { checks } : {}) }
-  }, args.taskId === undefined ? undefined : { apply: judge });
+  let integration = integrationOf(await snapshot(runtime)), head: string | undefined, branch: string | undefined;
+  let posted: Awaited<ReturnType<typeof appendMessage>> | undefined;
+  while (!posted) {
+    const judgedWith = integration;
+    [head] = judgedWith ? await integrationHeads([judgedWith], signal) : [];
+    branch = judgedWith && head && await isAncestor(repo, sha, head, signal) ? judgedWith.branch : undefined;
+    atHead = !judgedWith || head === sha;
+    posted = await appendMessage(runtime, input.verifier, text + about, undefined, {
+      kind: "review",
+      sha,
+      verdict: args.verdict,
+      sources: args.sources,
+      verification: { gitDir, repo, summary, ...(branch ? { branch } : {}), ...(checks.length ? { checks } : {}) }
+    }, {
+      // Git was read outside this commit: an integration recorded since is judged with again, nothing written.
+      check: (doc) => {
+        const now = integrationOf(doc);
+        if (now?.branch === judgedWith?.branch && now?.updatedAt === judgedWith?.updatedAt) return;
+        integration = now && detached(now);
+        throw new IntegrationMoved();
+      },
+      ...(args.taskId === undefined ? {} : { apply: judge }),
+    }).catch((error) => { if (error instanceof IntegrationMoved) return undefined; throw error; });
+  }
   if (args.taskId !== undefined) await deliverTaskNotices(runtime, input.ref);
   if (restart && input.ref) ensureMonitor(input.ref);
   const status = integration ? verificationStatus(integration, head, (await snapshot(runtime)).verifications) : undefined;

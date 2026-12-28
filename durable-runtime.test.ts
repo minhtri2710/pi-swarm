@@ -5030,3 +5030,37 @@ test("an integration finds the merge a killed Pi left open in the integration fo
   await assert.rejects(integrateBranch(runtime, repo, undefined, ["one"]), /has 1 uncommitted file/);
   assert.equal(existsSync(agentJoin(folder, "note")), true);
 }));
+
+test("a verify whose verdict is being stored as an integration is recorded judges again with that integration", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const { writeFileSync } = await import("node:fs");
+  const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  const { snapshot } = await import("./swarm-state.ts");
+  const { integrateBranch } = await import("./workers.ts");
+  const root = mkAgentDir(agentJoin(agentTmp(), "swarm-store-")), repo = agentJoin(root, "repo"), marker = agentJoin(root, "go");
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...args], { cwd: root, encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main", repo); git("-C", repo, "commit", "-q", "--allow-empty", "-m", "base"); git("-C", repo, "branch", "swarm/integration");
+  git("-C", repo, "commit", "-q", "--allow-empty", "-m", "beside");
+  const side = git("-C", repo, "rev-parse", "HEAD");
+  const s = await swarmOn(undefined, repo);
+  t.after(async () => { await s.shutdown(); rmAgentDir(root, { recursive: true, force: true }); });
+  s.faux.setResponses(Array.from({ length: 10 }, () => fauxAssistantMessage("ok")));
+  await s.swarmCall({ action: "add", name: "maker", brief: "build" });
+  await s.swarmCall({ action: "overview", goal: "g", groups: [{ id: "g", title: "G" }] });
+  await s.swarmCall({ action: "task", items: [{ id: "p", group: "g", title: "p", owner: "maker" }, { id: "c", group: "g", title: "c", owner: "maker", parent: "p" }] });
+  await s.swarmCall({ action: "task", items: [{ id: "c", status: "done" }] });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm");
+  const verify = s.swarmCall({ action: "verify", sha: side, verdict: "pass", summary: "looked", taskId: "p", checks: ['while [ ! -f "' + marker + '" ]; do sleep 0.05; done'] });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  // The integration is recorded after the verify read the board for its verdict and before the verdict is stored.
+  const harness = runtime.harness as { commit: (...args: unknown[]) => Promise<unknown> }, commit = harness.commit.bind(harness);
+  let first = true;
+  harness.commit = async (...args) => { if (first) { first = false; await integrateBranch(runtime, repo); } return commit(...args); };
+  t.after(() => { harness.commit = commit; });
+  writeFileSync(marker, "");
+  assert.match((await verify).content[0].text, /does not prove task p as the whole of its parts: the commit is not the head of the integration branch/);
+  const state = await snapshot(runtime);
+  assert.notEqual(state.tasks!.find((task) => task.id === "p")!.proven, true);
+  assert.equal(state.messages.filter((message) => message.text.startsWith("looked")).length, 1, "the verdict is stored once");
+});
