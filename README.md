@@ -34,7 +34,7 @@ Restart Pi.
 Open Pi in a git repository with at least one commit, and type:
 
 ```text
-/swarm Add a dark mode to the web pages and the emails
+/swarm Add paging to the items API
 ```
 
 Pi reads the project and shows you a plan:
