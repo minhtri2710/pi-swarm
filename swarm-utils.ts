@@ -340,13 +340,13 @@ export function stallRules(input: StallInput): Map<string, string[]> {
   }
   return rules;
 }
-/** The most post numbers or task ids one [stall] note names: the whole list could pass the board's 8000-character limit and the note would never post. */
-const MAX_STALL_SEQS = 20;
+/** The most post numbers or task ids one monitor note names: the whole list could pass the board's 8000-character limit and the note would never post. */
+const MAX_NAMED = 20;
+const taskIds = (tasks: readonly SwarmTask[]) => `${tasks.slice(0, MAX_NAMED).map((task) => task.id).join(", ")}${tasks.length > MAX_NAMED ? ` and ${tasks.length - MAX_NAMED} more` : ""}`;
 /** What an idle swarm still waits for: the tasks only the coordinator can move on, then the other open ones. */
 const openTasksNote = (input: Pick<StallInput, "tasks">): string => {
   const open = openRequiredTasks(input), review = open.filter((task) => task.status === "review"), rest = open.filter((task) => task.status !== "review");
-  const list = (tasks: readonly SwarmTask[]) => `${tasks.slice(0, MAX_STALL_SEQS).map((task) => task.id).join(", ")}${tasks.length > MAX_STALL_SEQS ? ` and ${tasks.length - MAX_STALL_SEQS} more` : ""}`;
-  return `${review.length ? ` In review, waiting for you: ${list(review)}; set each to done or tell its owner what is missing.` : ""}${rest.length ? ` Still open: ${list(rest)}.` : ""}`;
+  return `${review.length ? ` In review, waiting for you: ${taskIds(review)}; set each to done or tell its owner what is missing.` : ""}${rest.length ? ` Still open: ${taskIds(rest)}.` : ""}`;
 };
 /**
  * A circle of workers each waiting on the next, or undefined. A worker waits on those its newest post names while that
@@ -417,9 +417,9 @@ export function evaluateStall(input: StallInput): Stall | "dormant" | undefined 
       subject: "coordinator",
       sig: `unread:${unread.at(-1)!.seq}`,
       text: `@coordinator [stall] unread board posts: ${
-        unread.length > MAX_STALL_SEQS
+        unread.length > MAX_NAMED
           ? `${unread.length} posts, the newest #${unread
-              .slice(-MAX_STALL_SEQS)
+              .slice(-MAX_NAMED)
               .map((message) => message.seq)
               .join(", #")}`
           : `#${unread.map((message) => message.seq).join(", #")}`
@@ -833,7 +833,7 @@ export function repairRound(tasks: readonly SwarmTask[], id: string, verdict: Ta
   const sentBack = parts.filter((part) => named.includes(part.id));
   if (!sentBack.length) {
     if (previous?.verdict === "fail" && previous.sha === verdict.sha && parts.every((part) => (part.doneAt ?? "") <= previous.at)) return { sentBack };
-    return { sentBack, notice: `@coordinator Task ${id} failed verification with all its parts done, and nothing was sent back. Find the faulty ones among ${parts.map((part) => part.id).join(", ")} and verify taskId ${id} as fail with failedTaskIds naming them.\n${failureText(verdict)}` };
+    return { sentBack, notice: `@coordinator Task ${id} failed verification with all its parts done, and nothing was sent back. Find the faulty ones among ${taskIds(parts)} and verify taskId ${id} as fail with failedTaskIds naming them.\n${failureText(verdict)}` };
   }
   for (const part of sentBack) part.status = "open";
   // Naming the parts in a second call runs no check, so the one that failed this commit is still the error.

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { POST_KINDS, inferPostKind, hasEvidenceSource, unfinishedWork, pickIntegration, verificationStatus, verificationBadge, boardRow, isPaused, displayStatus, statusBar, loopOf, stallRules, toolOutcomes, waitEdges, waitersOn, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, modelFamily, overview, planCard, reaches, boardView, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, BRIEF_DISCIPLINE, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type SwarmTask, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, overviewOf, openRequiredTasks, applyTaskItems, unprovenBy, taskPosts, widgetLines, formatTokens, formatCost, contextPercent, contextLevel, usageText } from "./swarm-utils.ts";
+import { POST_KINDS, inferPostKind, hasEvidenceSource, unfinishedWork, pickIntegration, verificationStatus, verificationBadge, boardRow, isPaused, displayStatus, statusBar, loopOf, stallRules, toolOutcomes, waitEdges, waitersOn, isStoppable, checkWorkerName, coordinatorDigest, describeFailure, evaluateStall, expandBatch, groupOf, mentions, mentionsIn, modelFamily, overview, planCard, reaches, boardView, selectMessages, settleWorkerSubmission, setWorkerSubmission, workerInstructions, BRIEF_DISCIPLINE, boardLine, boardBatch, PEER_PREFIX, stallStep, STALL_DORMANT_TICKS, type BoardMessage, type Stall, type SwarmTask, type StallHistory, formatClock, formatRelativeAge, normalizeOverview, overviewOf, openRequiredTasks, applyTaskItems, unprovenBy, repairRound, taskPosts, widgetLines, formatTokens, formatCost, contextPercent, contextLevel, usageText } from "./swarm-utils.ts";
+import { MAX_POST_LENGTH } from "./swarm-state.ts";
 
 const rows = [
   { seq: 1, id: "a", workerId: "lead", text: "hello", mentions: ["worker"], timestamp: "now" },
@@ -817,3 +818,11 @@ test("work is done only when no required task is open and every integration is v
   for (const input of [{}, { tasks: [task("t1", { required: false, status: "done" })] }, { tasks: [], verification: [] }]) assert.deepEqual(unfinishedWork(input), ["nothing to prove it: no required task and no integration"]);
 });
 
+
+test("the notice that asks which part failed fits one post, however many parts the task has", () => {
+  const task = (id: string, more: Partial<SwarmTask> = {}): SwarmTask => ({ id: id.padEnd(48, "x"), title: "t", group: "g", owner: "a", status: "done", required: true, ...more });
+  const whole = task("whole", { status: "open" }), tasks = [whole, ...Array.from({ length: 199 }, (_, i) => task(`part-${i}-`, { parent: whole.id }))];
+  const notice = repairRound(tasks, whole.id, { sha: "a".repeat(40), verdict: "fail", verifier: "v", at: "now" }, undefined, "now", [])?.notice;
+  assert.ok(notice && notice.length <= MAX_POST_LENGTH, String(notice?.length));
+  assert.match(notice, /and 179 more/);
+});
