@@ -74,7 +74,7 @@ test("a worker's board wait parks across a restart until a post wakes it", async
     // A registered worker, so its wait is a named one.
     await harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting" }); }, BACKGROUND_CONTEXT);
     const submissionId = (await worker.submit({ type: "input", content: "wait for the board" }, BACKGROUND_CONTEXT)).id;
-    while (!(await harness.inspect(BACKGROUND_CONTEXT)).tasks.some((task) => task.record.state.status === "sleeping")) await new Promise((resolve) => setTimeout(resolve, 10));
+    await eventually(async () => (await harness.inspect(BACKGROUND_CONTEXT)).tasks.some((task) => task.record.state.status === "sleeping"));
     await harness.close(BACKGROUND_CONTEXT);
     harness = await open();
     await appendMessage(ref.value, "coordinator", "go ahead");
@@ -333,14 +333,15 @@ test("a steer queued as a worker decides to park is placed without a second ping
   const { fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
   const { Swarm } = await import("./swarm-state.ts");
   const s = await swarmOn();
-  t.after(() => s.shutdown());
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
+  // The shutdown waits for the run, which a test that failed early still holds.
+  t.after(() => { release(); return s.shutdown(); });
   s.faux.setResponses([async () => { await gate; return fauxAssistantMessage(fauxToolCall("swarm", { action: "park" }), { stopReason: "toolUse" }); }, fauxAssistantMessage("resumed")] as never);
   await s.swarmCall({ action: "add", name: "early", brief: "ask" });
   const { harness } = await getDurableRuntime(s.ctx, "pi-swarm");
   const worker = async () => (await harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers[0]!;
-  while (!s.faux.state.callCount) await new Promise((r) => setTimeout(r, 10));
+  await eventually(() => s.faux.state.callCount);
   await s.swarmCall({ action: "post", text: "@early answer" });
   release();
   for (const end = Date.now() + 3000; Date.now() < end && (await worker()).status === "working";) await new Promise((r) => setTimeout(r, 10));
@@ -367,7 +368,7 @@ test("a worker whose run fails with a peer's message queued answers that message
   ] as never);
   await tools.swarm.execute("id", { action: "add", name: "early", brief: "b", model: `${model.provider}/${model.id}` }, undefined, undefined, ctx);
   const runtime = await getDurableRuntime(ctx, "pi-swarm");
-  while (faux.state.callCount < 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  await eventually(() => faux.state.callCount);
   // A peer's message steers the busy worker, then its run fails.
   await tools.swarm.execute("id", { action: "post", text: "@early here is the file" }, undefined, undefined, ctx);
   fail();
@@ -436,7 +437,7 @@ test("status shows each worker's tokens, cost and context from its conversation,
   try {
     await tools.swarm.execute("id", { action: "add", name: "scout", brief: "b", model: `${model.provider}/${model.id}` }, undefined, undefined, ctx);
     const runtime = await getDurableRuntime(ctx, "pi-swarm");
-    while ((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers[0]!.status === "working") await new Promise((resolve) => setTimeout(resolve, 20));
+    await eventually(async () => (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers[0]!.status !== "working");
     const worker = (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers[0]!;
     const answered = (await runtime.harness.snapshot(UsageDoc, worker.conversationId as never, BACKGROUND_CONTEXT))!.models[`${model.provider}/${model.id}`]!;
     // The faux model prices nothing: a tool's priced spend in the same ledger counts too.
@@ -485,7 +486,7 @@ test("a post after a wait's deadline, before its wake reads the board, reaches t
   await (await worker.submit({ type: "input", content: "wait" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
   await posted;
   await new Promise((resolve) => setTimeout(resolve, 200));
-  const idle = async () => { while ((await harness.inspect(BACKGROUND_CONTEXT)).tasks.some(({ record }) => record.conversationId === worker.id && record.state.status !== "terminal")) await new Promise((resolve) => setTimeout(resolve, 20)); };
+  const idle = async () => { await eventually(async () => !(await harness.inspect(BACKGROUND_CONTEXT)).tasks.some(({ record }) => record.conversationId === worker.id && record.state.status !== "terminal")); };
   await idle();
   assert.equal(JSON.stringify((await worker.context(BACKGROUND_CONTEXT)).messages).match(/here it is/g)?.length, 1);
   await harness.close(BACKGROUND_CONTEXT);
@@ -511,12 +512,12 @@ test("a mention posted right after another post woke a worker's wait reaches the
   const coordinator = await harness.createConversation({ ownership: { kind: "ownerless" }, agent }, BACKGROUND_CONTEXT);
   await harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting" }, { id: "l1", name: "lead", model: "m", thinking: "off", brief: "b", conversationId: coordinator.id, submissionId: 0, status: "waiting" }); }, BACKGROUND_CONTEXT);
   const run = await worker.submit({ type: "input", content: "wait" }, BACKGROUND_CONTEXT);
-  while (!(await harness.inspect(BACKGROUND_CONTEXT)).tasks.some(({ record }) => record.state.status === "sleeping")) await new Promise((resolve) => setTimeout(resolve, 10));
+  await eventually(async () => (await harness.inspect(BACKGROUND_CONTEXT)).tasks.some(({ record }) => record.state.status === "sleeping"));
   // The first post wakes the wait; the second lands before the wake reads the board.
   const tool = board.tools![0] as any, post = (text: string) => tool.execute({ action: "post", text }, { conversationId: coordinator.id, taskId: -1 }, BACKGROUND_CONTEXT);
   await Promise.all([post("first"), post("@scout urgent")]);
   await run.wait(BACKGROUND_CONTEXT);
-  while ((await harness.inspect(BACKGROUND_CONTEXT)).tasks.some(({ record }) => record.conversationId === worker.id && record.state.status !== "terminal")) await new Promise((resolve) => setTimeout(resolve, 20));
+  await eventually(async () => !(await harness.inspect(BACKGROUND_CONTEXT)).tasks.some(({ record }) => record.conversationId === worker.id && record.state.status !== "terminal"));
   assert.equal(JSON.stringify((await worker.context(BACKGROUND_CONTEXT)).messages).match(/@scout urgent/g)?.length, 1);
   await harness.close(BACKGROUND_CONTEXT);
 });
@@ -542,7 +543,7 @@ test("a mention a wait took over reaches the worker when the wait is aborted bef
   await harness.commit(async (tx) => { (await tx.doc(Swarm)).workers.push({ id: "w1", name: "Scout", model: "m", thinking: "off", brief: "b", conversationId: worker.id, submissionId: 0, status: "waiting" }, { id: "l1", name: "lead", model: "m", thinking: "off", brief: "b", conversationId: coordinator.id, submissionId: 0, status: "waiting" }); }, BACKGROUND_CONTEXT);
   const run = await worker.submit({ type: "input", content: "wait" }, BACKGROUND_CONTEXT);
   const sleeping = async () => (await harness.inspect(BACKGROUND_CONTEXT)).tasks.find(({ record }) => record.state.status === "sleeping");
-  while (!(await sleeping())) await new Promise((resolve) => setTimeout(resolve, 10));
+  await eventually(() => sleeping());
   const waitTask = (await sleeping())!.record.id;
   // The woken wait is held at its first read until the post has landed and the wait is aborted.
   const read = harness.snapshot.bind(harness), tool = board.tools![0] as any;
@@ -555,7 +556,7 @@ test("a mention a wait took over reaches the worker when the wait is aborted bef
   await run.wait(BACKGROUND_CONTEXT).catch(() => {});
   await aborted?.catch(() => {});
   await new Promise((resolve) => setTimeout(resolve, 300));
-  while ((await harness.inspect(BACKGROUND_CONTEXT)).tasks.some(({ record }) => record.conversationId === worker.id && record.state.status !== "terminal")) await new Promise((resolve) => setTimeout(resolve, 20));
+  await eventually(async () => !(await harness.inspect(BACKGROUND_CONTEXT)).tasks.some(({ record }) => record.conversationId === worker.id && record.state.status !== "terminal"));
   const text = JSON.stringify((await worker.context(BACKGROUND_CONTEXT)).messages);
   assert.equal(text.match(/here it is/g)?.length, 1);
   await harness.close(BACKGROUND_CONTEXT);
@@ -691,11 +692,11 @@ test("on session start a stopped worker that still runs is aborted, and a wait c
   faux.setResponses([hang, fauxAssistantMessage("idle"), fauxAssistantMessage("got it")] as never);
   const spec = `${model.provider}/${model.id}`;
   await tools.swarm.execute("id", { action: "add", name: "gone", brief: "b", model: spec }, undefined, undefined, ctx);
-  while (faux.state.callCount < 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  await eventually(() => faux.state.callCount);
   await tools.swarm.execute("id", { action: "add", name: "early", brief: "b", model: spec }, undefined, undefined, ctx);
   const runtime = await getDurableRuntime(ctx, "pi-swarm");
   const workers = async () => (await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers;
-  while ((await workers()).find((item) => item.name === "early")!.status !== "waiting") await new Promise((resolve) => setTimeout(resolve, 10));
+  await eventually(async () => (await workers()).find((item) => item.name === "early")!.status === "waiting");
   const earlyId = (await workers()).find((item) => item.name === "early")!.conversationId;
   // As left by a restart: a stop cut off before its abort, and a wait whose task ended before it parked, with a post.
   await runtime.harness.commit(async (tx) => {
@@ -2784,7 +2785,7 @@ test("P1.3 park sleeps indefinitely on signal (mentionsOnly default true), survi
       );
     }, BACKGROUND_CONTEXT);
     const submissionId = (await scout.submit({ type: "input", content: "park now" }, BACKGROUND_CONTEXT)).id;
-    while (!(await harness.inspect(BACKGROUND_CONTEXT)).tasks.some((task) => task.record.state.status === "sleeping")) await new Promise((resolve) => setTimeout(resolve, 10));
+    await eventually(async () => (await harness.inspect(BACKGROUND_CONTEXT)).tasks.some((task) => task.record.state.status === "sleeping"));
 
     // Verify indefinite signal-only waiter metadata (mentionsOnly defaults to true).
     const waiter = (await harness.snapshot(Waiters, BACKGROUND_CONTEXT))!.waiters.find((w) => !w.returned)!;

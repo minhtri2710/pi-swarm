@@ -28,7 +28,10 @@ function harness(rows = 30) {
     }),
     editor: async () => state.edits.shift(),
   };
-  const next = async (count: number) => { while (panes.length < count) await new Promise((resolve) => setImmediate(resolve)); return panes[count - 1]!; };
+  const next = async (count: number) => {
+    for (const end = Date.now() + 30_000; panes.length < count; await new Promise((resolve) => setImmediate(resolve))) if (Date.now() > end) throw new Error(`pane ${count} never opened`);
+    return panes[count - 1]!;
+  };
   return { ctx: { mode: "tui", ui } as any, state, panes, next };
 }
 const text = (lines: string[]) => lines.join("\n");
