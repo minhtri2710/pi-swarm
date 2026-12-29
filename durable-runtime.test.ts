@@ -36,6 +36,14 @@ function context(sessionId: string) {
   } as any;
 }
 
+/** Waits for `done`. The deadline only ends a wait that never succeeds, so the test fails and cleans up instead of polling on. */
+async function eventually(done: () => unknown) {
+  for (const end = Date.now() + 60_000; !await done();) {
+    if (Date.now() > end) throw new Error(`never came true: ${done}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
 test("a worker's board wait parks across a restart until a post wakes it", async () => {
   const { mkdtemp, rm } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
@@ -1042,7 +1050,7 @@ test("a batch add starts every worker or none, the default wake passes only ment
   await on.session_shutdown({ reason: "quit" }, ctx);
 });
 
-test("a reload stops the stall timer of the old module and the new instance starts its own", { timeout: 120_000 }, async () => {
+test("a reload stops the stall timer of the old module and the new instance starts its own", async () => {
   const { default: swarm } = await import("./index.ts"); const { refFor } = await import("./board.ts");
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
@@ -1060,7 +1068,7 @@ test("a reload stops the stall timer of the old module and the new instance star
     assert.equal(ref.monitor, undefined, "the old module's timer stops on a reload");
     assert.notEqual(ref.value, undefined, "the runtime itself stays open across a reload");
     await on.session_start({}, ctx);
-    while (!ref.monitor) await new Promise((resolve) => setTimeout(resolve, 10));
+    await eventually(() => ref.monitor);
     assert.notEqual(ref.monitor, undefined, "the new instance starts its own for the workers still active");
     assert.notEqual(ref.monitor, first);
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
@@ -1785,7 +1793,7 @@ test("a follow-up whose read record fails to commit is recorded by the next flus
   assert.ok((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.coordinatorLastReadSeq >= message.seq, "recorded as read");
 });
 
-test("a worker whose run fails wakes a dormant stall monitor", { timeout: 120_000 }, async (t) => {
+test("a worker whose run fails wakes a dormant stall monitor", async (t) => {
   const { Swarm } = await import("./swarm-state.ts"); const { refFor } = await import("./board.ts");
   const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
   const s = await swarmOn();
@@ -1800,7 +1808,7 @@ test("a worker whose run fails wakes a dormant stall monitor", { timeout: 120_00
   fail();
   const deadline = Date.now() + 5000;
   while ((await runtime.harness.snapshot(Swarm, BACKGROUND_CONTEXT))!.workers[0].status !== "failed" && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
-  while (!ref.monitor) await new Promise((resolve) => setTimeout(resolve, 10));
+  await eventually(() => ref.monitor);
   assert.ok(ref.monitor, "the monitor runs again");
 });
 
@@ -1972,7 +1980,7 @@ test("a coordinator that does not wait is woken once by a worker's failure, and 
   assert.equal((await s.status("stopped")).lastError, undefined);
 });
 
-test("a worker repeating a failing tool call is reported as looping, opens the stall, and the triage lists it and nudges it", { timeout: 120_000 }, async () => {
+test("a worker repeating a failing tool call is reported as looping, opens the stall, and the triage lists it and nudges it", async () => {
   const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts"); const { refFor, stallTick } = await import("./board.ts"); const { triageSource, paneSource } = await import("./swarm-view.ts");
   const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
@@ -2012,7 +2020,7 @@ test("a worker repeating a failing tool call is reported as looping, opens the s
     await paneSource(runtime, ctx as any).post("@coordinator @scout look at #1");
     await ref.flushing;
     assert.match(sent.slice(before).join("\n"), /Swarm board #\d+ from user:\n@coordinator @scout look at #1/);
-    while (!JSON.stringify((await worker.context(BACKGROUND_CONTEXT)).messages).includes("look at #1")) await new Promise((resolve) => setTimeout(resolve, 10));
+    await eventually(async () => JSON.stringify((await worker.context(BACKGROUND_CONTEXT)).messages).includes("look at #1"));
     assert.match(JSON.stringify((await worker.context(BACKGROUND_CONTEXT)).messages), /\[swarm peer #\d+ from user\]\\n  @coordinator @scout look at #1/);
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });
@@ -3879,7 +3887,7 @@ test("integration refuses to overwrite an ignored local file", () => integration
   assert.equal(git("rev-parse", "swarm/integration"), headSha);
 }));
 
-test("recovery does not start the recorded members of an incomplete batch", { timeout: 120_000 }, async (t) => {
+test("recovery does not start the recorded members of an incomplete batch", async (t) => {
   const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
   const { refFor } = await import("./board.ts");
   const { snapshot, Swarm } = await import("./swarm-state.ts");
@@ -3894,14 +3902,14 @@ test("recovery does not start the recorded members of an incomplete batch", { ti
     (await tx.doc(Swarm)).workers.push({ id: "partial", batch: "uncommitted", name: "first", brief: "do not start", thinking: "off", model: s.spec, conversationId, submissionId: 0, status: "working" });
   } }, BACKGROUND_CONTEXT);
   await s.on.session_start({}, s.ctx);
-  while (!ref.monitor) await new Promise((resolve) => setTimeout(resolve, 10));
+  await eventually(() => ref.monitor);
   // Recovery has either marked it stopped or admitted it. Neither the brief nor a live worker may escape.
-  while ((await snapshot(runtime)).workers[0]!.status === "working") await new Promise((resolve) => setTimeout(resolve, 10));
+  await eventually(async () => (await snapshot(runtime)).workers[0]!.status !== "working");
   const state = await snapshot(runtime);
   assert.deepEqual([state.workers[0]?.status, state.messages.length, turns], ["stopped", 0, 0]);
 });
 
-test("a committed task assignment still reaches its owner after an interrupted delivery", { timeout: 120_000 }, async (t) => {
+test("a committed task assignment still reaches its owner after an interrupted delivery", async (t) => {
   const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
   const { snapshot } = await import("./swarm-state.ts");
   const s = await swarmOn();
@@ -3910,7 +3918,7 @@ test("a committed task assignment still reaches its owner after an interrupted d
   await s.swarmCall({ action: "add", name: "owner", brief: "idle" });
   await s.swarmCall({ action: "overview", goal: "Goal", groups: [{ id: "g", title: "Group" }] });
   const runtime = await getDurableRuntime(s.ctx, "pi-swarm"), { harness } = runtime;
-  while ((await snapshot(runtime)).workers[0]!.status !== "waiting") await new Promise((resolve) => setTimeout(resolve, 10));
+  await eventually(async () => (await snapshot(runtime)).workers[0]!.status === "waiting");
   const commit = harness.commit.bind(harness);
   harness.commit = async (fn, ctx) => {
     if ((await snapshot(runtime)).tasks?.length) throw new Error("interrupted after the task commit");
@@ -3921,16 +3929,16 @@ test("a committed task assignment still reaches its owner after an interrupted d
   } finally { harness.commit = commit; }
   await s.on.session_start({}, s.ctx);
   const report = () => snapshot(runtime).then((state) => state.messages.filter((message) => message.text.includes("Assignment to recover")));
-  while (!(await report()).length) await new Promise((resolve) => setTimeout(resolve, 10));
+  await eventually(async () => (await report()).length);
   assert.equal((await report()).length, 1);
   const worker = (await snapshot(runtime)).workers[0]!;
   const conversation = (await harness.conversation(worker.conversationId as never, BACKGROUND_CONTEXT))!;
   const received = async () => JSON.stringify((await conversation.context(BACKGROUND_CONTEXT)).messages).match(/Assignment to recover/g)?.length;
-  while (!await received()) await new Promise((resolve) => setTimeout(resolve, 10));
+  await eventually(() => received());
   assert.equal(await received(), 1);
 });
 
-test("parallel board waits by one worker return a post only once", { timeout: 120_000 }, async (t) => {
+test("parallel board waits by one worker return a post only once", async (t) => {
   const { fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
   const { snapshot, Waiters } = await import("./swarm-state.ts");
   const s = await swarmOn();
@@ -3941,7 +3949,7 @@ test("parallel board waits by one worker return a post only once", { timeout: 12
   await s.swarmCall({ action: "add", name: "scout", brief: "wait" });
   const runtime = await getDurableRuntime(s.ctx, "pi-swarm"), { harness } = runtime;
   const parked = async () => (await harness.snapshot(Waiters, BACKGROUND_CONTEXT))?.waiters.filter((item) => !item.returned).length ?? 0;
-  while (!await parked()) await new Promise((resolve) => setTimeout(resolve, 5));
+  await eventually(() => parked());
   assert.ok(await parked());
   await s.swarmCall({ action: "post", text: "@scout single-delivery-marker" });
   const { conversationId, submissionId } = (await snapshot(runtime)).workers[0]!;
@@ -4829,7 +4837,7 @@ test("a call with a field its tool does not have is refused before it does anyth
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });
 
-test("every action refuses a parameter it does not read, naming it, the action and what the action takes, and changes nothing", { timeout: 120_000 }, async (t) => {
+test("every action refuses a parameter it does not read, naming it, the action and what the action takes, and changes nothing", async (t) => {
   const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
   const { createSwarmExtension } = await import("./board.ts"); const { snapshot } = await import("./swarm-state.ts");
   const s = await swarmOn();
@@ -4851,7 +4859,7 @@ test("every action refuses a parameter it does not read, naming it, the action a
   await s.swarmCall({ action: "add", model: s.spec, name: "w", brief: "x" });
   await s.swarmCall({ action: "title", title: "T" });
   const runtime = await getDurableRuntime(s.ctx, "pi-swarm");
-  while ((await snapshot(runtime)).workers[0]!.status === "working") await new Promise((resolve) => setTimeout(resolve, 10));
+  await eventually(async () => (await snapshot(runtime)).workers[0]!.status !== "working");
   const before = await snapshot(runtime);
   const error = async (call: Promise<unknown>) => String(await call.then(() => "accepted", (reason) => reason));
   for (const [tool, { parameters }, call, takes] of tables) {
@@ -4944,7 +4952,7 @@ test("a verify judges with the integration recorded when its checks end, not the
   assert.notEqual((await snapshot(runtime)).tasks!.find((task) => task.id === "p")!.proven, true);
 });
 
-test("after a reload the coordinator counts as busy only while Pi is: a run the old instance saw start does not hold posts back", { timeout: 120_000 }, async () => {
+test("after a reload the coordinator counts as busy only while Pi is: a run the old instance saw start does not hold posts back", async () => {
   const { default: swarm } = await import("./index.ts"); const { appendMessage, refFor } = await import("./board.ts");
   let idle = true;
   const ctx = { ...context("memory-" + crypto.randomUUID()), isIdle: () => idle, model: undefined, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} } };
@@ -4965,7 +4973,7 @@ test("after a reload the coordinator counts as busy only while Pi is: a run the 
     await appendMessage(runtime, "Scout", "found it");
     const fresh = last = instance();
     fresh.on.session_start({}, ctx);
-    while (!fresh.sent.length) await new Promise((resolve) => setTimeout(resolve, 10));
+    await eventually(() => fresh.sent.length);
     assert.deepEqual([refFor(ctx).busy, fresh.sent.map((text) => /found it/.test(text))], [false, [true]]);
     // A session that starts while Pi runs is busy until that run settles.
     idle = false;
