@@ -3,8 +3,6 @@ import { constants } from "node:fs";
 import { cp, lstat, mkdir, readdir, realpath, rm } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { worktreesDir } from "@minhtri2710/pi-durable-shared/worktree";
 import { type CheckRun, type IntegrationState, type VerificationSummary, verificationStatus } from "./swarm-utils.ts";
 import { SHA_RE, type SwarmState } from "./swarm-state.ts";
@@ -13,7 +11,7 @@ import { SHA_RE, type SwarmState } from "./swarm-state.ts";
 const GIT_TIMEOUT_MS = 30_000;
 const GIT_MAX_BUFFER = 8 * 1024 * 1024;
 const execFileAsync = promisify(execFile);
-export type GitExecOptions = { signal?: AbortSignal; timeout?: number; maxBuffer?: number };
+type GitExecOptions = { signal?: AbortSignal; timeout?: number; maxBuffer?: number };
 export const git = (file: string, args: readonly string[], options: { cwd: string } & GitExecOptions) =>
   execFileAsync(file, args, { ...options, timeout: options.timeout ?? GIT_TIMEOUT_MS, maxBuffer: options.maxBuffer ?? GIT_MAX_BUFFER });
 export const runGit = async (dir: string, ...args: string[]) => (await git("git", args, { cwd: dir })).stdout.trim();
@@ -163,7 +161,7 @@ export async function isAncestor(repo: string, sha: string, head: string, signal
   catch { return false; }
 }
 /** How long one verify check may run before it is killed. */
-export const CHECK_TIMEOUT_MS = 10 * 60_000;
+const CHECK_TIMEOUT_MS = 10 * 60_000;
 const CHECK_TAIL = 2_000;
 /**
  * Runs `command` through `/bin/sh -c` in `cwd`, in a process group of its own, and reports its exit code, duration

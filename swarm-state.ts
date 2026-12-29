@@ -71,7 +71,7 @@ export type SwarmState = {
   finished?: FinishRecord
 } & Record<string, JsonValue>;
 /** The coordinator's accepted `finish`: when, and its `[done]` post, which rests the stall monitor until a later worker joins. */
-export type FinishRecord = { at: string; seq: number };
+type FinishRecord = { at: string; seq: number };
 const initialSwarm = (): SwarmState => ({ workers: [], messages: [], sequence: 0, delivered: 0, coordinatorWake: "mentions", coordinatorLastReadSeq: 0, coordinatorSeen: [] });
 export const Swarm = defineDoc<SwarmState>({ kind: "swarm.state", version: 1, scope: "session", initial: initialSwarm, checkpointWhen: (_value, _ops, info) => info.deltasSinceBase > 64 });
 /**

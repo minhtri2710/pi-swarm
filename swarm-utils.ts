@@ -5,7 +5,7 @@ import { formatElapsed } from "@minhtri2710/pi-durable-shared/status";
 export const DIRECTION_MARKS = /[\u202a-\u202e\u2066-\u2069]/g;
 /** Structured post kinds for board messages. */
 export const POST_KINDS = ["brief", "evidence", "hypothesis", "contract", "blocker", "review", "fix", "result"] as const;
-export type PostKind = (typeof POST_KINDS)[number];
+type PostKind = (typeof POST_KINDS)[number];
 /** Structured citation attached to an evidence, result, or review post. */
 export type PostSource = { file?: string; line?: number; commit?: string; check?: string; exitCode?: number };
 /** Optional metadata accepted when appending a structured board post. */
@@ -247,9 +247,9 @@ export function coordinatorDigest(entries: readonly { type?: string; message?: {
 /** The same tool call failing again and again at the end of a worker's transcript: its tool, how many times, and the entry of the first. */
 export type Loop = { tool: string; count: number; from: number };
 /** One tool result of a transcript, oldest first; `args` is the call's arguments as JSON, unknown when the call is out of view. */
-export type ToolOutcome = { entry: number; name: string; args?: string; error: boolean };
+type ToolOutcome = { entry: number; name: string; args?: string; error: boolean };
 /** How many times in a row the same call must fail before the worker counts as looping. */
-export const LOOP_REPEATS = 3;
+const LOOP_REPEATS = 3;
 /** A transcript entry as `toolOutcomes` reads it: its id and the model messages it holds. */
 type TranscriptEntry = { id: number; model?: readonly { role?: string; content?: unknown; toolCallId?: string; toolName?: string; isError?: boolean }[] };
 /** Every tool result of `entries` (oldest first), each with its call's arguments when the call is among them. */
@@ -704,19 +704,19 @@ export function overview(workers: readonly OverviewWorker[], messages: readonly 
 }
 
 /** One line of the overview: `done` of `total` tasks in a group, how many wait for the coordinator's review, and the workers on them; counted from the tasks by `overviewOf`. */
-export type SwarmTaskGroup = { id: string; title: string; done: number; total: number; review?: number; assignees?: string[] };
+type SwarmTaskGroup = { id: string; title: string; done: number; total: number; review?: number; assignees?: string[] };
 /** The coordinator's plan as the board shows it: the goal, and the task groups with their progress. */
 export type SwarmOverview = { goal: string; subtitle?: string; groups: SwarmTaskGroup[] };
 /** What the coordinator stores of the overview: the goal and the groups' names; the counts come from the tasks. */
 export type OverviewSpec = { goal: string; subtitle?: string; groups: { id: string; title: string }[] };
 export const TASK_STATUSES = ["open", "in_progress", "review", "done", "blocked"] as const;
-export type TaskStatus = (typeof TASK_STATUSES)[number];
+type TaskStatus = (typeof TASK_STATUSES)[number];
 /** A verify of a task: the commit judged and, on a failure, what failed. */
 export type TaskVerdict = { sha: string; verdict: "pass" | "fail"; verifier: string; at: string; command?: string; exitCode?: number | null; outputTail?: string; summary?: string };
 /** One unit of work in a group of the overview, owned by the worker `owner` (by name). */
 export type SwarmTask = { id: string; title: string; group: string; owner: string; status: TaskStatus; required: boolean; dependsOn?: string[]; parent?: string; doneAt?: string; proven?: boolean; verdict?: TaskVerdict; failures?: TaskVerdict[]; repair?: RepairRound };
 /** The one repair round of a task with parts: the failure that sent parts back, and whether the coordinator was told it failed again. */
-export type RepairRound = { failure: TaskVerdict; reported?: boolean };
+type RepairRound = { failure: TaskVerdict; reported?: boolean };
 const MAX_GROUPS = 12;
 const MAX_TASKS = 200;
 const clean = (value: unknown, name: string) => {

@@ -28,7 +28,7 @@ type PaneWorker = {
   activity?: string
 };
 export type PaneMessage = { seq: number; workerId: string; text: string; mentions: readonly string[]; timestamp?: string; kind?: string; ungrounded?: boolean; sha?: string; verdict?: "pass" | "fail" };
-export type PaneVerification = { repo?: string; branch?: string; state: "verified" | "failed" | "stale" | "unverified" | "unknown"; headSha?: string; verifiedSha?: string; verifier?: string; verdict?: "pass" | "fail" };
+type PaneVerification = { repo?: string; branch?: string; state: "verified" | "failed" | "stale" | "unverified" | "unknown"; headSha?: string; verifiedSha?: string; verifier?: string; verdict?: "pass" | "fail" };
 /** The stall monitor: when its rules last ran, and whether its timer sleeps until the next post. */
 type PaneMonitor = { lastCheck?: string; asleep: boolean };
 export type PaneView = {
@@ -120,7 +120,7 @@ const workerState = (worker: PaneWorker): MemberBeeState => {
 /** When a member last posted, as its card says; nothing before its first post. */
 const postedNote = (post: PaneMessage | undefined) => !post ? "" : post.timestamp ? `posted ${formatRelativeAge(post.timestamp)}` : `posted #${post.seq}`;
 /** A model spec without its provider, as a card shows it: `anthropic/claude-opus-5-5/high` reads `claude-opus-5-5/high`. */
-export const shortModel = (model: string) => model.includes("/") ? model.slice(model.indexOf("/") + 1) : model;
+const shortModel = (model: string) => model.includes("/") ? model.slice(model.indexOf("/") + 1) : model;
 const STATE_LABEL: Record<MemberBeeState, [string, string, string]> = {
   working: ["●", "working", "success"], waiting: ["○", "waiting", "muted"], approval: ["!", "approval", "warning"], paused: ["‖", "paused", "warning"], failed: ["✗", "failed", "error"], stopped: ["○", "stopped", "dim"],
 };

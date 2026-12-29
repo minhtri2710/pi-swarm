@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { realpath } from "node:fs/promises";
 import { Type, type Static } from "typebox";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { replaceControlCharacters } from "@earendil-works/pi-tui";
@@ -297,7 +296,7 @@ export async function finishSwarm(ref: RuntimeRef, runtime: DurableRuntime, sign
 }
 class FinishRefused extends Error { readonly reasons: string[]; constructor(reasons: string[]) { super(`Cannot finish: ${reasons.join("; ")}`); this.reasons = reasons; } }
 /** What a post's own commit also checks and writes: `check` throws to refuse it with nothing written, `apply` writes beside it. */
-export type InCommit = { check?: (state: Readonly<SwarmState>, parked: Readonly<{ waiters: readonly Waiter[] }>) => void; apply?: (state: SwarmState, message: BoardMessage) => void };
+type InCommit = { check?: (state: Readonly<SwarmState>, parked: Readonly<{ waiters: readonly Waiter[] }>) => void; apply?: (state: SwarmState, message: BoardMessage) => void };
 /** Starts the monitor's timer if it is not running; a new post or worker calls it, so a dormant monitor wakes. */
 export function ensureMonitor(ref: RuntimeRef) {
   if (ref.monitor) return;

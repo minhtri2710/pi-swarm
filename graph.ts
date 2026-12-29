@@ -2,9 +2,9 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { MentionEdge } from "./pane.ts";
 
 /** A member as the diagram draws it: its name, and how to colour it (its hue in the pane). */
-export type GraphMember = { name: string; paint?: (text: string) => string };
+type GraphMember = { name: string; paint?: (text: string) => string };
 /** Members the diagram has room for in one row; `@all` comes on top as the broadcast node. */
-export const DIAGRAM_MAX_MEMBERS = 6;
+const DIAGRAM_MAX_MEMBERS = 6;
 export const DIAGRAM_FALLBACK = "diagram needs a larger pane";
 const GAP = 3, MIN_LABEL = 3;
 /** The strokes of a lane by how many posts it carries: ─ for one, ━ for two or three, ═ for four or more. */
@@ -13,7 +13,7 @@ const STROKES = [
   { line: "━", tee: ["┝", "┥"], end: ["┕", "┙"], cross: "┿" },
   { line: "═", tee: ["╞", "╡"], end: ["╘", "╛"], cross: "╪" },
 ];
-export const strokeOf = (count: number) => STROKES[count >= 4 ? 2 : count >= 2 ? 1 : 0]!;
+const strokeOf = (count: number) => STROKES[count >= 4 ? 2 : count >= 2 ? 1 : 0]!;
 
 /**
  * The mention graph as a diagram, every line within `width` and at most `height` lines: the members boxed in one row

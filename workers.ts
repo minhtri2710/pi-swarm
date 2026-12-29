@@ -337,7 +337,7 @@ export async function startBatch(runtime: DurableRuntime, ctx: ExtensionContext,
  * branch, unless `force`; says what it did, as nothing here is undone.
  */
 /** Whether `worker` still has a checkout of its own to clean up: a branch, or a detached verification worktree; a worker that runs in a repository it was given does not. */
-export const ownsCheckout = (worker: Pick<WorkerRecord, "treePath" | "branch">) => Boolean(worker.branch || worker.treePath);
+const ownsCheckout = (worker: Pick<WorkerRecord, "treePath" | "branch">) => Boolean(worker.branch || worker.treePath);
 export async function removeWorktree(runtime: DurableRuntime, worker: WorkerRecord, force: boolean, signal?: AbortSignal) {
   const branch = worker.branch;
   if (!ownsCheckout(worker)) return `${worker.name} has no worktree.`;

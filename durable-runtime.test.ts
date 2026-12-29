@@ -2830,7 +2830,7 @@ test("Wave 4: startBatch rollback deletes verifiedSha on failed detached verifie
   const { execFile } = await import("node:child_process");
   const { promisify } = await import("node:util");
   const { tmpdir } = await import("node:os");
-  const { join, dirname, basename } = await import("node:path");
+  const { join } = await import("node:path");
   const { default: swarm } = await import("./index.ts"); const { Swarm } = await import("./swarm-state.ts");
   const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai");
   const exec = promisify(execFile);
@@ -4229,7 +4229,7 @@ test("with the active preset's hard models out of quota a swarm worker goes on o
   const { snapshot } = await import("./swarm-state.ts");
   const s = await swarmOn();
   Object.assign(s.ctx.modelRegistry, registry);
-  for (const [provider, faux] of Object.entries(fauxes)) faux.setResponses(Array.from({ length: 8 }, () => (context: any, options: any, _state: unknown, model: { id: string }) => {
+  for (const [provider, faux] of Object.entries(fauxes)) faux.setResponses(Array.from({ length: 8 }, () => (_context: any, _options: any, _state: unknown, model: { id: string }) => {
     used.push(`${provider}/${model.id}`);
     return provider === "openai" ? quota() : fauxAssistantMessage("done");
   }) as never);
@@ -4576,7 +4576,7 @@ test("each stall note on a worker of another branch is posted once and arrives o
     await back();
     assert.equal(got("Scout was reminded"), 1);
   });
-  await scene("failed", async ({ runtime, ref, ticks, got, count, back }) => {
+  await scene("failed", async ({ runtime, ticks, got, count, back }) => {
     await appendMessage(runtime, "monitor", "@coordinator [failed] Scout gave up", undefined, { about: "Scout" });
     await ticks(1);
     assert.equal(await count("Scout failed and never answered #1"), 1, "a held failure notice does not use up a different note on the same worker");

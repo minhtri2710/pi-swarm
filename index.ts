@@ -50,7 +50,6 @@ import {
   MAX_POST_LENGTH,
   MAX_WORKERS,
   type RuntimeRef,
-  SHA_RE,
   Swarm,
   Waiters,
   type WorkerRecord,
