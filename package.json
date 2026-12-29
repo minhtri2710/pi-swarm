@@ -40,7 +40,7 @@
     "typescript": "^7.0.2"
   },
   "scripts": {
-    "test": "npm run lint:state && node --test *.test.ts",
+    "test": "npm run lint:state && node --test --test-timeout=120000 --test-force-exit *.test.ts",
     "typecheck": "tsc -p .",
     "lint:state": "pi-lint-state"
   }
