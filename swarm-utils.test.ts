@@ -826,3 +826,10 @@ test("the notice that asks which part failed fits one post, however many parts t
   assert.ok(notice && notice.length <= MAX_POST_LENGTH, String(notice?.length));
   assert.match(notice, /and 179 more/);
 });
+
+test("a long run of spaces after \"commit\" does not stall the evidence check", () => {
+  const start = process.cpuUsage();
+  assert.equal(hasEvidenceSource(`commit${" ".repeat(20_000)}x`), false);
+  const { user } = process.cpuUsage(start);
+  assert.ok(user < 1_000_000, `${user} µs of CPU`);
+});

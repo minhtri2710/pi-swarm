@@ -48,7 +48,7 @@ const POST_KIND_RE = new RegExp(`\\[(${POST_KINDS.join("|")})\\]`, "i");
 export const inferPostKind = (text: string): PostKind | undefined => POST_KIND_RE.exec(text)?.[1]?.toLowerCase() as PostKind | undefined;
 const FILE_LINE_RE = /(?:^|[\s(`"'\[])(?![a-z]+:\/\/)(?:\.{1,2}\/)?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,10}:\d+\b/;
 const HEX_SHA_DIGIT_RE = /\b(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b/i;
-const LABELED_SHA_RE = /(?:(?:\b(?:commit|sha)\s*:?\s*)|@)[0-9a-f]{7,40}\b/i;
+const LABELED_SHA_RE = /(?:(?:\b(?:commit|sha)\s*(?::\s*)?)|@)[0-9a-f]{7,40}\b/i;
 const EXIT_CODE_RE = /\bexit(?:\s+code)?\s+\d+\b/i;
 const COMMAND_OUTCOME_RE = /\b(?:npm|pnpm|yarn|bun|node|pytest|cargo|go|jest|vitest|tsc|eslint|pi-lint-state)\s+(?:run\s+|test\b|check\b|typecheck\b|build\b|lint\b|--test\b)[^\n]{0,80}\b(?:pass(?:ed|es|ing)?|fail(?:ed|s|ing)?|ok|green|0\s+fail(?:ed|ures?)?|exit(?:\s+code)?\s+\d+)\b/i;
 const COUNT_OUTCOME_RE = /\b\d+(?:\/\d+)?\s+(?:tests?\s+)?(?:pass(?:ed)?|fail(?:ed)?)\b/i;
