@@ -343,7 +343,7 @@ To give a worker chosen tools only, name them, for example `read`, `mcp__docs__s
 
 **Project rules.** Workers get your `AGENTS.md` or `CLAUDE.md` files: the one in Pi's agent folder and those from the top folder down to the worker's. Together they are cut to 20,000 characters.
 
-**Approvals.** With [pi-guards](https://github.com/minhtri2710/pi-guards) installed, a worker's risky commands and flagged edits wait for you, unless a judge you set up in pi-guards clears them. Its MCP calls always wait for you: only a tool marked read-only by a server from your own `mcp.json` (`~/.pi/agent`) runs without asking.
+**Approvals.** With [pi-guards](https://github.com/minhtri2710/pi-guards) installed, a worker's risky commands and flagged edits wait for you, unless a judge you set up in pi-guards clears them. Its MCP calls run without a question, unless an `mcp__` rule of yours blocks them or asks about them.
 
 ## Coordinator actions
 
