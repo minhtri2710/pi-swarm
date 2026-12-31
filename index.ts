@@ -6,7 +6,7 @@ import { defineSignal, type CompactionSettings, type ConversationId, type EntryI
 import { searchTools } from "@minhtri2710/pi-durable-shared/search-tools";
 import { workerMcp } from "@minhtri2710/pi-durable-shared/mcp-tools";
 import { closeWorkerHost, configureWorkerHost, holdWorkers, releaseWorkers } from "@minhtri2710/pi-durable-shared/worker-host";
-import { selectWorkerTools, WORKER_TOOLS_DESCRIPTION } from "@minhtri2710/pi-durable-shared/worker-tools";
+import { WORKER_TOOLS_DESCRIPTION } from "@minhtri2710/pi-durable-shared/worker-tools";
 import { codemodeOf, workerCodemode } from "@minhtri2710/pi-durable-shared/worker-codemode";
 import { guards } from "@minhtri2710/pi-durable-shared/guards-host";
 import { processState } from "@minhtri2710/pi-durable-shared/process-state";
@@ -95,8 +95,8 @@ import {
   verifyCommit,
   withParkedReason
 } from "./board.ts";
-import { integrationHeads, resolveRepoDir, verificationSummaries } from "./swarm-git.ts";
-import { type AddParams, type BatchItem, checkBatch, integrateBranch, verifyTargets, removeWorktree, startBatch, stopWorker, workerModel } from "./workers.ts";
+import { integrationHeads, verificationSummaries } from "./swarm-git.ts";
+import { type AddParams, type BatchItem, integrateBranch, prepareBatch, removeWorktree, startBatch, stopWorker, workerModel } from "./workers.ts";
 
 /** Codemode reaches these tools as one deferred namespace: the prompt lists a line for it, and api() shows the tools with their guidelines. */
 const TOOL_EXPOSURE = {
@@ -521,12 +521,7 @@ export default function (pi: ExtensionAPI) {
               brief,
               params: { model, level, thinking, tools, worktree, repo, verifySha, verifyIntegration, blind }
             }));
-          // Checked before the user is asked, so no one approves a plan that cannot start.
-          checkBatch(state.workers, items);
-          for (const item of await verifyTargets(ctx.cwd, state.integrations, items, signal)) {
-            if (item.params.worktree || item.params.repo || item.params.verifySha) await resolveRepoDir(ctx.cwd, item.params.repo, item.params.verifySha ? "verifySha" : item.params.worktree ? "worktree" : "repo", signal);
-          }
-          await Promise.all(items.map((item) => item.params.tools ? selectWorkerTools(item.params.tools, getAgentDir()) : undefined));
+          await prepareBatch(ctx.cwd, state, items, signal);
           // Each level pick is held as load while the card is open, so members of one level spread; a plan that does not start releases them.
           const picks = new Map<number, () => void>();
           const hold = (index: number, spec?: string) => { picks.get(index)?.(); picks.delete(index); if (spec) picks.set(index, reservePick(spec)); };

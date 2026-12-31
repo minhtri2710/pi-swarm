@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { cp, lstat, mkdir, readdir, realpath, rm } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -229,7 +230,7 @@ const within = (dir: string, path: string) => path === dir || path.startsWith(di
  * even when a check locked it; a removal that still fails fails the verify, naming the path left behind.
  */
 export async function runChecksAt(repo: string, sha: string, commands: readonly string[], signal?: AbortSignal, timeoutMs?: number): Promise<CheckRun[]> {
-  const tree = await createDetachedWorktree(repo, `check-${sha.slice(0, 7)}-${Date.now().toString(36)}`, sha, signal);
+  const tree = await createDetachedWorktree(repo, `check-${sha.slice(0, 7)}-${randomUUID()}`, sha, signal);
   let failure: unknown;
   try {
     const source = join(repo, "node_modules"), copy = join(tree.path, "node_modules");

@@ -3756,6 +3756,31 @@ async function integrationRepo(run: (repo: string, git: (...args: string[]) => s
   }
 }
 
+test("parallel checks of the same SHA in the same millisecond get separate worktrees", (t) => integrationRepo(async (repo, git) => {
+  const { runChecksAt } = await import("./swarm-git.ts");
+  const sha = git("rev-parse", "HEAD");
+  t.mock.method(Date, "now", () => 123456);
+  const runs = await Promise.allSettled([runChecksAt(repo, sha, ["pwd"]), runChecksAt(repo, sha, ["pwd"])]);
+  const paths = runs.map((run) => {
+    if (run.status === "rejected") throw run.reason;
+    assert.equal(run.value[0]!.exitCode, 0);
+    return run.value[0]!.outputTail.trim();
+  });
+  assert.notEqual(paths[0], paths[1]);
+  assert.equal(git("worktree", "list").split("\n").length, 1);
+}));
+
+test("plan rejects an unknown verifySha before asking for approval", () => integrationRepo(async (repo) => {
+  const s = await swarmOn(undefined, repo);
+  let asked = false;
+  Object.assign(s.ctx, { hasUI: true, ui: { setStatus() {}, setWidget() {}, select: async () => { asked = true; return "Start"; } } });
+  try {
+    const member = { name: "judge", brief: "check", model: s.spec, verifySha: "deadbeef".repeat(5) };
+    await assert.rejects(s.swarmCall({ action: "plan", goal: "verify", members: [member] }), /Commit not found for judge/);
+    assert.equal(asked, false);
+  } finally { await s.shutdown(); }
+}));
+
 test("integrate merges a source branch rather than its same-named tag", () => integrationRepo(async (repo, git, runtime) => {
   const { integrateBranch } = await import("./workers.ts");
   git("tag", "feature");

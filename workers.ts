@@ -15,7 +15,7 @@ import { projectRulesBlock, workerAgentOptions } from "@minhtri2710/pi-durable-s
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import { checkWorkerName, coordinatorDigest, groupOf, pickIntegration, workerInstructions, type IntegrationState } from "./swarm-utils.ts";
 import { addWorktree, branchExists, foldBranch, listedBranch, checkBranchName, createDetachedWorktree, findWorktreeForBranch, git, gitDirOf, integrationHeads, repoTopOf, resolveCommit, resolveRepoDir, runGit, runGitWith } from "./swarm-git.ts";
-import { MAX_WORKERS, SHA_RE, Swarm, type Waiter, Waiters, type WorkerRecord, detached, snapshot } from "./swarm-state.ts";
+import { MAX_WORKERS, SHA_RE, Swarm, type SwarmState, type Waiter, Waiters, type WorkerRecord, detached, snapshot } from "./swarm-state.ts";
 import { admitBrief, appendMessage, applyWaiters, ensureMonitor, refFor, refs, settleWorker } from "./board.ts";
 
 /** Starting, stopping and cleaning up swarm workers, and integrating their branches. */
@@ -235,7 +235,7 @@ async function addWorker(
 /** One worker of a batch: its name, brief and own add options (tools still as names). */
 export type BatchItem = { name: string; brief: string; params: Omit<AddParams, "tools"> & { tools?: string[] } };
 /** Throws unless every item can start next to `workers`: names free and unambiguous, no uncleaned namesake, room left. */
-export function checkBatch(workers: readonly WorkerRecord[], items: readonly BatchItem[]) {
+function checkBatch(workers: readonly WorkerRecord[], items: readonly BatchItem[]) {
   const active = workers.filter((other) => other.status !== "stopped");
   const names = new Set<string>();
   for (const item of items) {
@@ -262,7 +262,7 @@ export function checkBatch(workers: readonly WorkerRecord[], items: readonly Bat
  * and a `repo` that resolves to that integration's repository: the item's own `repo`, or the only integration.
  * Throws when there is no such integration, several match, or git cannot read the head.
  */
-export async function verifyTargets(cwd: string, integrations: readonly IntegrationState[] | undefined, items: readonly BatchItem[], signal?: AbortSignal): Promise<BatchItem[]> {
+async function verifyTargets(cwd: string, integrations: readonly IntegrationState[] | undefined, items: readonly BatchItem[], signal?: AbortSignal): Promise<BatchItem[]> {
   return await Promise.all(items.map(async (item) => {
     if (!item.params.verifyIntegration) return item;
     const repoTop = item.params.repo === undefined ? undefined : (await resolveRepoDir(cwd, item.params.repo, "verifyIntegration", signal)).repoTop;
@@ -276,28 +276,32 @@ export async function verifyTargets(cwd: string, integrations: readonly Integrat
     return { ...item, params: { ...rest, verifySha: head, ...(repo ? { repo } : {}) } };
   }));
 }
-/**
- * Starts a batch, all or none: every name, the capacity and each item's tools are checked before any worktree or
- * conversation exists; a failure stops the workers already made and removes their worktrees.
- */
-export async function startBatch(runtime: DurableRuntime, ctx: ExtensionContext, settings: { compaction?: CompactionSettings; codemode: WorkerCodemode }, batch: readonly BatchItem[], signal?: AbortSignal) {
-  const state = await snapshot(runtime);
+/** Validate before approval and again at start: the repository and integration head can change while the plan is open. */
+export async function prepareBatch(cwd: string, state: SwarmState, batch: readonly BatchItem[], signal?: AbortSignal) {
   checkBatch(state.workers, batch);
-  const items = await verifyTargets(ctx.cwd, state.integrations, batch, signal);
+  const items = await verifyTargets(cwd, state.integrations, batch, signal);
   for (const item of items) {
     const sha = item.params.verifySha;
     if (sha) {
-      const { repoTop: top } = await resolveRepoDir(ctx.cwd, item.params.repo, "verifySha", signal);
+      const { repoTop: top } = await resolveRepoDir(cwd, item.params.repo, "verifySha", signal);
       try { await resolveCommit(top, sha, signal); }
       catch (error) {
         if (error instanceof Error && error.message.includes(" not found in ")) throw new Error(`Commit not found for ${item.name}: ${sha}`);
         throw error;
       }
     } else if (item.params.worktree || item.params.repo) {
-      await resolveRepoDir(ctx.cwd, item.params.repo, item.params.worktree ? "worktree" : "repo", signal);
+      await resolveRepoDir(cwd, item.params.repo, item.params.worktree ? "worktree" : "repo", signal);
     }
   }
-  const resolved = await Promise.all(items.map(async (item) => ({ ...item, tools: item.params.tools ? await selectWorkerTools(item.params.tools, getAgentDir()) : undefined })));
+  return await Promise.all(items.map(async (item) => ({ ...item, tools: item.params.tools ? await selectWorkerTools(item.params.tools, getAgentDir()) : undefined })));
+}
+/**
+ * Starts a batch, all or none: every name, the capacity and each item's tools are checked before any worktree or
+ * conversation exists; a failure stops the workers already made and removes their worktrees.
+ */
+export async function startBatch(runtime: DurableRuntime, ctx: ExtensionContext, settings: { compaction?: CompactionSettings; codemode: WorkerCodemode }, batch: readonly BatchItem[], signal?: AbortSignal) {
+  const state = await snapshot(runtime);
+  const resolved = await prepareBatch(ctx.cwd, state, batch, signal);
   const batchId = randomUUID();
   const started: { record: WorkerRecord; tree?: Awaited<ReturnType<typeof createWorktree>> | Awaited<ReturnType<typeof createDetachedWorktree>> }[] = [];
   try {
