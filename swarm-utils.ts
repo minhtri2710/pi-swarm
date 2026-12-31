@@ -378,7 +378,7 @@ function waitCircle(workers: StallInput["workers"], messages: readonly BoardMess
 /**
  * Whether the swarm is stuck: a worker repeats the same failing tool call (`loop`, even while it works), or nobody works
  * (a worker in a board wait is idle), and either the coordinator has unread posts, a member was named and never answered,
- * or everyone is just quiet. `dormant`: nothing left to watch (no live worker, or the coordinator posted [done]). Once
+ * or everyone is just quiet. `dormant`: nothing left to watch (no live worker, finished work, or [done] with no tracked work). Once
  * the work is finished (`unfinishedWork` is empty), unanswered pings are not reported. A member's answer is judged by its last post, not by its wait.
  * Workers whose blockers wait on each other in a circle are named to the coordinator before that: none of them can answer.
  */
@@ -387,7 +387,7 @@ export function evaluateStall(input: StallInput): Stall | "dormant" | undefined 
   // A [done] ends the watch only if it came after the newest live worker joined: an earlier one belongs to earlier work.
   const joined = Math.max(0, ...live.map((worker) => worker.joined ?? 0));
   const markedDone = input.messages.some((message) => message.seq > joined && message.workerId === "coordinator" && /\[done\]/i.test(message.text));
-  if (!live.length || (markedDone && !openRequiredTasks(input).length)) return "dormant";
+  if (!live.length || (markedDone && !input.verification?.length && !openRequiredTasks(input).length)) return "dormant";
   // Finished work is checked before every alert: a loop or unread post then has nothing left to disturb.
   if (isWorkDone(input)) return "dormant";
   const looping = live.find((worker) => worker.loop);
