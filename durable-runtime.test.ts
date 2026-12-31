@@ -3090,7 +3090,38 @@ test("a post held by a wait that never returns survives a cut-off delivery and a
   assert.deepEqual(await settled("cut-off"), [1, "waiting"]);
 });
 
-test("a wait returns a bounded first page and hands its remaining mentions to the worker once", async (t) => {
+test("worker-only monitor notices never wake the coordinator, even with wake all", async (t) => {
+  const { boardPost, deliverTaskNotices, flushToCoordinator, nextBoardRows, refFor } = await import("./board.ts");
+  const { Swarm, snapshot } = await import("./swarm-state.ts");
+  const s = await swarmOn();
+  t.after(s.shutdown);
+  await s.swarmCall({ action: "wake", wake: "all" });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm"), ref = refFor(s.ctx);
+  const notice = async (text: string) => {
+    await runtime.harness.commit(async (tx) => {
+      (await tx.doc(Swarm)).taskNotices = [{ id: crypto.randomUUID(), author: "monitor", text }];
+    }, BACKGROUND_CONTEXT);
+    await deliverTaskNotices(runtime, ref);
+  };
+  await notice("@scout first");
+  await flushToCoordinator(ref);
+  const waiting = nextBoardRows(ref, runtime, 1, true, false, 5000, undefined);
+  await eventually(() => ref.waits?.size);
+  await notice("@scout second");
+  await boardPost(ref, runtime, "monitor", "@coordinator help");
+  const { rows } = await waiting;
+  await flushToCoordinator(ref);
+  assert.deepEqual(rows.map((row) => row.text), ["@coordinator help"]);
+  assert.deepEqual(s.sent, []);
+  await notice("@coordinator report");
+  await ref.flushing;
+  assert.equal(s.sent.length, 1);
+  assert.match(s.sent[0]!, /@coordinator report/);
+  assert.doesNotMatch(s.sent[0]!, /@scout/);
+  assert.equal((await snapshot(runtime)).messages.length, 4);
+});
+
+test("a wait returns a bounded first page and hands its five remaining mentions to the worker in one input", async (t) => {
   const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
   const { Swarm, Waiters, snapshot } = await import("./swarm-state.ts");
   const s = await swarmOn();
@@ -3104,10 +3135,10 @@ test("a wait returns a bounded first page and hands its remaining mentions to th
   const board = runtime.registry.snapshot().extension("swarm")!;
   const api = { taskId: 100, conversationId, commit: harness.commit.bind(harness) };
   await (board.tools![0] as any).execute({ action: "read" }, api, BACKGROUND_CONTEXT);
-  // Eight mentions landed before the signalled wait got its turn to return.
+  // Eleven mentions landed before the signalled wait got its turn to return.
   await harness.commit(async (tx) => {
     const doc = await tx.doc(Swarm), held: number[] = [];
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < 11; i++) {
       const seq = ++doc.sequence;
       held.push(seq);
       doc.messages.push({ seq, id: String(seq), workerId: "user", text: `@early order-${i} ${"x".repeat(7400)}`, mentions: ["early"], timestamp: "" });
@@ -3117,13 +3148,16 @@ test("a wait returns a bounded first page and hands its remaining mentions to th
   const response = await (board.tools![0] as any).execute({ action: "park" }, { ...api, wake: { reason: "signal" }, checkpoint: { cursor: 1 } }, BACKGROUND_CONTEXT);
   const page = response.structuredOutput.result;
   assert.ok(Buffer.byteLength(page) <= 50 * 1024);
-  assert.match(page, /the 2 later posts follow in a message\]$/, "a since number would have the worker read them twice");
+  assert.match(page, /the 5 later posts follow in a message\]$/, "a since number would have the worker read them twice");
   assert.equal((await current()).lastReadSeq, 7);
   const conversation = await harness.conversation(conversationId as never, BACKGROUND_CONTEXT);
   const last = await harness.submission((await current()).submissionId as never, BACKGROUND_CONTEXT);
   await last!.wait(BACKGROUND_CONTEXT);
-  const all = page + JSON.stringify((await conversation!.context(BACKGROUND_CONTEXT)).messages);
-  assert.deepEqual(all.match(/order-\d/g), Array.from({ length: 8 }, (_, i) => `order-${i}`));
+  const { messages } = await conversation!.context(BACKGROUND_CONTEXT);
+  const inputs = messages.filter((message) => message.role === "user").map((message) => JSON.stringify(message).match(/order-\d+/g)).filter(Boolean);
+  assert.deepEqual(inputs, [["order-6", "order-7", "order-8", "order-9", "order-10"]]);
+  const all = page + JSON.stringify(messages);
+  assert.deepEqual(all.match(/order-\d+/g), Array.from({ length: 11 }, (_, i) => `order-${i}`));
 });
 
 test("board and transcript tool outputs are truncated to 50KB/2000 lines with paging notices", async () => {
