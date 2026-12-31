@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Type, type Static } from "typebox";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { replaceControlCharacters } from "@earendil-works/pi-tui";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { configure, ConversationBusy, InboxDoc, LiveDoc, defineExtension, defineTool, type Conversation, type ConversationId, type SubmissionId, type TaskId, type ToolExecutionApi, type ToolPark } from "@earendil-works/pi-durable";
@@ -11,7 +10,7 @@ import { fallbackModel, isTransientModelError, readLevels, reportModelFallback, 
 import { codemodeSection as codemodeSectionFor } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { syncRuntimeModels, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import {
-  DIRECTION_MARKS,
+  safeLine,
   taskLine,
   boardBatch,
   boardLine,
@@ -386,7 +385,7 @@ function unknownFields(value: unknown, schema: FieldSchema, at = ""): string[] {
 const MAX_FIELD_NAME = 48, MAX_FIELD_NAMES = 5;
 /** A name a caller chose, as an error shows it: no control character, direction or line mark, and cut between characters, never inside one. */
 function shownName(name: string) {
-  const letters = [...replaceControlCharacters(name.replace(DIRECTION_MARKS, "").replace(/[\u2028\u2029]/g, " "))];
+  const letters = [...safeLine(name.replace(/[\u2028\u2029]/g, " "))];
   return letters.length > MAX_FIELD_NAME ? `${letters.slice(0, MAX_FIELD_NAME).join("")}…` : letters.join("");
 }
 /**

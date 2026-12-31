@@ -2,12 +2,12 @@ import { calculateContextTokens, type ExtensionContext } from "@earendil-works/p
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { AssistantEntry, type ConversationId, type ConversationWatch, type EntryRecord, LiveDoc, UsageDoc } from "@earendil-works/pi-durable";
-import { replaceControlCharacters, truncateToWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth } from "@earendil-works/pi-tui";
 import { guards, type ParkedCall } from "@minhtri2710/pi-durable-shared/guards-host";
 import { stopStatus } from "@minhtri2710/pi-durable-shared/status";
 import { entryText } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
-import { overviewOf, displayStatus, evaluateStall, stallRules, unreadByCoordinator, waitEdges, waitersOn, isStoppable, statusBar, widgetLines, sumUsage, usageText, type WidgetKind, type WorkerUsage } from "./swarm-utils.ts";
+import { safeLine, overviewOf, displayStatus, evaluateStall, stallRules, unreadByCoordinator, waitEdges, waitersOn, isStoppable, statusBar, widgetLines, sumUsage, usageText, type WidgetKind, type WorkerUsage } from "./swarm-utils.ts";
 import { liveActivity, type PaneSource, type PaneView } from "./pane.ts";
 import { openTriagePane, type TriageMember, type TriageSource, type TriageView } from "./triage-pane.ts";
 import { type RuntimeRef, Swarm, type SwarmState, type Waiter, Waiters, type WorkerRecord, snapshot } from "./swarm-state.ts";
@@ -136,7 +136,7 @@ export function syncWidget(ref: RuntimeRef, ui: Ui) {
           { ...state, workers, usage: ref.usage, stall: ref.openStall?.subject, verification: ref.verification ?? [] },
           parked,
           Date.now(), (
-          kind, text) => paints[kind](replaceControlCharacters(text)))
+          kind, text) => paints[kind](safeLine(text)))
         .map((line) => truncateToWidth(line, width, "…"));
       },
       invalidate() {},

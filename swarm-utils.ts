@@ -1,8 +1,8 @@
 import { replaceControlCharacters } from "@earendil-works/pi-tui";
 import { JUDGMENT, NO_WEAKENING, orderWorkerInstructions } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { formatElapsed } from "@minhtri2710/pi-durable-shared/status";
-/** The marks that change the direction text is shown in. */
-export const DIRECTION_MARKS = /[\u202a-\u202e\u2066-\u2069]/g;
+/** Untrusted text for one terminal line, without control characters or bidi formatting. */
+export const safeLine = (text: string) => replaceControlCharacters(text.replace(/\p{Bidi_Control}/gu, ""));
 /** Structured post kinds for board messages. */
 export const POST_KINDS = ["brief", "evidence", "hypothesis", "contract", "blocker", "review", "fix", "result"] as const;
 type PostKind = (typeof POST_KINDS)[number];
@@ -721,14 +721,14 @@ const MAX_GROUPS = 12;
 const MAX_TASKS = 200;
 const clean = (value: unknown, name: string) => {
   if (typeof value !== "string") throw new Error(`${name} must be text`);
-  const text = replaceControlCharacters(value).trim();
+  const text = safeLine(value).trim();
   if (!text) throw new Error(`${name} must not be empty`);
   return text;
 };
 /** The overview a coordinator gave, validated and with control characters removed; throws on anything malformed. */
 export function normalizeOverview(input: { goal?: unknown; subtitle?: unknown; groups?: unknown }): OverviewSpec {
   const goal = clean(input.goal, "goal");
-  const subtitle = input.subtitle === undefined || input.subtitle === null ? undefined : replaceControlCharacters(String(input.subtitle)).trim() || undefined;
+  const subtitle = input.subtitle === undefined || input.subtitle === null ? undefined : safeLine(String(input.subtitle)).trim() || undefined;
   const raw = input.groups ?? [];
   if (!Array.isArray(raw) || raw.length > MAX_GROUPS) throw new Error(`groups holds 0 to ${MAX_GROUPS} entries`);
   const ids = new Set<string>();

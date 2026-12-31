@@ -1212,6 +1212,38 @@ test("/swarm status lists the session's recent durable traces, and a telemetry f
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); await rm(dir, { recursive: true, force: true }); }
 });
 
+test("board notifications, reads and widget remove bidi controls without rewriting posts", async (t) => {
+  const { appendMessage, refFor } = await import("./board.ts");
+  const { syncWidget } = await import("./swarm-view.ts");
+  const { snapshot } = await import("./swarm-state.ts");
+  const s = await swarmOn();
+  t.after(s.shutdown);
+  await s.swarmCall({ action: "wake", wake: "mentions" });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm"), ref = refFor(s.ctx);
+  const text = "first\nse\u202econd\u2069";
+  await appendMessage(runtime, "Scout", text);
+  const state = await snapshot(runtime);
+  ref.notifyCoordinator!(state.messages);
+  const result = await s.swarmCall({ action: "read", since: 0 });
+  assert.equal(result.details.rows[0].text, text);
+  assert.match(s.sent.at(-1)!, /first\nsecond/);
+  assert.match(result.content[0].text, /second/);
+  const notes: string[] = [];
+  Object.assign(s.ctx.ui, { notify: (message: string) => notes.push(message) });
+  await s.commands.swarm.handler("board", s.ctx);
+  assert.match(notes[0]!, /second/);
+  assert.doesNotMatch(notes[0]!, /\p{Bidi_Control}/u);
+  ref.state = { ...state, workers: [{ id: "w", name: "Scout", status: "waiting", conversationId: 1, submissionId: 0, model: "m", thinking: "off", brief: "b" }] };
+  let widget: string[] = [];
+  syncWidget(ref, { setWidget(_key: string, make: Function) {
+    const component = make({}, { bold: String, fg: (_color: string, value: string) => value });
+    widget = component.render(160);
+    component.dispose();
+  } } as never);
+  assert.match(widget.join("\n"), /second/);
+  assert.doesNotMatch(widget.join("\n"), /\p{Bidi_Control}/u);
+});
+
 test("the status shows the title and notes without control characters", async () => {
   const { default: swarm } = await import("./index.ts");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
@@ -1526,12 +1558,12 @@ async function swarmOn(session = `memory-${crypto.randomUUID()}`, cwd = process.
   const { fauxProvider } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
-  const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
+  const tools: Record<string, any> = {}, commands: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: (name: string, command: any) => { commands[name] = command; }, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const ctx = { ...context(session), cwd, model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry, sessionManager: { getLeafId: () => null, getSessionId: () => session, getSessionDir: () => "", getBranch: () => [] } };
   const swarmCall = (params: object) => tools.swarm.execute("id", params, undefined, undefined, ctx);
-  return { faux, spec, tools, on, sent, ctx, swarmCall, shutdown: () => on.session_shutdown({ reason: "quit" }, ctx) };
+  return { faux, spec, tools, commands, on, sent, ctx, swarmCall, shutdown: () => on.session_shutdown({ reason: "quit" }, ctx) };
 }
 
 test("cleanup keeps unreferenced detached commits, tracks the tree root, and accepts manual cleanup", async (t) => {
