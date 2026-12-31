@@ -1,10 +1,10 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Input, matchesKey, replaceControlCharacters, truncateToWidth, visibleWidth, wrapTextWithAnsi, type KeybindingsManager } from "@earendil-works/pi-tui";
+import { Input, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type KeybindingsManager } from "@earendil-works/pi-tui";
 import { DIAGRAM_FALLBACK, drawGraph } from "./graph.ts";
 import { formatElapsed } from "@minhtri2710/pi-durable-shared/status";
 import { HEADER_BEE_HEIGHT, MEMBER_BEE_HEIGHT, type MemberBeeState } from "./sprites.ts";
 import { beeRenderer, type BeeFrame, type BeeSlot } from "./bee-images.ts";
-import { contextLevel, contextPercent, formatClock, formatCost, formatRelativeAge, formatTokens, reaches, sumUsage, usageText, type SwarmOverview, type WorkerUsage } from "./swarm-utils.ts";
+import { safeLine, contextLevel, contextPercent, formatClock, formatCost, formatRelativeAge, formatTokens, reaches, sumUsage, usageText, type SwarmOverview, type WorkerUsage } from "./swarm-utils.ts";
 
 
 type PaneCall = { taskId: number; command: string; reason: string };
@@ -107,9 +107,9 @@ type RosterImage = { at: number; row: number; slots: BeeSlot[] };
 type Focus = "roster" | "posts" | "message";
 type Member = { key: string; name: string; coordinator: boolean; state: MemberBeeState; model?: string; worker?: PaneWorker };
 /** Text from the board or a worker for one terminal line: control characters and runs of whitespace flattened. */
-export const flat = (text: string) => replaceControlCharacters(text).replace(/\s+/g, " ").trim();
+export const flat = (text: string) => safeLine(text).replace(/\s+/g, " ").trim();
 /** Untrusted text as lines with no control character: newlines split first, since replacing them would join the lines. */
-export const linesOf = (text: string) => text.split("\n").map((line) => replaceControlCharacters(line));
+export const linesOf = (text: string) => text.split("\n").map(safeLine);
 export const wrap = (text: string, width: number) => wrapTextWithAnsi(text, Math.max(1, width));
 const clip = (text: string, width: number) => truncateToWidth(text, Math.max(0, width), "…", true);
 const workerState = (worker: PaneWorker): MemberBeeState => {
@@ -265,7 +265,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource, s
     let selectedSeq: number | undefined, postsScroll = 0, messageScroll = 0, messageTail = false, rosterScroll = 0, note = "", closed = false;
     let transcript: string[] | undefined, transcriptOf: string | undefined, confirming: string | undefined;
     // The parked call whose whole command is shown for a y/n, its worker, its own scroll, and whether its last line has been on screen.
-    let approving: number | undefined, approvingKey: string | undefined, seenEnd = false, commandScroll = 0;
+    let approving: number | undefined, approvingKey: string | undefined, seenEnd = false, commandScroll = 0, commandWidth = 0;
     let postsRoom = 1, messageRoom = 1, commandRoom = 1, cardsPerRow = 1;
     // The post search, the roster's own search, whether the mention graph replaces the body below the header, and
     // whether the details (the monitor, usage and spend) show.
@@ -609,7 +609,9 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource, s
     /** The whole command of a parked call, wrapped and never cut: what y allows is every line of it. */
     const commandBlock = (height: number, inner: number, worker: PaneWorker): string[] => {
       const call = worker.parked[0]!;
-      const shown = linesOf(call.command).flatMap((line) => wrap(line, inner - 2));
+      if (inner < commandWidth) { seenEnd = false; commandScroll = 0; }
+      commandWidth = inner;
+      const shown = [`Reason: ${flat(call.reason)}`, ...linesOf(call.command)].flatMap((line) => wrap(line, inner - 2));
       commandRoom = Math.max(1, height - 1);
       commandScroll = Math.max(0, Math.min(commandScroll, shown.length - commandRoom));
       // A room of one line holds the title alone.
@@ -665,7 +667,7 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource, s
           .filter(Boolean)
           .join(" · ");
         let hint = fg("dim", keyHints);
-        if (asking) hint = fg("warning", `Allow swarm:${next.taskId}? The whole command is above: ${keys(keybindings, "tui.select.pageDown")} to its end, then y allows · any other key goes back`);
+        if (asking) hint = fg("warning", `Allow swarm:${next.taskId}? ↑/↓ scroll · ${keys(keybindings, "tui.select.pageDown")} to the end, then y allows · any other key goes back`);
         else if (confirming && confirming === current.key) hint = fg("warning", `Stop worker ${flat(current.name)}? y/n`);
         else if (editing?.kind === "post") hint = fg("accent", `enter posts · ${keys(keybindings, "tui.select.cancel")} cancels`);
         else if (editing?.kind === "posts") hint = fg("accent", `enter keeps · ${keys(keybindings, "tui.select.cancel")} clears`);
@@ -721,6 +723,8 @@ export async function openSwarmPane(ctx: ExtensionContext, source: PaneSource, s
           const taskId = approving, live = target?.id === approvingKey && target?.parked[0]?.taskId === taskId && !!source.decide, yes = matchesKey(data, "y") && live;
           if (keybindings.matches(data, "tui.select.pageUp")) commandScroll = Math.max(0, commandScroll - commandRoom);
           else if (keybindings.matches(data, "tui.select.pageDown")) commandScroll += commandRoom;
+          else if (keybindings.matches(data, "tui.select.up")) commandScroll = Math.max(0, commandScroll - 1);
+          else if (keybindings.matches(data, "tui.select.down")) commandScroll++;
           else if (yes && !seenEnd) note = "Read the command to its end before allowing it.";
           else {
             approving = undefined; approvingKey = undefined; commandScroll = 0;

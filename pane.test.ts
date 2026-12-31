@@ -873,6 +873,50 @@ test("a parked call is shown, d denies it at once, and x then y stops the select
   });
 });
 
+test("board, approval and triage render without bidi controls", async () => {
+  const text = "a\u202eb\u202c\u2066c\u2069\u202ad\u200f", view = board();
+  view.messages.at(-1)!.text = text;
+  view.workers[0]!.parked = [{ taskId: 7, command: "echo " + text, reason: "review " + text }];
+  await harness(view).run(async (pane) => {
+    assert.doesNotMatch(plain(pane.render(120)), /\p{Bidi_Control}/u);
+    pane.handleInput("a");
+    const gate = plain(pane.render(120));
+    assert.doesNotMatch(gate, /\p{Bidi_Control}/u);
+    assert.match(gate, /review abcd/);
+    assert.match(gate, /echo abcd/);
+  });
+  const triage = triageView();
+  triage.members[1]!.lastPost!.text = text;
+  await triageHarness(triage).run(async (pane) => {
+    const screen = plain(pane.render(160));
+    assert.match(screen, /abcd/);
+    assert.doesNotMatch(screen, /\p{Bidi_Control}/u);
+  });
+});
+
+test("narrowing reopens the command at the start; arrows scroll within approval", async () => {
+  const view = board(), command = Array.from({ length: 60 }, (_, i) => "line-" + i + " " + "x".repeat(90)).join("\n");
+  view.workers[0]!.parked = [{ taskId: 7, command, reason: "review changes" }];
+  const h = harness(view);
+  await h.run(async (pane) => {
+    pane.handleInput("a");
+    pane.render(200);
+    for (let i = 0; i < 4; i++) { pane.handleInput(PAGE_DOWN); pane.render(200); }
+    assert.match(plain(pane.render(200)), /line-59/);
+    const narrow = plain(pane.render(60));
+    pane.handleInput("y");
+    assert.deepEqual(h.calls.decided, []);
+    assert.match(narrow, /review changes/);
+    pane.handleInput(DOWN);
+    assert.match(plain(pane.render(60)), /lines 2-/);
+    pane.handleInput(UP);
+    assert.match(plain(pane.render(60)), /lines 1-/);
+    for (let i = 0; i < 10; i++) { pane.handleInput(PAGE_DOWN); pane.render(60); }
+    pane.handleInput("y");
+    assert.deepEqual(h.calls.decided, [[7, true]]);
+  });
+});
+
 test("a parked command longer than the pane is allowed only after its end has been on screen", async () => {
   const command = Array.from({ length: 80 }, (_, index) => `echo line-${index + 1}`).join("\n");
   const view = board();

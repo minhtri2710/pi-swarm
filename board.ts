@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Type, type Static } from "typebox";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { replaceControlCharacters } from "@earendil-works/pi-tui";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { configure, ConversationBusy, InboxDoc, LiveDoc, defineExtension, defineTool, type Conversation, type ConversationId, type SubmissionId, type TaskId, type ToolExecutionApi, type ToolPark } from "@earendil-works/pi-durable";
@@ -11,7 +10,7 @@ import { fallbackModel, isTransientModelError, readLevels, reportModelFallback, 
 import { codemodeSection as codemodeSectionFor } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { syncRuntimeModels, type DurableRuntime } from "@minhtri2710/pi-durable-shared/durable-runtime";
 import {
-  DIRECTION_MARKS,
+  safeLine,
   taskLine,
   boardBatch,
   boardLine,
@@ -69,6 +68,8 @@ import { gitDirOf, integrationHeads, isAncestor, repoTopOf, resolveCommit, resol
 export const refs = processState("pi-swarm.refs", () => new Map<string, RuntimeRef>());
 export function refFor(ctx: ExtensionContext) { const id = ctx.sessionManager.getSessionId(); let ref = refs.get(id); if (!ref) { ref = {}; ref.board = createSwarmExtension(ref); refs.set(id, ref); } return ref; }
 function requireRuntime(ref: RuntimeRef) { if (!ref.value) throw new Error("Durable swarm runtime is not initialized"); return ref.value; }
+/** Monitor reminders for workers stay on the board, even with wake: all. */
+const forCoordinator = (message: BoardMessage) => message.workerId !== "coordinator" && (message.workerId !== "monitor" || message.mentions.includes("coordinator"));
 /**
  * A worker's post reaches the coordinator once: as the result of an open wait it answers, else in one follow-up turn
  * sent when the coordinator is idle, leaving out posts it has read meanwhile. Pi cannot take back a queued follow-up, so
@@ -76,7 +77,7 @@ function requireRuntime(ref: RuntimeRef) { if (!ref.value) throw new Error("Dura
  * out between the check and the hand-over.
  */
 function toCoordinator(ref: RuntimeRef, message: BoardMessage) {
-  if (ref.seen?.has(message.seq)) return;
+  if (!forCoordinator(message) || ref.seen?.has(message.seq)) return;
   const wait = [...ref.waits ?? []].find((item) => selectMessages([message], item.cursor, "coordinator", { mentionsOf: item.mentionsOnly ? "coordinator" : undefined }).length);
   if (wait?.take([message])) return;
   if (!ref.busy) void flushToCoordinator(ref);
@@ -105,7 +106,7 @@ export function heldIn(ref: RuntimeRef, workers: readonly WorkerRecord[]) {
 /** The posts after `delivered` a follow-up owes the coordinator, apart: those to `send` now, and those `held` for another branch. */
 export function duePosts(ref: RuntimeRef, state: Readonly<SwarmState>) {
   const waits = heldIn(ref, state.workers);
-  const due = state.messages.filter((message) => message.seq > state.delivered && message.workerId !== "coordinator" && !isSeen(ref, state, message.seq) && (state.coordinatorWake === "all" || mentions(message, "coordinator")));
+  const due = state.messages.filter((message) => message.seq > state.delivered && forCoordinator(message) && !isSeen(ref, state, message.seq) && (state.coordinatorWake === "all" || mentions(message, "coordinator")));
   return { send: due.filter((message) => !waits(message)), held: due.filter(waits) };
 }
 /** A status line for the posts that wait for another branch; empty with none. */
@@ -182,7 +183,7 @@ export async function stallTick(ref: RuntimeRef) {
  */
 export async function boardPost(ref: RuntimeRef, runtime: DurableRuntime, author: "monitor" | "user", text: string, about?: string) {
   const { message, woken, workers } = await appendMessage(runtime, author, text, undefined, about ? { about } : undefined);
-  if (author === "user" || message.mentions.includes("coordinator")) toCoordinator(ref, message);
+  toCoordinator(ref, message);
   await deliver(runtime, workers, message, woken);
   return message;
 }
@@ -323,7 +324,7 @@ export async function noteRead(runtime: DurableRuntime, rows: readonly BoardMess
     let cursor = doc.coordinatorLastReadSeq;
     for (const message of doc.messages) {
       if (message.seq <= cursor) continue;
-      if (message.workerId !== "coordinator" && !(message.workerId === "monitor" && !mentions(message, "coordinator")) && !seen.has(message.seq)) break;
+      if (forCoordinator(message) && !seen.has(message.seq)) break;
       cursor = message.seq;
     }
     doc.coordinatorLastReadSeq = cursor;
@@ -342,7 +343,7 @@ export async function nextBoardRows(ref: RuntimeRef, runtime: DurableRuntime, cu
   return await new Promise<ReturnType<typeof boardPage>>((resolve) => {
     let done = false;
     // A wait is a delivery: a post held for another branch does not end it.
-    const mine = (state: Readonly<SwarmState>, rows: BoardMessage[]) => { const waits = heldIn(ref, state.workers); return rows.filter((row) => !waits(row)); };
+    const mine = (state: Readonly<SwarmState>, rows: BoardMessage[]) => { const waits = heldIn(ref, state.workers); return rows.filter((row) => forCoordinator(row) && !waits(row)); };
     const wait = { cursor, unseen, mentionsOnly, take: (rows: BoardMessage[]) => { const taken = mine(watch.value, rows); if (taken.length) finish(taken); return taken.length > 0; } };
     const finish = (rows: BoardMessage[]) => {
       if (done) return;
@@ -386,7 +387,7 @@ function unknownFields(value: unknown, schema: FieldSchema, at = ""): string[] {
 const MAX_FIELD_NAME = 48, MAX_FIELD_NAMES = 5;
 /** A name a caller chose, as an error shows it: no control character, direction or line mark, and cut between characters, never inside one. */
 function shownName(name: string) {
-  const letters = [...replaceControlCharacters(name.replace(DIRECTION_MARKS, "").replace(/[\u2028\u2029]/g, " "))];
+  const letters = [...safeLine(name.replace(/[\u2028\u2029]/g, " "))];
   return letters.length > MAX_FIELD_NAME ? `${letters.slice(0, MAX_FIELD_NAME).join("")}…` : letters.join("");
 }
 /**
@@ -588,7 +589,7 @@ export async function deliverTaskNotices(runtime: DurableRuntime, ref?: RuntimeR
       apply: (state) => { state.taskNotices = state.taskNotices!.filter((item) => item.id !== notice.id).map((item) => ({ ...item })); },
     }).catch((error) => { if (!(error instanceof TaskNoticeGone)) throw error; });
     if (!posted) continue;
-    if (ref && notice.author) toCoordinator(ref, posted.message);
+    if (ref) toCoordinator(ref, posted.message);
     delivered.push(...await deliver(runtime, posted.workers, posted.message, posted.woken));
   }
   return delivered;
@@ -771,12 +772,12 @@ async function durableTool(ref: RuntimeRef, api: ToolExecutionApi, args: Static<
       const overflow = page.following.map((row) => row.seq);
       if (current && own && last && overflow.length) {
         own.held = own.held?.filter((seq) => seq <= last) ?? [];
-        current.pending = [...new Set([...current.pending ?? [], ...overflow])];
+        current.pending = [...new Set([...current.pending ?? [], ...overflow])].sort((a, b) => a - b);
       }
       return { output: page.output, nextWaiters: detached(parked.waiters), overflow };
     }, context);
     applyWaiters(ref, nextWaiters);
-    if (worker) for (const seq of overflow) await deliverPending(runtime, worker, seq);
+    if (worker && overflow.length) await deliverPending(runtime, worker);
     return { output: output || (isPark ? "Wait ended." : "Wait timed out.") };
   }
   const cursor = args.since ?? state.sequence;

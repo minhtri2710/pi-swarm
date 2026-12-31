@@ -176,6 +176,15 @@ test("a stall names unread posts, then an unanswered mention judged by the membe
   assert.notEqual(stall({ workers: [{ name: "late", status: "waiting", joined: 1 }], messages: board([1, "coordinator", "[done] first goal"]), sequence: 1, coordinatorLastReadSeq: 1 }), "dormant");
 });
 
+test("a coordinator [done] cannot silence an outstanding integration check", () => {
+  const input = { messages: board([1, "coordinator", "[done] first part"]), sequence: 1, tasks: [task("build", { status: "done" })] };
+  const verified = { repo: "/a", branch: "swarm/integration", state: "verified" };
+  for (const state of ["unverified", "stale", "failed", "unknown"]) {
+    assert.notEqual(stall({ ...input, verification: [verified, { ...verified, repo: "/b", state }] }), "dormant", state);
+  }
+  assert.equal(stall({ ...input, verification: [verified] }), "dormant");
+});
+
 test("evaluateStall and stallRules stop nagging once stopped, overview done, verified for current head, or monitor-only unread", () => {
   const ping = board([1, "coordinator", "@verifier please check"]);
   const baseWorkers = [{ name: "builder", status: "waiting" as const, joined: 0 }, { name: "verifier", status: "waiting" as const, joined: 0 }];

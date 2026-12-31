@@ -1212,6 +1212,38 @@ test("/swarm status lists the session's recent durable traces, and a telemetry f
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); await rm(dir, { recursive: true, force: true }); }
 });
 
+test("board notifications, reads and widget remove bidi controls without rewriting posts", async (t) => {
+  const { appendMessage, refFor } = await import("./board.ts");
+  const { syncWidget } = await import("./swarm-view.ts");
+  const { snapshot } = await import("./swarm-state.ts");
+  const s = await swarmOn();
+  t.after(s.shutdown);
+  await s.swarmCall({ action: "wake", wake: "mentions" });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm"), ref = refFor(s.ctx);
+  const text = "first\nse\u202econd\u2069";
+  await appendMessage(runtime, "Scout", text);
+  const state = await snapshot(runtime);
+  ref.notifyCoordinator!(state.messages);
+  const result = await s.swarmCall({ action: "read", since: 0 });
+  assert.equal(result.details.rows[0].text, text);
+  assert.match(s.sent.at(-1)!, /first\nsecond/);
+  assert.match(result.content[0].text, /second/);
+  const notes: string[] = [];
+  Object.assign(s.ctx.ui, { notify: (message: string) => notes.push(message) });
+  await s.commands.swarm.handler("board", s.ctx);
+  assert.match(notes[0]!, /second/);
+  assert.doesNotMatch(notes[0]!, /\p{Bidi_Control}/u);
+  ref.state = { ...state, workers: [{ id: "w", name: "Scout", status: "waiting", conversationId: 1, submissionId: 0, model: "m", thinking: "off", brief: "b" }] };
+  let widget: string[] = [];
+  syncWidget(ref, { setWidget(_key: string, make: Function) {
+    const component = make({}, { bold: String, fg: (_color: string, value: string) => value });
+    widget = component.render(160);
+    component.dispose();
+  } } as never);
+  assert.match(widget.join("\n"), /second/);
+  assert.doesNotMatch(widget.join("\n"), /\p{Bidi_Control}/u);
+});
+
 test("the status shows the title and notes without control characters", async () => {
   const { default: swarm } = await import("./index.ts");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
@@ -1448,6 +1480,10 @@ test("/swarm <goal> sends the goal without opening a runtime", async () => {
     await commands.swarm.handler("write a haiku", ctx);
     assert.equal(sent.length, 1);
     assert.match(sent[0], /write a haiku/);
+    const actions = [...sent[0]!.matchAll(/action: "(integrate|verify|finish)"/g)].map((match) => match[1]);
+    assert.deepEqual(actions, ["integrate", "verify", "finish"]);
+    assert.match(sent[0]!, /report only the integration branch name.*user to merge/i);
+    assert.match(sent[0]!, /do not merge into the checked-out branch/i);
     assert.equal(await hasDurableRuntime(ctx, "pi-swarm"), false);
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });
@@ -1526,12 +1562,12 @@ async function swarmOn(session = `memory-${crypto.randomUUID()}`, cwd = process.
   const { fauxProvider } = await import("@earendil-works/pi-ai");
   delete (globalThis as any)[Symbol.for("pi-guards.host")];
   const faux = fauxProvider(), model = faux.getModel(), spec = `${model.provider}/${model.id}`;
-  const tools: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
-  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: () => {}, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
+  const tools: Record<string, any> = {}, commands: Record<string, any> = {}, on: Record<string, Function> = {}, sent: string[] = [];
+  swarm({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: (name: string, command: any) => { commands[name] = command; }, registerShortcut: () => {}, on: (name: string, fn: Function) => { on[name] = fn; }, getSettings: () => ({}), sendMessage: (message: { content: string }) => { sent.push(message.content); } } as any);
   const registry = { getAll: () => [model], getProvider: () => undefined, find: () => model, hasConfiguredAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), stream: faux.provider.stream, streamSimple: faux.provider.streamSimple };
   const ctx = { ...context(session), cwd, model, thinkingLevel: "off", hasUI: false, ui: { setStatus: () => {} }, modelRegistry: registry, sessionManager: { getLeafId: () => null, getSessionId: () => session, getSessionDir: () => "", getBranch: () => [] } };
   const swarmCall = (params: object) => tools.swarm.execute("id", params, undefined, undefined, ctx);
-  return { faux, spec, tools, on, sent, ctx, swarmCall, shutdown: () => on.session_shutdown({ reason: "quit" }, ctx) };
+  return { faux, spec, tools, commands, on, sent, ctx, swarmCall, shutdown: () => on.session_shutdown({ reason: "quit" }, ctx) };
 }
 
 test("cleanup keeps unreferenced detached commits, tracks the tree root, and accepts manual cleanup", async (t) => {
@@ -3058,7 +3094,38 @@ test("a post held by a wait that never returns survives a cut-off delivery and a
   assert.deepEqual(await settled("cut-off"), [1, "waiting"]);
 });
 
-test("a wait returns a bounded first page and hands its remaining mentions to the worker once", async (t) => {
+test("worker-only monitor notices never wake the coordinator, even with wake all", async (t) => {
+  const { boardPost, deliverTaskNotices, flushToCoordinator, nextBoardRows, refFor } = await import("./board.ts");
+  const { Swarm, snapshot } = await import("./swarm-state.ts");
+  const s = await swarmOn();
+  t.after(s.shutdown);
+  await s.swarmCall({ action: "wake", wake: "all" });
+  const runtime = await getDurableRuntime(s.ctx, "pi-swarm"), ref = refFor(s.ctx);
+  const notice = async (text: string) => {
+    await runtime.harness.commit(async (tx) => {
+      (await tx.doc(Swarm)).taskNotices = [{ id: crypto.randomUUID(), author: "monitor", text }];
+    }, BACKGROUND_CONTEXT);
+    await deliverTaskNotices(runtime, ref);
+  };
+  await notice("@scout first");
+  await flushToCoordinator(ref);
+  const waiting = nextBoardRows(ref, runtime, 1, true, false, 5000, undefined);
+  await eventually(() => ref.waits?.size);
+  await notice("@scout second");
+  await boardPost(ref, runtime, "monitor", "@coordinator help");
+  const { rows } = await waiting;
+  await flushToCoordinator(ref);
+  assert.deepEqual(rows.map((row) => row.text), ["@coordinator help"]);
+  assert.deepEqual(s.sent, []);
+  await notice("@coordinator report");
+  await ref.flushing;
+  assert.equal(s.sent.length, 1);
+  assert.match(s.sent[0]!, /@coordinator report/);
+  assert.doesNotMatch(s.sent[0]!, /@scout/);
+  assert.equal((await snapshot(runtime)).messages.length, 4);
+});
+
+test("a wait returns a bounded first page and hands its five remaining mentions to the worker in one input", async (t) => {
   const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
   const { Swarm, Waiters, snapshot } = await import("./swarm-state.ts");
   const s = await swarmOn();
@@ -3072,10 +3139,10 @@ test("a wait returns a bounded first page and hands its remaining mentions to th
   const board = runtime.registry.snapshot().extension("swarm")!;
   const api = { taskId: 100, conversationId, commit: harness.commit.bind(harness) };
   await (board.tools![0] as any).execute({ action: "read" }, api, BACKGROUND_CONTEXT);
-  // Eight mentions landed before the signalled wait got its turn to return.
+  // Eleven mentions landed before the signalled wait got its turn to return.
   await harness.commit(async (tx) => {
     const doc = await tx.doc(Swarm), held: number[] = [];
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < 11; i++) {
       const seq = ++doc.sequence;
       held.push(seq);
       doc.messages.push({ seq, id: String(seq), workerId: "user", text: `@early order-${i} ${"x".repeat(7400)}`, mentions: ["early"], timestamp: "" });
@@ -3085,13 +3152,16 @@ test("a wait returns a bounded first page and hands its remaining mentions to th
   const response = await (board.tools![0] as any).execute({ action: "park" }, { ...api, wake: { reason: "signal" }, checkpoint: { cursor: 1 } }, BACKGROUND_CONTEXT);
   const page = response.structuredOutput.result;
   assert.ok(Buffer.byteLength(page) <= 50 * 1024);
-  assert.match(page, /the 2 later posts follow in a message\]$/, "a since number would have the worker read them twice");
+  assert.match(page, /the 5 later posts follow in a message\]$/, "a since number would have the worker read them twice");
   assert.equal((await current()).lastReadSeq, 7);
   const conversation = await harness.conversation(conversationId as never, BACKGROUND_CONTEXT);
   const last = await harness.submission((await current()).submissionId as never, BACKGROUND_CONTEXT);
   await last!.wait(BACKGROUND_CONTEXT);
-  const all = page + JSON.stringify((await conversation!.context(BACKGROUND_CONTEXT)).messages);
-  assert.deepEqual(all.match(/order-\d/g), Array.from({ length: 8 }, (_, i) => `order-${i}`));
+  const { messages } = await conversation!.context(BACKGROUND_CONTEXT);
+  const inputs = messages.filter((message) => message.role === "user").map((message) => JSON.stringify(message).match(/order-\d+/g)).filter(Boolean);
+  assert.deepEqual(inputs, [["order-6", "order-7", "order-8", "order-9", "order-10"]]);
+  const all = page + JSON.stringify(messages);
+  assert.deepEqual(all.match(/order-\d+/g), Array.from({ length: 11 }, (_, i) => `order-${i}`));
 });
 
 test("board and transcript tool outputs are truncated to 50KB/2000 lines with paging notices", async () => {
@@ -3723,6 +3793,53 @@ async function integrationRepo(run: (repo: string, git: (...args: string[]) => s
     await rm(repo, { recursive: true, force: true });
   }
 }
+
+test("parallel checks of the same SHA in the same millisecond get separate worktrees", (t) => integrationRepo(async (repo, git) => {
+  const { runChecksAt } = await import("./swarm-git.ts");
+  const sha = git("rev-parse", "HEAD");
+  t.mock.method(Date, "now", () => 123456);
+  const runs = await Promise.allSettled([runChecksAt(repo, sha, ["pwd"]), runChecksAt(repo, sha, ["pwd"])]);
+  const paths = runs.map((run) => {
+    if (run.status === "rejected") throw run.reason;
+    assert.equal(run.value[0]!.exitCode, 0);
+    return run.value[0]!.outputTail.trim();
+  });
+  assert.notEqual(paths[0], paths[1]);
+  assert.equal(git("worktree", "list").split("\n").length, 1);
+}));
+
+test("plan rejects an unknown verifySha before asking for approval", () => integrationRepo(async (repo) => {
+  const s = await swarmOn(undefined, repo);
+  let asked = false;
+  Object.assign(s.ctx, { hasUI: true, ui: { setStatus() {}, setWidget() {}, select: async () => { asked = true; return "Start"; } } });
+  try {
+    const member = { name: "judge", brief: "check", model: s.spec, verifySha: "deadbeef".repeat(5) };
+    await assert.rejects(s.swarmCall({ action: "plan", goal: "verify", members: [member] }), /Commit not found for judge/);
+    assert.equal(asked, false);
+  } finally { await s.shutdown(); }
+}));
+
+test("integrate refuses a live worker's checkout even after it switches branches", () => integrationRepo(async (repo, git) => {
+  const { writeFileSync, existsSync } = await import("node:fs");
+  const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  git("switch", "-qc", "feature");
+  writeFileSync(agentJoin(repo, "feature.txt"), "feature");
+  git("add", "feature.txt"); git("commit", "-qm", "feature"); git("switch", "-q", "main");
+  const s = await swarmOn(undefined, repo);
+  try {
+    s.faux.setResponses([fauxAssistantMessage("ready")]);
+    const { cwd, branch } = (await s.swarmCall({ action: "add", name: "scout", brief: "inspect", worktree: true })).details;
+    const head = git("-C", cwd, "rev-parse", "HEAD");
+    for (const target of [branch, "other"]) {
+      if (target !== branch) git("-C", cwd, "switch", "-qc", target);
+      await assert.rejects(s.swarmCall({ action: "integrate", branch: target, branches: ["feature"] }), /worker scout/);
+      assert.equal(git("-C", cwd, "rev-parse", "HEAD"), head);
+      assert.equal(git("-C", cwd, "branch", "--show-current"), target);
+      assert.equal(git("-C", cwd, "status", "--porcelain"), "");
+      assert.equal(existsSync(agentJoin(cwd, "feature.txt")), false);
+    }
+  } finally { await s.shutdown(); }
+}));
 
 test("integrate merges a source branch rather than its same-named tag", () => integrationRepo(async (repo, git, runtime) => {
   const { integrateBranch } = await import("./workers.ts");

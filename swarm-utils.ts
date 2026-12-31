@@ -1,8 +1,8 @@
 import { replaceControlCharacters } from "@earendil-works/pi-tui";
 import { JUDGMENT, NO_WEAKENING, orderWorkerInstructions } from "@minhtri2710/pi-durable-shared/worker-prompts";
 import { formatElapsed } from "@minhtri2710/pi-durable-shared/status";
-/** The marks that change the direction text is shown in. */
-export const DIRECTION_MARKS = /[\u202a-\u202e\u2066-\u2069]/g;
+/** Untrusted text for one terminal line, without control characters or bidi formatting. */
+export const safeLine = (text: string) => replaceControlCharacters(text.replace(/\p{Bidi_Control}/gu, ""));
 /** Structured post kinds for board messages. */
 export const POST_KINDS = ["brief", "evidence", "hypothesis", "contract", "blocker", "review", "fix", "result"] as const;
 type PostKind = (typeof POST_KINDS)[number];
@@ -378,7 +378,7 @@ function waitCircle(workers: StallInput["workers"], messages: readonly BoardMess
 /**
  * Whether the swarm is stuck: a worker repeats the same failing tool call (`loop`, even while it works), or nobody works
  * (a worker in a board wait is idle), and either the coordinator has unread posts, a member was named and never answered,
- * or everyone is just quiet. `dormant`: nothing left to watch (no live worker, or the coordinator posted [done]). Once
+ * or everyone is just quiet. `dormant`: nothing left to watch (no live worker, finished work, or [done] with no tracked work). Once
  * the work is finished (`unfinishedWork` is empty), unanswered pings are not reported. A member's answer is judged by its last post, not by its wait.
  * Workers whose blockers wait on each other in a circle are named to the coordinator before that: none of them can answer.
  */
@@ -387,7 +387,7 @@ export function evaluateStall(input: StallInput): Stall | "dormant" | undefined 
   // A [done] ends the watch only if it came after the newest live worker joined: an earlier one belongs to earlier work.
   const joined = Math.max(0, ...live.map((worker) => worker.joined ?? 0));
   const markedDone = input.messages.some((message) => message.seq > joined && message.workerId === "coordinator" && /\[done\]/i.test(message.text));
-  if (!live.length || (markedDone && !openRequiredTasks(input).length)) return "dormant";
+  if (!live.length || (markedDone && !input.verification?.length && !openRequiredTasks(input).length)) return "dormant";
   // Finished work is checked before every alert: a loop or unread post then has nothing left to disturb.
   if (isWorkDone(input)) return "dormant";
   const looping = live.find((worker) => worker.loop);
@@ -721,14 +721,14 @@ const MAX_GROUPS = 12;
 const MAX_TASKS = 200;
 const clean = (value: unknown, name: string) => {
   if (typeof value !== "string") throw new Error(`${name} must be text`);
-  const text = replaceControlCharacters(value).trim();
+  const text = safeLine(value).trim();
   if (!text) throw new Error(`${name} must not be empty`);
   return text;
 };
 /** The overview a coordinator gave, validated and with control characters removed; throws on anything malformed. */
 export function normalizeOverview(input: { goal?: unknown; subtitle?: unknown; groups?: unknown }): OverviewSpec {
   const goal = clean(input.goal, "goal");
-  const subtitle = input.subtitle === undefined || input.subtitle === null ? undefined : replaceControlCharacters(String(input.subtitle)).trim() || undefined;
+  const subtitle = input.subtitle === undefined || input.subtitle === null ? undefined : safeLine(String(input.subtitle)).trim() || undefined;
   const raw = input.groups ?? [];
   if (!Array.isArray(raw) || raw.length > MAX_GROUPS) throw new Error(`groups holds 0 to ${MAX_GROUPS} entries`);
   const ids = new Set<string>();
