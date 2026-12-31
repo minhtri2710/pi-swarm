@@ -1480,6 +1480,10 @@ test("/swarm <goal> sends the goal without opening a runtime", async () => {
     await commands.swarm.handler("write a haiku", ctx);
     assert.equal(sent.length, 1);
     assert.match(sent[0], /write a haiku/);
+    const actions = [...sent[0]!.matchAll(/action: "(integrate|verify|finish)"/g)].map((match) => match[1]);
+    assert.deepEqual(actions, ["integrate", "verify", "finish"]);
+    assert.match(sent[0]!, /report only the integration branch name.*user to merge/i);
+    assert.match(sent[0]!, /do not merge into the checked-out branch/i);
     assert.equal(await hasDurableRuntime(ctx, "pi-swarm"), false);
   } finally { await on.session_shutdown({ reason: "quit" }, ctx); }
 });

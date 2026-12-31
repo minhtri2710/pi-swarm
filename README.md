@@ -65,7 +65,9 @@ Pi reads the project and shows you a plan:
 ╰──────────────────────────────────────────────────────────────────────────╯
 ```
 
-Press `enter` to start, `e` to edit the selected worker's task first, or `escape` to cancel. Press `alt+s` to open the board. When the work is checked, the coordinator merges it into the branch you are on and reports back.
+Press `enter` to start, `e` to edit the selected worker's task first, or `escape` to cancel. Press `alt+s` to open the board.
+
+The coordinator combines the workers' branches on a separate integration branch (`integrate`), checks its latest commit (`verify`), then asks the swarm to confirm the work is complete (`finish`). On success it reports only the result branch name, usually `swarm/integration`. You decide when to merge it into your branch.
 
 ## Commands and keys
 
