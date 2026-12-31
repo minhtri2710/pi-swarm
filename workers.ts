@@ -83,6 +83,17 @@ async function integrateLocked(runtime: DurableRuntime, cwd: string, { asked, re
   if (existingWt && (existingWt.primary || existingPath === await realpath(repoTop) || (sessionTop && existingPath === await realpath(sessionTop)))) {
     throw new Error(`Integration branch ${branch} is checked out in the primary or session working copy; use another branch name`);
   }
+  // A worker can switch branches after it starts. Protect the checkout git would actually write to.
+  if (existingPath) {
+    for (const worker of (await snapshot(runtime)).workers) {
+      const checkout = worker.treePath ?? worker.repo;
+      if (worker.status === "stopped" || !checkout) continue;
+      const path = await realpath(checkout).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (path === existingPath) throw new Error(`Integration branch ${branch} is checked out by active worker ${worker.name}; use another branch name`);
+    }
+  }
   let wtPath = existingWt?.path, createdWt = false;
   if (!wtPath) {
     wtPath = join(await worktreesDir(repoTop, "swarm", signal), `integration-${randomUUID().slice(0, 8)}`);

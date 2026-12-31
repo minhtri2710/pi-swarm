@@ -3781,6 +3781,28 @@ test("plan rejects an unknown verifySha before asking for approval", () => integ
   } finally { await s.shutdown(); }
 }));
 
+test("integrate refuses a live worker's checkout even after it switches branches", () => integrationRepo(async (repo, git) => {
+  const { writeFileSync, existsSync } = await import("node:fs");
+  const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  git("switch", "-qc", "feature");
+  writeFileSync(agentJoin(repo, "feature.txt"), "feature");
+  git("add", "feature.txt"); git("commit", "-qm", "feature"); git("switch", "-q", "main");
+  const s = await swarmOn(undefined, repo);
+  try {
+    s.faux.setResponses([fauxAssistantMessage("ready")]);
+    const { cwd, branch } = (await s.swarmCall({ action: "add", name: "scout", brief: "inspect", worktree: true })).details;
+    const head = git("-C", cwd, "rev-parse", "HEAD");
+    for (const target of [branch, "other"]) {
+      if (target !== branch) git("-C", cwd, "switch", "-qc", target);
+      await assert.rejects(s.swarmCall({ action: "integrate", branch: target, branches: ["feature"] }), /worker scout/);
+      assert.equal(git("-C", cwd, "rev-parse", "HEAD"), head);
+      assert.equal(git("-C", cwd, "branch", "--show-current"), target);
+      assert.equal(git("-C", cwd, "status", "--porcelain"), "");
+      assert.equal(existsSync(agentJoin(cwd, "feature.txt")), false);
+    }
+  } finally { await s.shutdown(); }
+}));
+
 test("integrate merges a source branch rather than its same-named tag", () => integrationRepo(async (repo, git, runtime) => {
   const { integrateBranch } = await import("./workers.ts");
   git("tag", "feature");
